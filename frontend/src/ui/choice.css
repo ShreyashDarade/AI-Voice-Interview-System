@@ -15,7 +15,7 @@
   .choice-doors em { display: flex; align-items: center; gap: 8px; font-style: normal; font-weight: 500; color: var(--biro-deep); }
   .choice-doors em svg { transition: translate .25s var(--ease); }
   .choice-doors :hover > em svg { translate: 5px 0; }
-  .choice .muted, .choice .linkish { color: #fff; }
+  .choice .muted, .choice .linkish, .choice-text > p > .btn { color: #fff; }
   @media (max-aspect-ratio: 115/100) { .choice { align-items: end; } .choice-text { padding: 44svh 0 32px; } }
   @media (prefers-reduced-motion: reduce) { .choice-doors > div > * { transition: none; } }
 }

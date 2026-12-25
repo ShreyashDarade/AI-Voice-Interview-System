@@ -22,7 +22,8 @@
   .advice .label small { font-weight: 400; color: var(--ink-2); font-size: .875rem; }
   .steps { display: grid; gap: 8px; padding-left: 1.3em; list-style: decimal; }
   .result .talk { max-height: none; overflow: visible; }
-  .pick { position: relative; }
-  .pick > .brand { position: absolute; z-index: 1; top: 20px; left: max(24px, 50% - 620px); color: #fff; }
+  .ways { position: relative; }
+  .ways > .brand { position: absolute; z-index: 1; top: 20px; left: max(24px, 50% - 620px); color: #fff; }
+  .ways > .brand img { filter: brightness(0) invert(1); }
   @media (max-width: 820px) { .three, .advice dl { grid-template-columns: 1fr; } .start { padding: 18px; } }
 }

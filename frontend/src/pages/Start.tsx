@@ -29,7 +29,7 @@ export default function Start() {
   // the two apps share a page but not their data: a full load keeps them apart
   const go = (k: Space) => { if (spaces[k]) location.assign(HOME[k]); else setOpening(k) }
   return (
-    <div className="pick">
+    <div className="ways">
       <Link to="/" className="brand"><Mark />AI Voice Interview</Link>
       <main id="main">
         <Choice options={KINDS.map(({ kind, icon: Icon, title, text }) => ({ side: kind, content: (
