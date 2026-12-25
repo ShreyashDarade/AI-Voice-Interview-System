@@ -14,7 +14,7 @@
 :{$WEB_PORT:8080} {
 	bind 127.0.0.1
 	log {
-		output file {$LOG_DIR:.}/web.log {
+		output file "{$LOG_DIR:.}/web.log" {
 			roll_size 20MiB
 			roll_keep 5
 		}
@@ -79,24 +79,24 @@
 	# Candidates' code runs in this frame. The sandbox takes away its origin, so it cannot touch the app, and it may load nothing
 	# but the runner and Python from this site.
 	handle /runner.html {
-		root * {$WEB_ROOT}
+		root * "{$WEB_ROOT}"
 		header Content-Security-Policy "sandbox allow-scripts; default-src 'none'; script-src {outside}://{hostport}/runner.js {outside}://{hostport}/pyodide/ blob: data: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src {outside}://{hostport}/pyodide/; worker-src blob: data:"
 		header Cache-Control no-cache
 		file_server
 	}
 	handle /pyodide/* {
-		root * {$WEB_ROOT}
+		root * "{$WEB_ROOT}"
 		header Access-Control-Allow-Origin *
 		header Cache-Control "public, max-age=604800"
 		file_server
 	}
 	handle /assets/* {
-		root * {$WEB_ROOT}
+		root * "{$WEB_ROOT}"
 		header Cache-Control "public, max-age=31536000, immutable"
 		file_server
 	}
 	handle {
-		root * {$WEB_ROOT}
+		root * "{$WEB_ROOT}"
 		try_files {path} /index.html
 		header Cache-Control no-cache
 		header Permissions-Policy "camera=(self), microphone=(self), display-capture=(self), fullscreen=(self)"
