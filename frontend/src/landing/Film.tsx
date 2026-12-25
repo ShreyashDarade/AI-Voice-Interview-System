@@ -29,20 +29,21 @@ export function Film({ turns, peaks, total, overall }: { turns: Turn[]; peaks: [
   }, [peaks, turns, score])
 
   // Chapters are equally tall; chapter k stands in the middle of the window when shape k is complete.
-  const at = useRef(0)
+  const at = useRef(0), last = useRef<Moment>({ from: 0, to: 1, gone: 0, turn: 0 })
   const moment = useCallback((dt: number): Moment => {
-    const box = root.current!.getBoundingClientRect(), chapters = TURNS.length - 1, tall = (box.height || 1) / chapters
+    if (!root.current) return last.current                 // the page is being left; the scene is asked once more
+    const box = root.current.getBoundingClientRect(), chapters = TURNS.length - 1, tall = (box.height || 1) / chapters
     const want = Math.min(chapters, Math.max(0, (innerHeight / 2 - box.top) / tall + 0.5))
     at.current += (want - at.current) * (still ? 1 : 1 - Math.exp(-dt * 9))
     const from = Math.min(chapters - 1, Math.floor(at.current)), part = at.current - from
     const gone = still ? Math.round(part) : Math.min(1, Math.max(0, (part - 0.16) / 0.68)), ease = gone * gone * (3 - 2 * gone)
-    return { from, to: from + 1, gone, turn: TURNS[from]! + (TURNS[from + 1]! - TURNS[from]!) * ease }
+    return last.current = { from, to: from + 1, gone, turn: TURNS[from]! + (TURNS[from + 1]! - TURNS[from]!) * ease }
   }, [still])
 
   // the blue opens from a sheet to the whole window while it comes in
   useEffect(() => {
     if (still) return
-    const open = () => { const top = root.current!.getBoundingClientRect().top; stage.current!.style.setProperty('--in', String(Math.min(1, Math.max(0, 1 - top / innerHeight)))) }
+    const open = () => { if (!root.current || !stage.current) return; const top = root.current.getBoundingClientRect().top; stage.current.style.setProperty('--in', String(Math.min(1, Math.max(0, 1 - top / innerHeight)))) }
     open()
     window.addEventListener('scroll', open, { passive: true })
     return () => window.removeEventListener('scroll', open)
