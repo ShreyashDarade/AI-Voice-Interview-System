@@ -1,2 +1,4 @@
 """Importing this package registers every built-in detector."""
-from . import attention, environment, events, feed, identity, presence  # noqa: F401
+from . import (  # noqa: F401
+    attention, environment, events, feed_integrity, identity, liveness, presence, second_voice,
+)

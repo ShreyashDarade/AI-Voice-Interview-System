@@ -1,0 +1,26 @@
+groups:
+  - name: interviews
+    rules:
+      - alert: ApiReplicaDown
+        expr: up{job="api"} == 0
+        for: 1m
+        annotations: {summary: "An API replica is not answering"}
+      - alert: ServerErrors
+        expr: sum(rate(http_request_seconds_count{status=~"5.."}[5m])) / sum(rate(http_request_seconds_count[5m])) > 0.02
+        for: 5m
+        annotations: {summary: "More than 2% of API requests fail"}
+      - alert: SocketsRefused
+        expr: increase(interview_sockets_refused_total[5m]) > 0
+        annotations: {summary: "Candidates are turned away because a replica is full. Add API replicas."}
+      - alert: FrameAnalysisSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(proctor_frame_seconds_bucket[5m]))) > 0.4
+        for: 5m
+        annotations: {summary: "Camera analysis cannot keep up. Add API replicas or CPU."}
+      - alert: VoiceModelFailing
+        expr: sum(rate(voice_model_connects_total{result="error"}[5m])) > sum(rate(voice_model_connects_total{result="ok"}[5m]))
+        for: 2m
+        annotations: {summary: "Most connections to the voice model fail. Check quota, key and provider status."}
+      - alert: SlowInterviewer
+        expr: histogram_quantile(0.95, sum by (le) (rate(voice_response_seconds_bucket[10m]))) > 3
+        for: 10m
+        annotations: {summary: "Candidates wait more than 3 seconds for a reply"}

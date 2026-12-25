@@ -1,0 +1,14 @@
+# Applied by `python manage.py liquibase update` and by the liquibase service in docker-compose.yml.
+# Never edit a changeset that has been released: add a new file and include it at the end.
+databaseChangeLog:
+  - include: {file: 001-framework.sql, relativeToChangelogFile: true}
+  - include: {file: 002-jobs.sql, relativeToChangelogFile: true}
+  - include: {file: 003-organisations.sql, relativeToChangelogFile: true}
+  - include: {file: 004-hiring.sql, relativeToChangelogFile: true}
+  - include: {file: 005-interviews.sql, relativeToChangelogFile: true}
+  - include: {file: 006-proctoring.sql, relativeToChangelogFile: true}
+  - include: {file: 007-foreign-keys.sql, relativeToChangelogFile: true}
+  - include: {file: 008-guards.sql, relativeToChangelogFile: true}
+  - include: {file: 009-ai-keys.sql, relativeToChangelogFile: true}
+  - include: {file: 010-exercises-cameras-fairness.sql, relativeToChangelogFile: true}
+  - include: {file: 011-integrations.sql, relativeToChangelogFile: true}

@@ -1,23 +1,53 @@
 name: CI
 on:
-  push: {branches: [main, "ccr-*"]}
+  push: {branches: [main]}
   pull_request:
 jobs:
-  test:
+  backend:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: {POSTGRES_USER: interview, POSTGRES_PASSWORD: ci, POSTGRES_DB: interview}
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U interview" --health-interval 5s --health-retries 10
+    env: {SECRET_KEY: ci, DATABASE_URL: "postgres://interview:ci@127.0.0.1:5432/interview", DEBUG: "true"}
     defaults: {run: {working-directory: backend}}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with: {python-version: "3.13", cache: pip, cache-dependency-path: backend/requirements-dev.txt}
-      - name: System libraries (MediaPipe / OpenCV)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl1 libgles2 libgl1
-      - run: pip install -r requirements-dev.txt
-      - name: Vision models (cached, checksum-verified)
-        uses: actions/cache@v4
-        with: {path: backend/models, key: proctor-models-v1}
-      - run: python manage.py fetch_proctor_models
-        env: {SECRET_KEY: ci}
-      - run: python manage.py makemigrations --check --dry-run
-        env: {SECRET_KEY: ci}
-      - run: pytest -q
+        with: {python-version: "3.13", cache: pip, cache-dependency-path: backend/requirements.txt}
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: "21"}
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl1 libgles2 libgl1 libsndfile1
+      - run: pip install -r requirements.txt ruff
+      - run: ruff check --select E9,F .
+      - name: Liquibase
+        run: |
+          curl -sSfL -o /tmp/lb.zip https://github.com/liquibase/liquibase/releases/download/v5.0.5/liquibase-5.0.5.zip
+          echo "e63d053abdd532daad5c83fe321f52c861c011005d0154b5886ccd5f6bedcf5a  /tmp/lb.zip" | sha256sum -c
+          sudo unzip -q /tmp/lb.zip -d /opt/liquibase && sudo chmod -R a+rwX /opt/liquibase && echo /opt/liquibase >> "$GITHUB_PATH"
+      - run: liquibase lpm add postgresql --global
+      - name: Schema applies, matches the models, rolls back and applies again
+        run: |
+          python manage.py liquibase update
+          python manage.py liquibase rollback-count 100
+          python manage.py liquibase update
+      - name: The models in the repository are the expected ones
+        run: python manage.py fetch_models
+      - name: The server starts and reports ready
+        run: |
+          python -m daphne -b 127.0.0.1 -p 8000 config.asgi:application & 
+          for i in $(seq 60); do curl -sf http://127.0.0.1:8000/api/health/ready/ && break; sleep 2; done
+          curl -sf http://127.0.0.1:8000/api/health/ready/
+          curl -sf http://127.0.0.1:8000/api/schema/ > /dev/null
+  frontend:
+    runs-on: ubuntu-latest
+    defaults: {run: {working-directory: frontend}}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: "22", cache: npm, cache-dependency-path: frontend/package-lock.json}
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build

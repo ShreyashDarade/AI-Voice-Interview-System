@@ -1,0 +1,199 @@
+import { useQuery } from '@tanstack/react-query'
+import { ArrowDown, ArrowLeft, ArrowUp, Code2, PenLine, Plus, Trash2, UserPlus } from 'lucide-react'
+import { useState } from 'react'
+import { Link, useNavigate, useParams } from 'react-router'
+import { api } from '../lib/api'
+import { ACCOMMODATIONS, date, LEVELS, plural, POLICIES } from '../lib/format'
+import { useMe } from '../lib/session'
+import { ImportCandidates } from './AtsConnections'
+import { ExerciseEditor } from './ExerciseEditor'
+import type { Competency, Invite, Job, Page, Question } from '../lib/types'
+import { Button, Checkbox, CopyField, Dialog, Failed, Input, Loading, Note, onSubmit, Select, Tag, TextArea, useAction, useTitle } from '../ui'
+
+type Form = Pick<Job, 'title' | 'department' | 'location' | 'description' | 'status' | 'experience_level' | 'language' | 'duration_minutes' | 'require_resume' | 'require_screen_share' | 'require_id' | 'require_side_camera' | 'policy_name' | 'competencies' | 'questions'>
+const EMPTY: Form = { title: '', department: '', location: '', description: '', status: 'open', experience_level: 'mid', language: 'en-US', duration_minutes: 30, require_resume: true, require_screen_share: false, require_id: false, require_side_camera: false, policy_name: 'standard', competencies: [], questions: [] }
+
+export default function JobPage() {
+  const { id } = useParams()
+  const q = useQuery({ queryKey: ['job', id], queryFn: () => api.get<Job>(`/api/jobs/${id}/`), enabled: Boolean(id), refetchOnWindowFocus: false })
+  useTitle(q.data?.title ?? 'New job')
+  if (id && q.isPending) return <Loading />
+  if (q.error) return <Failed error={q.error} />
+  return (
+    <>
+      <Link to="/app/jobs" className="back"><ArrowLeft size={18} aria-hidden />Jobs</Link>
+      <Editor key={q.data?.updated_at ?? 'new'} job={q.data} />
+      {q.data && <Invites job={q.data} />}
+    </>
+  )
+}
+
+function Editor({ job }: { job?: Job }) {
+  const me = useMe()
+  const navigate = useNavigate()
+  const [f, setF] = useState<Form>(() => (job ? { ...job } : EMPTY))
+  const [dirty, setDirty] = useState(false)
+  const save = useAction(['jobs', 'job'])
+  const draft = useAction()
+  const set = <K extends keyof Form>(k: K, v: Form[K]) => { setF((o) => ({ ...o, [k]: v })); setDirty(true) }
+  const writeRubric = () => void draft.run(() => api.post<Pick<Form, 'competencies' | 'questions'>>('/api/jobs/draft/', {
+    title: f.title, description: f.description, experience_level: f.experience_level, duration_minutes: f.duration_minutes, language: f.language,
+  })).then((d) => { if (d) { setF((o) => ({ ...o, ...d })); setDirty(true) } })
+  const submit = () => {
+    const { title, department, location, description, status, experience_level, language, duration_minutes, require_resume, require_screen_share, require_id, require_side_camera, policy_name, competencies, questions } = f
+    const body = { title, department, location, description, status, experience_level, language, duration_minutes, require_resume, require_screen_share, require_id, require_side_camera, policy_name, competencies, questions }
+    void save.run(() => (job ? api.patch<Job>(`/api/jobs/${job.id}/`, body) : api.post<Job>('/api/jobs/', body)), 'Job saved').then((r) => { if (r) { setDirty(false); if (!job) void navigate(`/app/jobs/${r.id}`) } })
+  }
+  const canDraft = f.title.trim().length > 1 && f.description.trim().length >= 80
+
+  return (
+    <form className="stack job" onSubmit={(e) => { e.preventDefault(); submit() }}>
+      <div className="page-head"><h1>{job ? job.title : 'New job'}</h1></div>
+      <section className="two">
+        <Input label="Job title" required maxLength={160} value={f.title} onChange={(e) => set('title', e.target.value)} error={save.field('title')} />
+        <Select label="Status" options={[['open', 'Open: candidates can be invited'], ['draft', 'Draft'], ['closed', 'Closed']]} value={f.status} onChange={(e) => set('status', e.target.value as Form['status'])} />
+        <Input label="Department (optional)" maxLength={120} value={f.department} onChange={(e) => set('department', e.target.value)} />
+        <Input label="Location (optional)" maxLength={120} value={f.location} onChange={(e) => set('location', e.target.value)} />
+      </section>
+      <TextArea label="Job description" style={{ minHeight: 170 }} maxLength={12000} value={f.description} onChange={(e) => set('description', e.target.value)} hint="The interviewer answers candidates' questions about the job from this text." error={save.field('description')} />
+      <section className="two">
+        <Select label="Level" options={Object.entries(LEVELS)} value={f.experience_level} onChange={(e) => set('experience_level', e.target.value)} />
+        <Select label="Interview language" options={Object.entries(me.data?.languages ?? { 'en-US': 'English (US)' })} value={f.language} onChange={(e) => set('language', e.target.value)} />
+        <Input label="Length in minutes" type="number" min={5} max={90} required value={f.duration_minutes} onChange={(e) => set('duration_minutes', e.target.valueAsNumber || 5)} error={save.field('duration_minutes')} />
+        <Select label="Interview rules" options={Object.entries(POLICIES).map(([k, [n]]) => [k, n])} value={f.policy_name} onChange={(e) => set('policy_name', e.target.value)} hint={POLICIES[f.policy_name]?.[1]} />
+      </section>
+      <div className="stack-s">
+        <Checkbox checked={f.require_resume} onChange={(e) => set('require_resume', e.target.checked)}>Ask for a resume first</Checkbox>
+        <Checkbox checked={f.require_screen_share} onChange={(e) => set('require_screen_share', e.target.checked)} detail="Works on computers only. Candidates on a phone cannot take part.">Ask candidates to share their whole screen</Checkbox>
+        <Checkbox checked={f.require_side_camera} onChange={(e) => set('require_side_camera', e.target.checked)} detail="Candidates scan a code and stand their phone beside them, so that their desk is visible too.">Ask for a phone as second camera</Checkbox>
+        <Checkbox checked={f.require_id} onChange={(e) => set('require_id', e.target.checked)} detail="The photo is compared with their face and the text with their name. It cannot tell whether a document is genuine.">Ask for an identity document</Checkbox>
+      </div>
+
+      <div className="rubric-head">
+        <div className="stack-s"><h2>What to score, and what to ask</h2><p className="muted">Every candidate gets the same questions and is scored on the same points.</p></div>
+        <Button onClick={writeRubric} busy={draft.busy} disabled={!canDraft}><PenLine size={18} aria-hidden />{f.competencies.length ? 'Draft again' : 'Draft from the description'}</Button>
+      </div>
+      {!canDraft && !f.competencies.length && <p className="hint">Add a title and at least a few sentences of description to get a draft.</p>}
+      {draft.error && <Note tone="bad">{draft.error.message}</Note>}
+      <Competencies list={f.competencies} onChange={(v) => set('competencies', v)} error={save.field('competencies')} />
+      <Questions list={f.questions} names={f.competencies.map((c) => c.name)} onChange={(v) => set('questions', v)} minutes={f.duration_minutes} job={f} />
+      <div className="save-bar" data-dirty={dirty || !job}>
+        {save.error && <p className="error">{save.error.message}</p>}
+        <Button type="submit" kind="ink" busy={save.busy} disabled={Boolean(job) && !dirty}>{job && !dirty ? 'Saved' : 'Save job'}</Button>
+      </div>
+    </form>
+  )
+}
+
+const move = <T,>(list: T[], i: number, by: number) => { const n = [...list]; const [x] = n.splice(i, 1); n.splice(i + by, 0, x!); return n }
+const patch = <T,>(list: T[], i: number, change: Partial<T>) => list.map((x, k) => (k === i ? { ...x, ...change } : x))
+
+function Competencies({ list, onChange, error }: { list: Competency[]; onChange: (v: Competency[]) => void; error?: string }) {
+  return (
+    <section className="stack-s">
+      <h3>Scored points</h3>
+      {error && <p className="error">{error}</p>}
+      <ol className="rubric">
+        {list.map((c, i) => (
+          <li key={i}>
+            <div className="rubric-row">
+              <Input label="Name" required maxLength={120} value={c.name} onChange={(e) => onChange(patch(list, i, { name: e.target.value }))} />
+              <Select label="Weight" options={[1, 2, 3, 4, 5].map((n) => [String(n), `${n}${n === 1 ? ' (low)' : n === 5 ? ' (high)' : ''}`])} value={String(c.weight)} onChange={(e) => onChange(patch(list, i, { weight: Number(e.target.value) }))} />
+              <Button kind="plain" size="icon" aria-label={`Remove ${c.name || 'point'}`} onClick={() => onChange(list.filter((_, k) => k !== i))}><Trash2 size={18} aria-hidden /></Button>
+            </div>
+            <TextArea label="What a strong candidate can do" rows={2} value={c.description} onChange={(e) => onChange(patch(list, i, { description: e.target.value }))} />
+            <div className="anchors">
+              {([['1', 'Weak (1)'], ['3', 'Solid (3)'], ['5', 'Outstanding (5)']] as const).map(([k, l]) => <TextArea key={k} label={l} rows={3} maxLength={500} value={c.anchors[k] ?? ''} onChange={(e) => onChange(patch(list, i, { anchors: { ...c.anchors, [k]: e.target.value } }))} />)}
+            </div>
+          </li>
+        ))}
+      </ol>
+      <div><Button size="s" onClick={() => onChange([...list, { name: '', description: '', weight: 3, anchors: {} }])} disabled={list.length >= 10}><Plus size={16} aria-hidden />Add a point</Button></div>
+    </section>
+  )
+}
+
+function Questions({ list, names, onChange, minutes, job }: { list: Question[]; names: string[]; onChange: (v: Question[]) => void; minutes: number; job: Form }) {
+  const draft = useAction()
+  // an exercise takes about as long as three spoken questions
+  const load = list.reduce((n, q) => n + (q.exercise ? 3 : 1), 0)
+  const fits = Math.max(1, Math.round(minutes / 4))
+  return (
+    <section className="stack-s">
+      <h3>Questions</h3>
+      {load > fits + 2 && <Note tone="warn">This will not fit into {minutes} minutes. About {plural(fits, 'question')} do, with follow-ups; a coding exercise counts as three.</Note>}
+      <ol className="questions">
+        {list.map((q, i) => (
+          <li key={i}>
+            <TextArea label={`Question ${i + 1}`} required rows={2} value={q.text} onChange={(e) => onChange(patch(list, i, { text: e.target.value, drafted_by_ai: false }))} />
+            <Select label="Looks at" options={[['', 'Nothing in particular'], ...names.filter(Boolean).map((n): [string, string] => [n, n])]} value={names.includes(q.competency) ? q.competency : ''} onChange={(e) => onChange(patch(list, i, { competency: e.target.value }))} />
+            <div className="q-tools">
+              <Button kind="plain" size="icon" aria-label={`Move question ${i + 1} up`} disabled={i === 0} onClick={() => onChange(move(list, i, -1))}><ArrowUp size={18} aria-hidden /></Button>
+              <Button kind="plain" size="icon" aria-label={`Move question ${i + 1} down`} disabled={i === list.length - 1} onClick={() => onChange(move(list, i, 1))}><ArrowDown size={18} aria-hidden /></Button>
+              <Button kind="plain" size="icon" aria-label={`Remove question ${i + 1}`} onClick={() => onChange(list.filter((_, k) => k !== i))}><Trash2 size={18} aria-hidden /></Button>
+            </div>
+            {q.exercise && <ExerciseEditor value={q.exercise} onChange={(exercise) => onChange(patch(list, i, { exercise }))} />}
+          </li>
+        ))}
+      </ol>
+      {draft.error && <Note tone="bad">{draft.error.message}</Note>}
+      <div className="actions">
+        <Button size="s" onClick={() => onChange([...list, { text: '', competency: '' }])} disabled={list.length >= 30}><Plus size={16} aria-hidden />Add a question</Button>
+        <Button size="s" busy={draft.busy} disabled={list.length >= 30 || job.description.trim().length < 80} onClick={() => void draft.run(() => api.post<Question>('/api/jobs/draft-exercise/', { title: job.title, description: job.description, experience_level: job.experience_level, language: job.language })).then((r) => r && onChange([...list, { ...r, competency: '' }]))}><Code2 size={16} aria-hidden />Draft a coding exercise</Button>
+      </div>
+    </section>
+  )
+}
+
+const INVITE_STATUS: Record<string, string> = { created: 'Not opened', opened: 'Opened', started: 'Started', finished: 'Finished', revoked: 'Withdrawn' }
+
+function Invites({ job }: { job: Job }) {
+  const me = useMe()
+  const q = useQuery({ queryKey: ['invites', job.id], queryFn: () => api.get<Page<Invite>>(`/api/invites/?job=${job.id}&page_size=100`), refetchInterval: 20_000 })
+  const act = useAction(['invites', 'jobs'])
+  const [open, setOpen] = useState(false)
+  const [link, setLink] = useState<Invite | null>(null)
+  const [adjust, setAdjust] = useState<string[]>([])
+  const ready = job.status === 'open' && job.competencies.length > 0
+  const mail = me.data?.features.email
+  const close = () => { setOpen(false); setLink(null); setAdjust([]) }
+  return (
+    <section className="stack invites" aria-labelledby="inv">
+      <div className="page-head"><h2 id="inv">Candidates</h2><Button kind="ink" disabled={!ready} onClick={() => setOpen(true)}><UserPlus size={18} aria-hidden />Invite a candidate</Button></div>
+      {!ready && <p className="hint">{job.status !== 'open' ? 'Set the job to open to invite candidates.' : 'Add at least one scored point to invite candidates.'}</p>}
+      <ImportCandidates job={job.id} />
+      {act.error && !open && <Note tone="bad">{act.error.message}</Note>}
+      {q.isPending ? <Loading /> : q.error ? <Failed error={q.error} /> : q.data.results.length > 0 && (
+        <div className="scroll-x"><table className="table">
+          <thead><tr><th>Candidate</th><th>Status</th><th>Link valid until</th><th><span className="sr">Actions</span></th></tr></thead>
+          <tbody>{q.data.results.map((i) => (
+            <tr key={i.id}>
+              <td>{i.interview ? <Link className="go" to={`/app/interviews/${i.interview}`}>{i.candidate_name}</Link> : <strong>{i.candidate_name}</strong>}<br /><span className="muted">{i.candidate_email}</span></td>
+              <td><Tag tone={i.status === 'finished' ? 'good' : i.expired ? 'warn' : 'plain'}>{i.expired && i.status !== 'revoked' ? 'Link expired' : INVITE_STATUS[i.status]}</Tag></td>
+              <td className="num">{i.interview ? '' : date(i.expires_at)}</td>
+              <td><div className="actions" style={{ position: 'relative', zIndex: 1, justifyContent: 'flex-end' }}>
+                {!i.interview && <Button size="s" onClick={() => void act.run(() => api.post<Invite>(`/api/invites/${i.id}/renew/`)).then((r) => { if (r) { setLink(r); setOpen(true) } })}>New link</Button>}
+                {!i.interview && i.status !== 'revoked' && <Button size="s" kind="plain" onClick={() => void act.run(() => api.post(`/api/invites/${i.id}/revoke/`), 'Invitation withdrawn')}>Withdraw</Button>}
+              </div></td>
+            </tr>
+          ))}</tbody>
+        </table></div>
+      )}
+      <Dialog open={open} onClose={close} title={link ? `Link for ${link.candidate_name}` : 'Invite a candidate'} description={link ? (mail ? 'We e-mailed it to them. You can also send it yourself.' : 'Send it to the candidate yourself; this server is not set up for e-mail.') : undefined}>
+        {link ? <div className="stack"><CopyField label="Interview link" value={link.url ?? ''} /><p className="hint">For security the link is shown only now. If it gets lost, create a new one.</p></div> : (
+          <form className="stack" onSubmit={onSubmit((d) => void act.run(() => api.post<Invite>('/api/invites/', { job: job.id, candidate_name: d.name, candidate_email: d.email, expires_in_days: Number(d.days), language: d.language, accommodations: adjust })).then((r) => r && setLink(r)))}>
+            <Input label="Name" name="name" required maxLength={255} autoFocus error={act.field('candidate_name')} />
+            <Input label="E-mail" name="email" type="email" required error={act.field('candidate_email')} />
+            <div className="two">
+              <Select label="Link valid for" name="days" defaultValue="7" options={[['3', '3 days'], ['7', '7 days'], ['14', '14 days'], ['30', '30 days']]} />
+              <Select label="Language" name="language" options={[['', `As in the job (${me.data?.languages[job.language] ?? job.language})`], ...Object.entries(me.data?.languages ?? {})]} />
+            </div>
+            <fieldset className="stack-s"><legend className="label">Adjustments the candidate asked for</legend>{Object.entries(ACCOMMODATIONS).map(([k, l]) => <Checkbox key={k} checked={adjust.includes(k)} onChange={(e) => setAdjust(e.target.checked ? [...adjust, k] : adjust.filter((a) => a !== k))}>{l}</Checkbox>)}</fieldset>
+            {act.error && !Object.keys(act.error.fields).length && <Note tone="bad">{act.error.message}</Note>}
+            <Button type="submit" kind="ink" busy={act.busy}>{mail ? 'Send invitation' : 'Create the link'}</Button>
+          </form>
+        )}
+      </Dialog>
+    </section>
+  )
+}

@@ -2,21 +2,21 @@
 
 Policy (documented, deliberate):
 
-* The *real* type is decided from magic bytes, never from the extension.
-  A mismatching extension is only reported as an info flag.
-* PDF, DOCX and TXT are supported.  Legacy ``.doc`` (OLE), RTF, images, other
-  ZIP-based formats and binary garbage raise :class:`UnsupportedFormat`.
+* The *real* type is decided from the content, not the extension (for plain-text markup the
+  extension settles only weak cases). A mismatching extension is only an info flag.
+* PDF, DOCX, ODT, RTF, TXT, Markdown, HTML, LaTeX source, PNG and JPG are supported. Legacy
+  ``.doc`` (OLE), other ZIP-based formats and binary garbage raise :class:`UnsupportedFormat`.
 * ``max_bytes`` (10 MB) -> :class:`FileTooLarge`.  Pages: <= ``max_pages`` (20)
   parse normally, ``max_pages`` < n <= ``hard_max_pages`` (200) are truncated
   with a ``truncated_pages`` warning, > 200 -> :class:`TooManyPages`.
 * Password protected PDFs -> :class:`EncryptedFile`.
-* DOCX are ZIP containers: member count, total *actual* uncompressed size and
+* DOCX / ODT are ZIP containers: member count, total *actual* uncompressed size and
   per-member compression ratio are capped; violations -> :class:`MaliciousFile`.
   Members are always read through a bounded reader, never trusting the
   declared sizes in the zip header.
 * PDF active content is **never executed**.  We scan the raw bytes (outside
-  stream bodies) and the object table via PyMuPDF for ``/JavaScript``,
-  ``/JS``, ``/Launch``, ``/EmbeddedFile``, ``/OpenAction``, ``/AA``,
+  stream bodies), both as uploaded and as re-serialised by PDFium (which unpacks
+  object streams and name escapes), for ``/JavaScript``, ``/JS``, ``/Launch``, ``/EmbeddedFile``, ``/OpenAction``, ``/AA``,
   ``/AcroForm`` and ``/XFA``.  ``/Launch`` actions, and JavaScript combined
   with an automatic trigger (``/OpenAction`` or ``/AA``) raise
   :class:`MaliciousFile`.  Every other finding is surfaced as an
@@ -38,7 +38,6 @@ from .errors import (
     FileTooLarge,
     MaliciousFile,
     ResumeParseError,
-    TooManyPages,
     UnsupportedFormat,
 )
 
@@ -61,7 +60,7 @@ class Limits:
 
 @dataclass
 class Sniffed:
-    fmt: str                      # 'pdf' | 'docx' | 'txt'
+    fmt: str                      # one of FORMATS
     data: bytes
     sha256: str
     flags: List[Dict[str, Any]] = field(default_factory=list)   # integrity flag dicts
@@ -93,6 +92,50 @@ def load_bytes(src: BytesLike, limits: Limits) -> bytes:
 
 
 _OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_ODT_MIME = b"application/vnd.oasis.opendocument.text"
+
+#: accepted file extensions (without the dot) -> detected format
+EXTENSIONS: Dict[str, str] = {
+    "pdf": "pdf", "docx": "docx", "odt": "odt", "rtf": "rtf", "txt": "txt", "text": "txt", "md": "md",
+    "markdown": "md", "html": "html", "htm": "html", "tex": "tex", "latex": "tex", "png": "png", "jpg": "jpg",
+    "jpeg": "jpg",
+}
+FORMATS = tuple(dict.fromkeys(EXTENSIONS.values()))
+SUPPORTED_EXTENSIONS = tuple(EXTENSIONS)
+#: the MIME types browsers send for the accepted formats (informative: the content decides)
+SUPPORTED_MIME_TYPES = (
+    "application/pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.oasis.opendocument.text", "application/rtf", "text/rtf", "text/plain", "text/markdown",
+    "text/x-markdown", "text/html", "application/x-tex", "application/x-latex", "text/x-tex", "image/png",
+    "image/jpeg",
+)
+_ACCEPTED = "PDF, DOCX, ODT, RTF, TXT, Markdown, HTML, LaTeX, PNG or JPG"
+_DOC_MESSAGE = "Legacy Word .doc files are not supported; save it as DOCX or PDF."
+
+_TEX_STRONG = re.compile(r"(?m)^[ \t]*\\(?:documentclass\b|begin\{document\})")
+_TEX_MACRO = re.compile(r"\\(?:section\*?\{|cvsection\{|cventry\b|cvevent\{|resumeSubheading\b|resumeItem\b|cvitem\{|"
+                        r"begin\{(?:itemize|rSection|cventries|resume)\})")
+_HTML_START = re.compile(r"(?is)\s*(?:<\?xml[^>]{0,200}>\s*)?(?:<!--.{0,2000}?-->\s*)*<(?:!doctype\s+html|html|head|body)\b")
+
+
+def _classify_text(data: bytes, ext: str) -> str:
+    """html / tex / md / txt, decided from the content; the extension only settles weak cases."""
+    text, _ = decode_text(data)
+    head = text[:200_000]
+    if _HTML_START.match(head):
+        return "html"
+    if head.lstrip().startswith("<") and len(re.findall(r"(?i)</(?:div|p|h[1-6]|li|ul|table|span)>", head)) >= 3:
+        return "html"
+    if _TEX_STRONG.search(head) or len(_TEX_MACRO.findall(head)) >= 2:
+        return "tex"
+    if EXTENSIONS.get(ext) == "tex" and "\\" in head:
+        return "tex"
+    if EXTENSIONS.get(ext) == "md":
+        return "md"
+    headings = len(re.findall(r"(?m)^#{1,4}[ \t]+\S", head))
+    if headings >= 2 or (headings and re.search(r"\*\*[^*\n]{1,80}\*\*|\]\((?:https?|mailto):", head)):
+        return "md"
+    return "txt"
 
 
 def sniff_format(data: bytes, filename: Optional[str] = None) -> Tuple[str, List[Dict[str, Any]]]:
@@ -101,25 +144,29 @@ def sniff_format(data: bytes, filename: Optional[str] = None) -> Tuple[str, List
     if not data or not data.strip(b"\x00 \t\r\n"):
         raise ResumeParseError("file is empty")
     head = data[:2048]
-    fmt: Optional[str] = None
-    if b"%PDF-" in head[:1024]:
+    ext = Path(filename).suffix.lower().lstrip(".") if filename else ""
+    if data[:5] == b"{\\rtf" or data[:8].lstrip(b"\xef\xbb\xbf \t\r\n")[:5] == b"{\\rtf":
+        fmt = "rtf"
+    elif b"%PDF-" in head[:1024]:
         fmt = "pdf"
     elif data[:4] == b"PK\x03\x04" or data[:4] == b"PK\x05\x06":
         fmt = _classify_zip(data)
     elif data[:8] == _OLE_MAGIC:
-        raise UnsupportedFormat(
-            "Legacy Word .doc (OLE) files are not supported; please re-save the resume as DOCX or PDF."
-        )
-    elif data[:5] == b"{\\rtf":
-        raise UnsupportedFormat("RTF files are not supported; please re-save the resume as DOCX or PDF.")
-    elif data[:8] == b"\x89PNG\r\n\x1a\n" or data[:3] == b"\xff\xd8\xff" or data[:4] in (b"GIF8", b"II*\x00", b"MM\x00*"):
-        raise UnsupportedFormat("Image files are not supported; please upload a PDF, DOCX or TXT resume.")
+        if "EncryptedPackage".encode("utf-16-le") in data:
+            raise EncryptedFile("The Word document is password protected; save it without a password.")
+        raise UnsupportedFormat(_DOC_MESSAGE)
+    elif data[:8] == b"\x89PNG\r\n\x1a\n":
+        fmt = "png"
+    elif data[:3] == b"\xff\xd8\xff":
+        fmt = "jpg"
+    elif data[:4] in (b"GIF8", b"II*\x00", b"MM\x00*"):
+        raise UnsupportedFormat(f"This image type is not supported; upload a {_ACCEPTED} resume.")
     elif data[:4] == b"\x7fELF" or (data[:2] == b"MZ" and b"\x00" in data[:256]):
         raise UnsupportedFormat("Executable content is not a resume.")
     else:
-        fmt = "txt"  # validated by decode_text
-    ext = Path(filename).suffix.lower().lstrip(".") if filename else ""
-    if ext and fmt and ext in {"pdf", "docx", "txt", "doc", "rtf", "md"} and ext != fmt and not (fmt == "txt" and ext == "md"):
+        fmt = _classify_text(data, ext)         # also rejects binary data
+    same_family = fmt in ("txt", "md", "tex", "html") and EXTENSIONS.get(ext) == "txt"
+    if ext and (ext == "doc" or ext in EXTENSIONS) and EXTENSIONS.get(ext) != fmt and not same_family:
         flags.append(
             {
                 "code": "extension_mismatch",
@@ -138,12 +185,18 @@ def _classify_zip(data: bytes) -> str:
         raise UnsupportedFormat(f"corrupt zip container: {exc}") from exc
     with zf:
         names = set(zf.namelist()[:5000])
-    if "word/document.xml" in names:
-        return "docx"
-    if any(n.startswith("xl/") for n in names) or any(n.startswith("ppt/") for n in names):
-        raise UnsupportedFormat("Only DOCX, PDF and TXT resumes are supported (got another Office format).")
-    if "content.xml" in names and "mimetype" in names:
-        raise UnsupportedFormat("OpenDocument files are not supported; please re-save as DOCX or PDF.")
+        if "word/document.xml" in names:
+            return "docx"
+        if "content.xml" in names and "mimetype" in names:
+            try:
+                with zf.open("mimetype") as fh:
+                    mime = fh.read(100).strip()
+            except Exception as exc:
+                raise UnsupportedFormat("corrupt OpenDocument container") from exc
+            if mime.startswith(_ODT_MIME):
+                return "odt"
+    if any(n.startswith(("xl/", "ppt/")) for n in names) or "content.xml" in names:
+        raise UnsupportedFormat(f"Spreadsheets and presentations are not resumes; upload a {_ACCEPTED} file.")
     raise UnsupportedFormat("ZIP archives are not supported as resumes.")
 
 
@@ -185,31 +238,31 @@ def decode_text(data: bytes) -> Tuple[str, str]:
 
 # --------------------------------------------------------------------------- DOCX zip
 
-def check_docx_zip(data: bytes, limits: Limits) -> None:
+def check_zip(data: bytes, limits: Limits) -> None:
     """Raise :class:`MaliciousFile` for zip bombs / absurd containers."""
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
     except (zipfile.BadZipFile, NotImplementedError, OSError, EOFError, zipfile.LargeZipFile) as exc:
-        raise UnsupportedFormat(f"corrupt DOCX container: {exc}") from exc
+        raise UnsupportedFormat(f"corrupt document container: {exc}") from exc
     with zf:
         infos = zf.infolist()
         if len(infos) > limits.max_zip_members:
-            raise MaliciousFile(f"DOCX has {len(infos)} members (limit {limits.max_zip_members}).")
+            raise MaliciousFile(f"Document has {len(infos)} members (limit {limits.max_zip_members}).")
         total = 0
         for zi in infos:
             if zi.filename.startswith("/") or ".." in Path(zi.filename).parts:
-                raise MaliciousFile(f"DOCX member with suspicious path: {zi.filename[:80]!r}")
+                raise MaliciousFile(f"Document member with suspicious path: {zi.filename[:80]!r}")
             total += zi.file_size
             if zi.file_size > limits.max_zip_member_bytes:
-                raise MaliciousFile(f"DOCX member '{zi.filename[:60]}' is too large when uncompressed.")
+                raise MaliciousFile(f"Document member '{zi.filename[:60]}' is too large when uncompressed.")
             if zi.file_size > limits.ratio_floor_bytes:
                 ratio = zi.file_size / max(zi.compress_size, 1)
                 if ratio > limits.max_zip_ratio:
                     raise MaliciousFile(
-                        f"DOCX member '{zi.filename[:60]}' has a compression ratio of {ratio:.0f}:1 (zip bomb?)."
+                        f"Document member '{zi.filename[:60]}' has a compression ratio of {ratio:.0f}:1 (zip bomb?)."
                     )
         if total > limits.max_zip_total_bytes:
-            raise MaliciousFile("DOCX total uncompressed size exceeds the limit (zip bomb?).")
+            raise MaliciousFile("Document total uncompressed size exceeds the limit (zip bomb?).")
 
 
 def safe_read_member(zf: zipfile.ZipFile, name: str, limits: Limits) -> bytes:
@@ -224,13 +277,13 @@ def safe_read_member(zf: zipfile.ZipFile, name: str, limits: Limits) -> bytes:
                     break
                 out += chunk
                 if len(out) > cap:
-                    raise MaliciousFile(f"DOCX member '{name[:60]}' exceeds the decompressed size cap.")
+                    raise MaliciousFile(f"Document member '{name[:60]}' exceeds the decompressed size cap.")
     except KeyError:
         raise
     except MaliciousFile:
         raise
     except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError, OSError, zipfile.LargeZipFile) as exc:
-        raise ResumeParseError(f"corrupt DOCX member '{name[:60]}': {str(exc)[:80]}") from exc
+        raise ResumeParseError(f"corrupt Document member '{name[:60]}': {str(exc)[:80]}") from exc
     return bytes(out)
 
 
@@ -257,34 +310,8 @@ def scan_pdf_raw(data: bytes) -> Dict[str, int]:
     return {k: len(p.findall(stripped)) for k, p in _NAME_PATTERNS.items()}
 
 
-def scan_pdf_objects(doc: Any, max_objects: int = 60000) -> Dict[str, int]:
-    """Count the same tokens by walking the parsed object table (sees object streams)."""
-    counts = {k: 0 for k in _NAME_PATTERNS}
-    n = min(doc.xref_length(), max_objects)
-    for xref in range(1, n):
-        try:
-            obj = doc.xref_object(xref, compressed=True)
-        except Exception:
-            continue
-        if "/" not in obj:
-            continue
-        for key, pat in _NAME_PATTERNS.items():
-            if pat.search(obj.encode("latin-1", "ignore")):
-                counts[key] += 1
-    try:
-        cat = doc.pdf_catalog()
-        cobj = doc.xref_object(cat, compressed=True)
-        for key, pat in _NAME_PATTERNS.items():
-            if pat.search(cobj.encode("latin-1", "ignore")):
-                counts[key] = max(counts[key], 1)
-    except Exception:
-        pass
-    return counts
-
-
-def evaluate_pdf_active_content(raw: Dict[str, int], objs: Dict[str, int]) -> Tuple[Dict[str, int], Optional[str], List[Dict[str, Any]]]:
-    """Combine scans; returns ``(merged_counts, fatal_reason|None, flags)``."""
-    merged = {k: max(raw.get(k, 0), objs.get(k, 0)) for k in _NAME_PATTERNS}
+def evaluate_pdf_active_content(merged: Dict[str, int]) -> Tuple[Optional[str], List[Dict[str, Any]]]:
+    """Judge the token counts; returns ``(fatal_reason|None, flags)``."""
     has_js = merged["JavaScript"] > 0 or merged["JS"] > 0
     auto = merged["OpenAction"] > 0 or merged["AA"] > 0
     fatal: Optional[str] = None
@@ -312,7 +339,7 @@ def evaluate_pdf_active_content(raw: Dict[str, int], objs: Dict[str, int]) -> Tu
                 "details": {"tokens": present},
             }
         )
-    return merged, fatal, flags
+    return fatal, flags
 
 
 # --------------------------------------------------------------------------- entry point
@@ -326,6 +353,6 @@ def sniff_and_validate(src: BytesLike, filename: Optional[str], limits: Limits) 
     fmt, flags = sniff_format(data, filename)
     sha = hashlib.sha256(data).hexdigest()
     out = Sniffed(fmt=fmt, data=data, sha256=sha, flags=flags)
-    if fmt == "docx":
-        check_docx_zip(data, limits)
+    if fmt in ("docx", "odt"):
+        check_zip(data, limits)
     return out

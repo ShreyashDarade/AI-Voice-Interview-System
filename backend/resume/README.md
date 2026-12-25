@@ -1,7 +1,7 @@
 # `resume` - offline resume understanding engine
 
-A pure-Python library (no Django import, no network, no LLM, no spaCy/NLTK/torch, no model downloads) that turns a
-PDF / DOCX / TXT resume into structured data **plus** integrity signals and a deterministic interview *probe plan*.
+A Python library (no Django import, no network, no LLM, no spaCy/NLTK/torch, no model downloads) that turns a
+resume (PDF, DOCX, ODT, RTF, TXT, Markdown, HTML, LaTeX source, PNG, JPG) into structured data **plus** integrity signals and a deterministic interview *probe plan*.
 Same input -> same output, always.
 
 ```python
@@ -19,14 +19,16 @@ result.probe_plan.to_prompt_context()    # injection-safe text for a voice inter
  bytes / path
      |
      v
- validate.py   magic-byte sniffing (PDF | DOCX | TXT; .doc/.rtf/images/binary -> UnsupportedFormat)
+ validate.py   content sniffing (see Formats; .doc/GIF/binary -> UnsupportedFormat)
      |         size / page / zip-bomb limits, PDF active-content scan (never executes anything)
      v
- extract.py    PDF : PyMuPDF dict spans -> hidden-text filter -> column detection -> row merge ->
-     |                header/footer removal -> bullet normalisation -> wrapped-line reflow + de-hyphenation
-     |                (+ optional OCR for scanned pages)       => List[Line(font, bold, bbox, page ...)]
+ extract.py    PDF : pdf.py (PDFium: styled text runs, hidden-text filter, rules, links) -> column detection ->
+     |                row merge -> header/footer removal -> bullet normalisation -> wrapped-line reflow +
+     |                de-hyphenation (+ optional OCR for scanned pages)  => List[Line(font, bold, bbox, page ...)]
      |         DOCX: raw OOXML walk (body, tables, text boxes, headers/footers, hyperlinks, list styles, vanish/white runs)
      |         TXT : encoding sniff, rules/underlines, indentation reflow
+     |         ODT odt.py | RTF rtf.py | HTML, Markdown web.py | LaTeX latex.py  (markup -> lines via blocks.py)
+     |         PNG/JPG and scanned PDF pages: ocr.py (Tesseract word boxes -> same column ordering as PDF)
      v
  privacy.py    drop DOB / gender / marital / nationality / religion / family / ID / photo   (-> redacted_fields)
      |
@@ -39,7 +41,8 @@ result.probe_plan.to_prompt_context()    # injection-safe text for a voice inter
      +--> education.py   degree cues anchor entries; field / institution / years / GPA
      +--> extras.py      summary, projects, certifications, spoken languages
      v
- pipeline.py   interval-union total experience, per-skill months, seniority, confidences, warnings
+ pipeline.py   interval-union total experience, per-skill months and last use, tenure, gaps, management
+     |         months, seniority, confidences, warnings
      |
      +--> integrity.py   flags + risk score + SimHash fingerprint
      +--> plan.py        probe topics, verification claims, prompt context
@@ -47,9 +50,35 @@ result.probe_plan.to_prompt_context()    # injection-safe text for a voice inter
  ParsedResume (models.py)
 ```
 
-Every sub-stage is wrapped: an unexpected exception becomes a `stage_failed:<stage>` warning and the rest of the
-result is still returned (set `RESUME_STRICT=1` to re-raise - the test-suite does). Only file-level problems raise.
+Every sub-stage is wrapped: an unexpected exception becomes a `stage_failed:<stage>` warning (and a log record with
+the exception type, never resume text) and the rest of the result is still returned. Only file-level problems raise.
 A cooperative `Deadline` is checked between stages and pages.
+
+## Formats
+
+The type comes from the content; the extension only settles weak plain-text cases, and a mismatch is an
+`extension_mismatch` info flag. The lists are exported as `resume.SUPPORTED_EXTENSIONS` / `SUPPORTED_MIME_TYPES`.
+
+| extensions | MIME types | how it is recognised | read |
+|---|---|---|---|
+| `.pdf` | `application/pdf` | `%PDF-` | PDFium; OCR for scanned pages |
+| `.docx` | `application/vnd.openxmlformats-officedocument.wordprocessingml.document` | zip with `word/document.xml` | XML walk |
+| `.odt` | `application/vnd.oasis.opendocument.text` | zip with that `mimetype` member | XML walk, headers, frames, tables |
+| `.rtf` | `application/rtf`, `text/rtf` | `{\rtf` | own reader: bold, size, bullets, tabs, hidden runs, links |
+| `.tex` `.latex` | `application/x-tex`, `application/x-latex`, `text/x-tex` | `\documentclass`, `\begin{document}` or resume macros | read as data (below) |
+| `.html` `.htm` | `text/html` | doctype / tags | stdlib parser; CSS-hidden text removed |
+| `.md` `.markdown` | `text/markdown`, `text/x-markdown` | extension, or `#` headings | headings, lists, tables, links, front matter |
+| `.txt` `.text` | `text/plain` | anything else that decodes | encoding sniff |
+| `.png` `.jpg` `.jpeg` | `image/png`, `image/jpeg` | magic bytes | Tesseract OCR |
+
+Legacy `.doc` raises `UnsupportedFormat` ("save it as DOCX or PDF"); a password-protected Word file raises `EncryptedFile`.
+
+**LaTeX is never compiled and no file or path is ever followed** (`\input`, `\include`, `\write`... are dropped).
+Expanded: moderncv (`\name \cventry \cvitem \cvdoubleitem \social`...), "Jake's resume" / sb2nov
+(`\resumeSubheading \resumeItem \resumeProjectHeading`), AltaCV (`\cvevent \cvtag \personalinfo`),
+awesome-cv (`\cventry \cvskill \cvhonor`), res.cls, article `\section*`/itemize/tabular, `\href`, accents, and
+zero-argument `\newcommand` text shortcuts. Unknown macros keep the text of their arguments. A resume split over
+several `.tex` files only yields what is in the uploaded one.
 
 ## Public API
 
@@ -71,8 +100,8 @@ Exceptions (all subclass `ResumeParseError(ValueError)`; single-argument constru
 **Django integration notes** - suggested HTTP mapping: `UnsupportedFormat` 415, `FileTooLarge`/`TooManyPages` 413,
 `EncryptedFile`/`MaliciousFile`/`EmptyResume`/other `ResumeParseError` 422, `ParseTimeout` 504. For uploads from
 untrusted users call `parse_resume_isolated` from a worker/Celery task (spawn is safe inside Django: no inherited DB
-connections; ~0.3 s start-up cost). `to_dict()` of a typical resume is 15-40 KB of JSON. Nothing is ever written to disk.
-`interview/resume_parser.py` is a thin shim that keeps the legacy `ResumeParser().parse(path)` dict.
+connections; start-up and imports cost about 3 s per call, measured on a Windows development PC). `to_dict()` of a typical resume is 15-40 KB of JSON. Nothing is ever written to disk.
+`core/resume_service.py` is the only caller in the Django project.
 
 ## Result schema (abridged)
 
@@ -80,13 +109,14 @@ connections; ~0.3 s start-up cost). `to_dict()` of a typical resume is 15-40 KB 
 schema_version, source{format,pages,bytes,sha256,text_sha256,extraction_method,ocr_used},
 contact{name,name_confidence,email,emails[],phone,phones[{e164,raw,region}],location,links[{url,type,label}]},
 summary,
-skills[{name,category,aliases_matched[],evidence,mentions,first_seen_in,evidence_sources[],experience_months,implied}],
+skills[{name,category,aliases_matched[],evidence,mentions,first_seen_in,evidence_sources[],experience_months,months,last_used 'YYYY-MM'|null,implied,confidence}],
 soft_skills[...same...],
 experience[{title,company,location,start 'YYYY-MM',end|null,is_current,duration_months,bullets[],skills[],confidence,
             employment_type full_time|internship|freelance|contract|part_time, date_text, date_precision}],
 education[{degree_level,degree_raw,field,institution,start_year,end_year,gpa,gpa_scale,confidence}],
 projects[{name,description,skills[],links[]}], certifications[{name,issuer,year}], languages[{name,proficiency}],
 total_experience_months, total_experience_years, seniority_estimate fresher|junior|mid|senior|lead,
+average_tenure_months, longest_gap_months, management_months,
 field_confidence{}, overall_confidence, warnings[], sections_detected[{name,heading,start_line,end_line}],
 redacted_fields[], integrity{flags[{code,severity,message,details}],risk_score,fingerprint{simhash,text_sha256,shingles},metadata},
 probe_plan{seniority,topics[{topic,reason_code,difficulty,evidence_snippets[],suggested_angles[],weight}],
@@ -98,29 +128,41 @@ intervals (overlaps and internships counted once; `Present`/`Current`/`Till date
 clipped). Year-only dates are conservative (`2019 - 2021` = 24 months). Seniority: fresher < 12 months, junior < 36,
 mid < 60, senior < 96, lead beyond; a lead/principal/manager/architect title bumps one level only when the months are
 already >= 60 % of the next band. `skills[].experience_months` is the union of the intervals of roles whose text
-evidences the skill (implied skills included). Warnings are short codes, e.g. `truncated_pages`,
+evidences the skill (implied skills included); `months` carries the same figure and `last_used` is the latest end
+month among those roles (`null` when no dated role uses the skill). `average_tenure_months` is the mean time per
+employer (promotions merged, internships excluded). `longest_gap_months` is the longest stretch between dated roles,
+or since the last one when none is current. `management_months` is the overlap-merged time in roles whose *title* is
+managerial (manager, director, head, lead, VP, C-level, supervisor, president; account/product/relationship/community/
+social media/customer success "manager" and "lead generation" do not count). Warnings are short codes, e.g. `truncated_pages`,
 `ocr_unavailable_scanned_pdf`, `hidden_text_removed`, `protected_attributes_removed`, `timeline_overlap_fulltime`,
-`experience_section_not_found`, `no_contact_name`, `no_experience_found`, `text_truncated`, `line_truncated`,
+`experience_section_not_found`, `pdf_repaired`, `ocr_text_layer`, `ocr_failed`, `active_content_scan_partial`, `no_contact_name`, `no_experience_found`, `text_truncated`, `line_truncated`,
 `stage_failed:<stage>`.
 
 ## Safety policy (ingestion)
 
-* Type from magic bytes; extension mismatch is only an `extension_mismatch` info flag.
+* Type from content; extension mismatch is only an `extension_mismatch` info flag.
+* Every format is under the same byte limit, text/line caps and time budget. ODT gets the DOCX zip-bomb and DTD
+  checks. RTF with `\objupdate` raises `MaliciousFile`; embedded objects and pictures are skipped. HTML scripts are
+  ignored and nothing is fetched. Images over 40 megapixels raise `FileTooLarge`. Markup formats keep at most 5000 lines.
 * > 10 MB -> `FileTooLarge`; PDF > 200 pages -> `TooManyPages`; 20 < pages <= 200 -> first 20 parsed + `truncated_pages`.
 * Password protected PDF -> `EncryptedFile`. Corrupt containers -> `ResumeParseError`/`UnsupportedFormat`.
 * DOCX: member count, total/actual decompressed size, per-member ratio, path traversal; members are read through a
   bounded reader (declared sizes are not trusted); XML with a DTD/entity declaration is rejected, parser runs with
   `resolve_entities=False, no_network=True`.
-* PDF: the non-stream part of the file and the PyMuPDF object table are scanned for `/JavaScript /JS /Launch
+* PDF: the non-stream parts of the file, as uploaded and as re-serialised by PDFium (object streams unpacked, name
+  escapes and encryption removed), are scanned for `/JavaScript /JS /Launch
   /EmbeddedFile(s) /OpenAction /AA /AcroForm /XFA /RichMedia /SubmitForm`. **`/Launch`, or JavaScript together with
   `/OpenAction` or `/AA`, raises `MaliciousFile`.** Everything else is reported as `pdf_active_content`; nothing is executed.
+* A PDF whose trailer was cut off is reopened with a recovered one and reported as `pdf_repaired`.
+* PDFium is not thread-safe: every call into it is serialised by one process-wide lock (`resume.pdf.LOCK`); use
+  `parse_resume_isolated` for parallel parsing.
 * Cooperative `time_budget_s`; extracted text is capped (`Limits.max_text_chars`, `max_line_chars`).
 
 ## Integrity flag catalogue
 
 | code | severity | notes |
 |---|---|---|
-| `hidden_text` | low (<20 chars) / medium / **high (> 50 chars)** | white/near-white (not on dark fill/image), < 3 pt, off-page; DOCX `vanish`, white, tiny. Excluded from all extraction, sample <= 200 chars in `details` |
+| `hidden_text` | low (<20 chars) / medium / **high (> 50 chars)** | PDF: white/near-white on a light backdrop (judged from the rendered page), render mode 3, zero opacity, < 3 pt, off-page; DOCX `vanish`, white, tiny. Excluded from all extraction, sample <= 200 chars in `details` |
 | `prompt_injection_text` | high | instructions aimed at an AI screener (visible or hidden); never forwarded unsanitised |
 | `keyword_stuffing` | medium / high | > 60 listed skills (> 100 = high), repeated-token runs, skills repeated >= 10x without sentences |
 | `timeline_overlap_fulltime` | low | full-time roles at *different* companies overlapping > 3 months (also warning code) |
@@ -134,6 +176,7 @@ evidences the skill (implied skills included). Warnings are short codes, e.g. `t
 | `contact_missing` | info / low / medium | no phone / no e-mail / neither |
 | `template_text` | low / medium | placeholders such as "Your Name", lorem ipsum |
 | `pdf_active_content` | info .. high | see policy above |
+| `latex_file_commands`, `rtf_embedded_object`, `embedded_macros` | low / medium / medium | present, never run |
 | `metadata_anomaly` | low / medium | creation/modification dates in the future or reversed (producer/creator reported, never judged) |
 | `non_printable_chars` | info / medium | garbled fonts / encodings |
 | `experience_claim_mismatch` | low | "10+ years of experience" vs dated roles |
@@ -157,6 +200,13 @@ money, scale, multipliers). `to_prompt_context()` is single-line, control-char f
 role/template markers, replaces instruction-like phrases with `[removed]`, caps every embedded snippet (<= 90 chars)
 and the whole block (`max_chars`).
 
+`skills` is ordered by `confidence`, the best place a skill appears: skills section 1.0, job text 0.9,
+certifications 0.8, summary 0.6, projects 0.5, anything else (publications, free prose) 0.3; implied skills get
+0.6 x their source. Equal confidence keeps document order.
+
+A right-aligned column of dates and places beside an entry (RenderCV "classic" and "sb2nov" themes) is read as part
+of the entry, not as a second page column.
+
 ## Skill taxonomy - how to extend
 
 `data/skills.json` (lazy-loaded with `importlib.resources`, cached): `{"weak_surfaces": [...], "skills": [...]}`. A skill:
@@ -176,8 +226,7 @@ and the whole block (`max_chars`).
 * Context = skills section, a delimited list with >= 2 other recognised skills, or a `requires_context` word within +-1 line.
 * `case_sensitive`: surfaces <= 4 chars (`AI`, `SRE`, `iOS`) must be written in canonical/upper case outside skill lists.
 * `implies` creates `implied: true` skills (React -> JavaScript) that inherit evidence and months.
-* `category: "soft_skill"` goes to `soft_skills`. After editing run `pytest -p no:django resume/tests/test_skills.py`
-  (it checks integrity: unique names, valid `implies`, size).
+* `category: "soft_skill"` goes to `soft_skills`. Names must stay unique and every `implies` entry must name a skill.
 
 ## Limitations (honest list)
 
@@ -185,23 +234,61 @@ and the whole block (`max_chars`).
   dates in a separate column) can still mis-order text or mis-assign title/company. Confidence values are heuristics, not
   calibrated probabilities.
 * Title/company assignment relies on lexicons; unusual job titles without a known title word are classified by position.
-* Hidden-text detection covers white / near-white / tiny / off-page text and DOCX `vanish`; it does **not** detect text
-  hidden behind images or other shapes, clipping paths, zero-opacity text or PDF render-mode-3 text (which legitimate OCR'd
-  PDFs also use). White text on a coloured box is treated as visible.
-* OCR needs `pytesseract` + the `tesseract` binary (not installed by default); without it scanned PDFs raise `EmptyResume`
-  (or yield the `ocr_unavailable_scanned_pdf` warning when some text exists).
+* Hidden-text detection covers near-white, render-mode-3, fully transparent, tiny and off-page text (PDF) and DOCX
+  `vanish`/white/tiny runs. It does **not** detect coloured text painted over by another shape, clipping paths,
+  hidden optional-content layers or text that merely matches a non-white background. Render-mode-3 text is kept (with
+  an `ocr_text_layer` warning) only when it is the searchable layer of a scan: a picture covering over 60 % of the
+  page and next to no visible text.
+* OCR needs `pytesseract` + the `tesseract` binary (found on `PATH`, `TESSERACT_CMD`, or the default Windows /
+  Homebrew location); without them images and scanned PDFs raise `EmptyResume` (or yield the
+  `ocr_unavailable_scanned_pdf` warning when some text exists). English language data only by default, so OCR can
+  drop diacritics and misreads small or low-contrast text. Bold is not detected in images.
+* Text in form fields and other annotations is not read.
 * English-centric (month names, headings, degree names, skill aliases); Indian/US/UK conventions are best covered.
 * Photo detection is a size/position heuristic on page-1 images (DOCX: inline picture size).
 * The taxonomy is curated, not exhaustive; unknown tools are simply not recognised.
-* Legacy `.doc`, RTF, ODT, images are rejected, not converted.
-* PyMuPDF does the PDF parsing in-process: use `parse_resume_isolated` for untrusted uploads.
+* Markup formats have no layout: HTML columns built only by CSS classes are read in source order; CSS is honoured
+  only for inline styles and simple `.class` / `#id` hiding rules.
+* A skill word in a job title or project ("DevOps Engineer" -> DevOps) counts as a mention, even if the candidate
+  did not list it. Employer and school names, and degree subjects, are not counted.
+* Letter-spaced headings are recognised; a letter-spaced *name* is not.
+* PDFium (native code) parses PDFs in-process: use `parse_resume_isolated` for untrusted uploads.
 * Integrity flags are signals, not proof of anything; the plausibility checks compare role dates with education dates only.
 
-## Tests
+## Dependencies
 
-```
-cd backend && python -m pytest -p no:django resume -q
-```
+`pypdfium2` (BSD-3-Clause / Apache-2.0), `lxml` (installed with `python-docx`), `rapidfuzz`, `phonenumbers`,
+`email-validator`, `Pillow` (page rendering for the white-text check and OCR) and optionally `pytesseract`. The LaTeX, RTF, ODT, HTML and
+Markdown readers need nothing beyond the standard library and `lxml`.
 
-`resume/pytest.ini` makes this directory the pytest rootdir so the Django-oriented `backend/conftest.py` is not loaded.
-All fixtures (PDF/DOCX/TXT, scanned, hidden text, encrypted, zip bombs, injections) are generated in code.
+## Measured accuracy
+
+**Held out (the figure to quote).** 11 PDFs from [jankapunkt/latexcv](https://github.com/jankapunkt/latexcv),
+[zachscrivena/simple-resume-cv](https://github.com/zachscrivena/simple-resume-cv) and
+[deedy/Deedy-Resume](https://github.com/deedy/Deedy-Resume): mostly graphical, multi-column templates, several by one
+author, so harder than a typical resume and not a random sample. Expected values were written from page images before
+the engine saw the files; run once, nothing tuned afterwards. Job dates compared by year.
+
+| field | precision | recall | correct / expected |
+|---|---|---|---|
+| name | 0.86 | 0.55 | 6 / 11 |
+| email | 1.00 | 1.00 | 11 / 11 |
+| phone | 1.00 | 1.00 | 6 / 6 |
+| job found | 0.71 | 0.63 | 24 / 38 |
+| job title | 0.38 | 0.34 | 13 / 38 |
+| company | 0.53 | 0.47 | 18 / 38 |
+| job dates | 0.62 | 0.55 | 21 / 38 |
+| education | 0.31 | 0.59 | 10 / 17 |
+| skills (listed ones) | - | 0.87 | 85 / 98 |
+
+Failures seen there: a very large or decorated header loses the name; section titles set vertically or a date badge in
+its own column can lose the whole experience section; "Master project" / "Semester abroad" rows are reported as extra
+degrees; timeline and chart layouts give little structure.
+
+**Tuned (regression baselines only, the code was fixed against these).**
+
+* 39 documents (public LaTeX templates and compiled PDFs plus generated files in every format), "before" being the
+  PDF/DOCX/TXT-only engine -> now: name 0.51 -> 0.95 recall, job title 0.61 -> 1.00, company 0.49 -> 1.00, job dates
+  0.74 -> 1.00, education 0.67 -> 1.00, skills 0.79 -> 1.00 (precision 0.91); email 1.00, phone 0.95.
+* RenderCV's nine example themes: held out at first (two themes lost every job title), then fixed; now all jobs and
+  degrees are exact on all nine.

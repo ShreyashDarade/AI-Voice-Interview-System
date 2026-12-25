@@ -151,6 +151,3 @@ def has_title_word(text: str) -> bool:
         for t in toks
     )
 
-
-def has_company_cue(text: str) -> bool:
-    return company_score(text) >= 1.0

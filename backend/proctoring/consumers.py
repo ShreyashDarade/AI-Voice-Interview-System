@@ -1,20 +1,24 @@
 """
-WebSocket transport for proctoring.
+Candidate WebSocket transport.
 
-``ProctorMixin`` implements everything session-related (auth, frames, signed
-telemetry batches, back-pressure, escalation) so the dedicated proctoring
-socket and the voice-interview socket behave identically.
+``ProctorMixin`` implements everything session-related (auth, frames, signed telemetry, back-pressure, escalation,
+ownership) so the camera-check socket and the voice-interview socket behave identically.
 
-Wire protocol (v1)
+Wire protocol (v2)
 ------------------
 client -> server
-  binary : 12-byte header ``!Id`` (uint32 frame_seq, float64 client_time_s) + JPEG bytes
-  text   : {"type":"events","seq":int,"sig":str,"payload":str}   payload = JSON array of
-           {"kind","ts","data"}; sig = HMAC-SHA256(telemetry_key, "<session>:<seq>:"+payload)
+  binary : 1-byte tag, then
+             0x01  PCM16 mono 16 kHz microphone audio           (voice socket only)
+             0x02  ``!Id`` (uint32 seq, float64 client time) + JPEG   webcam frame
+             0x03  JPEG                                          screen still
+  text   : {"type":"events","seq":int,"sig":str,"payload":str}   payload = JSON array of {"kind","ts","data"};
+           sig = HMAC-SHA256(telemetry_key, "<session>:<seq>:" + payload)
            {"type":"heartbeat"} | {"type":"complete"}
 server -> client
-  {"type":"ready"|"status"|"notice"|"terminated"|"error", ...}
-Auth: ``Sec-WebSocket-Protocol: proctor.v1, <candidate_token>`` (preferred) or ``?token=``.
+  {"type":"ready"|"status"|"notice"|"terminated"|"completed"|"error", ...}
+Auth: ``Sec-WebSocket-Protocol: proctor.v2, <candidate_token>``.
+
+The socket is accepted before it is refused, because browsers hide the close code of a rejected handshake.
 """
 from __future__ import annotations
 
@@ -23,307 +27,344 @@ import json
 import logging
 import struct
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-from urllib.parse import parse_qs
 
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
 from django.conf import settings
 
-from . import runtime as rt
-from . import services
-from .framework import tokens
-from .framework.detector import Event
-from .framework.types import Action
+from api import metrics
+from api.client_ip import scope_ip
+
+from . import session_push, services
+from . import session_runtime as rt
+from .framework import session_tokens
+from .framework.signal_types import Action, Category, Severity, Signal, Source
 from .models import ProctorSession
 
 logger = logging.getLogger(__name__)
 
-SUBPROTOCOL = 'proctor.v1'
+SUBPROTOCOL = 'proctor.v2'
+TAG_AUDIO, TAG_CAMERA, TAG_SCREEN = 1, 2, 3
+CLOSE_BAD_TOKEN, CLOSE_TERMINATED, CLOSE_UNKNOWN, CLOSE_REPLACED, CLOSE_ENDED, CLOSE_NOT_STARTED, CLOSE_FULL = (
+    4001, 4003, 4004, 4009, 4010, 4012, 4429)
 ALLOWED_EVENT_KINDS = frozenset({'visibility', 'focus', 'fullscreen', 'clipboard', 'contextmenu', 'devtools',
-                                 'displays', 'camera', 'shortcut', 'env'})
+                                 'displays', 'camera', 'shortcut', 'env', 'screen'})
 MAX_BATCH_EVENTS = 50
 MAX_PAYLOAD_BYTES = 32_768
 MAX_EVENT_DATA_BYTES = 2_048
-STATE_SAVE_INTERVAL_S = 30
-TICK_INTERVAL_S = 5
+STATE_SAVE_INTERVAL_S = 15
+TICK_INTERVAL_S = 4
+HEARTBEAT_DB_INTERVAL_S = 8
+SIDE_CAMERA_TIMEOUT_S = 15
 
-_executor: ThreadPoolExecutor | None = None
-RUNTIMES: dict[str, list] = {}          # session_id -> [SessionRuntime, refcount]
-CONNECTIONS: dict[str, 'ProctorMixin'] = {}
-_active = 0
+#: Socket code runs DB work on the default executor. Channels' default sends it all through one thread per process.
+db = partial(database_sync_to_async, thread_sensitive=False)
 
-
-def executor() -> ThreadPoolExecutor:
-    global _executor
-    if _executor is None:
-        _executor = ThreadPoolExecutor(max_workers=max(1, settings.PROCTOR['POOL_SIZE']), thread_name_prefix='proctor')
-    return _executor
+_vision_pool: ThreadPoolExecutor | None = None
+RUNTIMES: dict[str, rt.SessionRuntime] = {}      # lets the camera-check socket hand its calibration to the next one
 
 
-def extract_token(scope) -> str | None:
-    subs = scope.get('subprotocols') or []
-    if SUBPROTOCOL in subs:
-        others = [x for x in subs if x != SUBPROTOCOL]
-        if others:
-            return others[0]
-    q = parse_qs((scope.get('query_string') or b'').decode())
-    return (q.get('token') or [None])[0]
+def vision_pool() -> ThreadPoolExecutor:
+    global _vision_pool
+    if _vision_pool is None:
+        _vision_pool = ThreadPoolExecutor(max_workers=settings.PROCTOR['POOL_SIZE'], thread_name_prefix='vision')
+    return _vision_pool
 
 
-def verify_events(raw_events, now: float) -> list[dict]:
-    """Validate/sanitise a decoded events array. Unknown kinds and oversized data are dropped."""
+def extract_token(scope) -> str:
+    offered = scope.get('subprotocols') or []
+    return next((p for p in offered if p != SUBPROTOCOL), '') if SUBPROTOCOL in offered else ''
+
+
+def clean_events(raw) -> list[dict]:
+    """Validate a decoded events array. Unknown kinds and oversized data are dropped."""
     out = []
-    if not isinstance(raw_events, list):
-        return out
-    for e in raw_events[:MAX_BATCH_EVENTS]:
+    for e in raw[:MAX_BATCH_EVENTS] if isinstance(raw, list) else []:
         if not isinstance(e, dict) or e.get('kind') not in ALLOWED_EVENT_KINDS:
             continue
         data = e.get('data') if isinstance(e.get('data'), dict) else {}
-        if len(json.dumps(data, default=str)) > MAX_EVENT_DATA_BYTES:
-            continue
-        out.append({'kind': e['kind'], 'data': {**data, 'client_ts': e.get('ts')}})
+        if len(json.dumps(data, default=str)) <= MAX_EVENT_DATA_BYTES:
+            out.append({'kind': e['kind'], 'data': {**data, 'client_ts': e.get('ts')}})
     return out
 
 
 class ProctorMixin:
     session_id: str | None = None
-    runtime: 'rt.SessionRuntime | None' = None
+    runtime: rt.SessionRuntime | None = None
+    active_sockets = 0
 
     # -- lifecycle ----------------------------------------------------------------
-    async def proctor_connect(self) -> bool:
-        """Authenticate + attach to the session. Returns False (and closes) on failure."""
-        global _active
-        cfg = settings.PROCTOR
-        url_id = self.scope['url_route']['kwargs'].get('session_id') or self.scope['url_route']['kwargs'].get('interview_id')
-        token = extract_token(self.scope)
+    async def refuse(self, code: int) -> None:
+        await self.close(code=code)
+
+    async def proctor_connect(self) -> ProctorSession | None:
+        """Accept, authenticate and take ownership of the session. Returns None after closing on failure."""
+        await self.accept(subprotocol=SUBPROTOCOL if SUBPROTOCOL in (self.scope.get('subprotocols') or []) else None)
         try:
-            claims = tokens.verify(cfg['TOKEN_SECRET'], token or '', 'candidate')
-        except tokens.TokenError:
-            await self.close(code=4001)
-            return False
-        sid = claims['sub']
-        s = await database_sync_to_async(self._load_session)(sid, url_id)
-        if s is None:
-            await self.close(code=4004)
-            return False
-        if s.is_terminal:
-            await self.close(code=4010)
-            return False
-        if _active >= settings.MAX_CONCURRENT_INTERVIEWS:
-            await self.close(code=4429)
-            return False
+            sid = session_tokens.verify(settings.PROCTOR['TOKEN_SECRET'], extract_token(self.scope), 'candidate')['sub']
+        except session_tokens.TokenError:
+            return await self.refuse(CLOSE_BAD_TOKEN)
+        s = await db(ProctorSession.objects.filter(pk=sid).first)()
+        url = self.scope['url_route']['kwargs']
+        if s is None or str(url.get('session_id') or url.get('interview_id')) not in (str(s.id), str(s.interview_id)):
+            return await self.refuse(CLOSE_UNKNOWN)
+        if ProctorMixin.active_sockets >= settings.MAX_CONCURRENT_INTERVIEWS:
+            metrics.SOCKETS_REFUSED.inc()
+            return await self.refuse(CLOSE_FULL)
+        self.conn_id = str(uuid.uuid4())
+        self._ip = scope_ip(self.scope)
+        self._ua = next((v.decode('latin-1') for k, v in self.scope.get('headers', []) if k == b'user-agent'), '')
+        try:
+            s, gap, issues = await db(services.attach_connection)(sid, self.conn_id, ip=self._ip, user_agent=self._ua)
+        except services.ProctorError:
+            return await self.refuse(CLOSE_ENDED)
 
         self.session_id = sid
-        # a second socket for the same session replaces the first (and is itself evidence)
-        prev = CONNECTIONS.get(sid)
-        if prev is not None and prev is not self:
-            await prev.proctor_kick()
-        CONNECTIONS[sid] = self
-        _active += 1
-        self._counted = True
-
-        if s.state == ProctorSession.State.PAUSED:
-            _, gap = await database_sync_to_async(services.connection_restored)(sid, ip=self._client_ip())
-            self._pending_events = [('connection', {'state': 'reconnected', 'gap_s': gap}, 'server')]
-        else:
-            self._pending_events = []
-
-        entry = RUNTIMES.get(sid)
-        if entry is None:
-            runtime = await database_sync_to_async(rt.build_runtime)(s)
-            entry = RUNTIMES[sid] = [runtime, 0]
-        entry[1] += 1
-        self.runtime = entry[0]
-        self._frame_lock = asyncio.Lock()
-        self._frames_seen = 0
-        self._last_status = 0.0
-        self._last_hb_db = 0.0
-        self._closing = False
-        self._ticker = asyncio.create_task(self._tick_loop())
-        return True
-
-    async def proctor_ready_message(self):
-        s = await database_sync_to_async(ProctorSession.objects.get)(pk=self.session_id)
-        msg = {'type': 'ready', **services.candidate_view(s), 'capabilities': rt.capabilities(),
-               'calibrated': self.runtime.pipeline.baseline.ready}
-        await self.send(text_data=json.dumps(msg))
-        for kind, data, origin in self._pending_events:
-            await self.proctor_event(kind, data, origin)
-        self._pending_events = []
-
-    async def proctor_disconnect(self):
-        global _active
-        if self.session_id is None or not getattr(self, '_counted', False):
-            return
-        self._counted = False
-        _active = max(0, _active - 1)
-        self._closing = True
-        t = getattr(self, '_ticker', None)
-        if t:
-            t.cancel()
-        sid = self.session_id
-        if CONNECTIONS.get(sid) is self:
-            CONNECTIONS.pop(sid, None)
-            entry = RUNTIMES.get(sid)
-            if entry:
-                entry[1] -= 1
-                if entry[1] <= 0:
-                    RUNTIMES.pop(sid, None)
-                await database_sync_to_async(services.save_runtime_state)(
-                    sid, entry[0].pipeline.export_state(), entry[0].frames, entry[0].dropped)
-            await database_sync_to_async(services.connection_lost)(sid)
-        else:                                   # replaced by a newer socket: it owns the runtime now
-            entry = RUNTIMES.get(sid)
-            if entry:
-                entry[1] -= 1
-
-    async def proctor_kick(self):
-        # bookkeeping (active counter, runtime refcount) happens in disconnect(), which always follows close()
-        await self.send(text_data=json.dumps({'type': 'error', 'code': 'replaced',
-                                              'message': 'Session opened elsewhere.'}))
-        await self.close(code=4009)
-
-    @staticmethod
-    def _load_session(sid, url_id):
-        s = ProctorSession.objects.filter(pk=sid).first()
-        if s is None:
-            return None
-        if url_id and str(url_id) not in (str(s.id), str(s.interview_id)):
-            return None
+        ProctorMixin.active_sockets += 1
+        metrics.SOCKETS.inc()
+        await self._subscribe('group_add', sid)
+        self.runtime = RUNTIMES.get(sid) or await db(rt.build_runtime)(s)
+        RUNTIMES[sid] = self.runtime
+        self.runtime.users += 1
+        self._frame_task: asyncio.Task | None = None
+        self._warned_size: asyncio.Task | None = None
+        self._last_status = self._last_hb = 0.0
+        self._done = False
+        self._events: asyncio.Queue = asyncio.Queue(maxsize=500)
+        self._tasks = [asyncio.create_task(self._event_worker()), asyncio.create_task(self._tick_loop())]
+        if gap:
+            self.feed('connection', {'state': 'reconnected', 'gap_s': gap})
+        for issue in issues:
+            self.feed('transport', issue)
         return s
 
-    def _client_ip(self):
-        client = self.scope.get('client')
-        return client[0] if client else None
+    async def proctor_ready(self, s: ProctorSession, **extra) -> None:
+        await self.send_json({'type': 'ready', **services.candidate_view(s), 'capabilities': rt.capabilities(),
+                              'calibrated': self.runtime.pipeline.baseline.ready,
+                              'next_telemetry_seq': s.telemetry_seq + 1, **extra})
 
-    # -- inbound ----------------------------------------------------------------
-    async def proctor_binary(self, data: bytes):
-        cfg = settings.PROCTOR
-        if len(data) < 16 or len(data) > cfg['MAX_FRAME_BYTES']:
+    async def proctor_disconnect(self) -> None:
+        if self.session_id is None:
             return
-        seq, cts = struct.unpack('!Id', data[:12])
-        jpeg, now = data[12:], time.time()
-        rtm = self.runtime
-        if not rtm.allow_frame(now, cfg['MAX_FRAME_RATE_HZ']) or self._frame_lock.locked():
-            rtm.dropped += 1                     # back-pressure: never queue, never fall behind real time
+        sid, self.session_id = self.session_id, None
+        ProctorMixin.active_sockets -= 1
+        metrics.SOCKETS.dec()
+        for t in (*self._tasks, *([self._frame_task] if self._frame_task else [])):
+            t.cancel()
+        await self._subscribe('group_discard', sid)
+        self.runtime.users -= 1
+        if self.runtime.users <= 0:
+            RUNTIMES.pop(sid, None)
+        await db(services.save_runtime_state)(sid, *self.runtime.take_state())
+        await db(services.connection_lost)(sid, self.conn_id)
+
+    async def _subscribe(self, action: str, sid: str) -> None:
+        try:
+            await getattr(self.channel_layer, action)(session_push.group(sid), self.channel_name)
+        except Exception:                      # noqa: BLE001 - without the push layer, polling still delivers every change
+            logger.warning('push layer unreachable (%s)', action)
+
+    async def send_json(self, data: dict) -> None:
+        await self.send(text_data=json.dumps(data, default=str))
+
+    # -- state changes made elsewhere ------------------------------------------------
+    async def session_changed(self, message: dict) -> None:
+        """Channel-layer push (see ``session_push``)."""
+        if message['event'] == 'replaced' and message.get('owner') != self.conn_id:
+            await self._apply_status('replaced', None)
+        elif message['event'] == 'ended':
+            status = await db(services.poll)(self.session_id, self.conn_id)
+            await self._apply_status('ended', status.session if status else None)
+
+    async def _apply_status(self, status: str, s: ProctorSession | None) -> None:
+        if self._done or status == 'ok':
             return
-        async with self._frame_lock:
-            loop = asyncio.get_running_loop()
-            result = await loop.run_in_executor(
-                executor(), partial(rtm.handle_frame, jpeg, seq=seq, client_ts=cts, arrival=now))
-        self._frames_seen += 1
-        if result.error:
-            if result.error.startswith('extract_failed'):
-                logger.warning('frame skipped: %s', result.error)
+        self._done = True
+        if status == 'replaced':
+            await self.send_json({'type': 'error', 'code': 'replaced', 'message': 'This interview was opened somewhere else.'})
+            await self.close(code=CLOSE_REPLACED)
+        elif s is not None and s.state == ProctorSession.State.COMPLETED:
+            await self.send_json({'type': 'completed'})
+            await self.close(code=1000)
+        else:
+            await self.send_json({'type': 'terminated', 'message': 'This interview has ended.'})
+            await self.close(code=CLOSE_TERMINATED)
+
+    # -- inbound: frames ----------------------------------------------------------
+    def proctor_binary(self, tag: int, data: bytes) -> None:
+        """Never awaits, so camera analysis cannot delay microphone audio on the same socket."""
+        cfg, now = settings.PROCTOR, time.time()
+        if len(data) > cfg['MAX_FRAME_BYTES']:
+            if not self._warned_size:
+                self._warned_size = asyncio.create_task(self.send_json(
+                    {'type': 'error', 'code': 'frame_too_large', 'max_bytes': cfg['MAX_FRAME_BYTES']}))
             return
-        if result.signals:
-            res = await database_sync_to_async(services.apply_signals)(self.session_id, result.signals, jpeg=jpeg, now=now)
-            await self._announce(res)
-        if now - self._last_status >= 2.0:
-            self._last_status = now
-            await self.send(text_data=json.dumps({'type': 'status', **result.summary}))
+        if tag == TAG_SCREEN:
+            self.runtime.handle_screen(data)
+        elif tag == TAG_CAMERA and len(data) > 16:
+            busy = self._frame_task is not None and not self._frame_task.done()
+            if busy or not self.runtime.allow_frame(now, cfg['MAX_FRAME_RATE_HZ']):
+                self.runtime.dropped += 1            # back-pressure: never queue, never fall behind real time
+                metrics.FRAMES.labels('dropped').inc()
+                return
+            self._frame_task = asyncio.create_task(self._analyse(data, now))
+
+    async def _analyse(self, data: bytes, now: float) -> None:
+        try:
+            seq, client_ts = struct.unpack('!Id', data[:12])
+            with metrics.FRAME_SECONDS.time():
+                result = await asyncio.get_running_loop().run_in_executor(
+                    vision_pool(), partial(self.runtime.handle_frame, data[12:], seq=seq, client_ts=client_ts, arrival=now))
+            metrics.FRAMES.labels('error' if result.error else 'analysed').inc()
+            if result.error:
+                logger.debug('frame skipped: %s', result.error)
+                return
+            await self._apply(result.signals, now)
+            if not self._done and now - self._last_status >= 1.0:       # _apply may have ended the session
+                self._last_status = now
+                await self.send_json({'type': 'status', **result.summary})
+        except asyncio.CancelledError:
+            raise
+        except Exception:                      # noqa: BLE001
+            logger.exception('frame handling failed')
+
+    # -- inbound: events ----------------------------------------------------------
+    def feed(self, kind: str, data: dict, origin: str = 'server', ts: float | None = None) -> None:
+        """Queue one event for the pipeline. Order is kept; the queue is bounded."""
+        try:
+            self._events.put_nowait((kind, data, origin, ts if ts is not None else time.time()))
+        except asyncio.QueueFull:
+            logger.warning('event queue full; dropping %s', kind)
+
+    async def _event_worker(self) -> None:
+        while True:
+            kind, data, origin, ts = await self._events.get()
+            try:
+                if kind == '__batch__':
+                    await self._on_batch(data)
+                elif kind == '__heartbeat__':
+                    await self._on_heartbeat(ts)
+                else:
+                    signals = await asyncio.to_thread(self.runtime.handle_event, kind, data, origin=origin, ts=ts)
+                    await self._apply(signals)
+            except asyncio.CancelledError:
+                raise
+            except Exception:                  # noqa: BLE001
+                logger.exception('event handling failed: %s', kind)
 
     async def proctor_text(self, data: dict) -> bool:
         """Returns True if the message was a proctoring message and has been handled."""
         t = data.get('type')
         if t == 'events':
-            await self._on_events(data)
+            self.feed('__batch__', data, 'client')
         elif t == 'heartbeat':
-            await self._on_heartbeat()
+            self.feed('__heartbeat__', {}, 'client')
         elif t == 'complete':
-            await database_sync_to_async(services.complete_session)(self.session_id)
-            await self.send(text_data=json.dumps({'type': 'completed'}))
-            await self.close(code=1000)
+            await self.complete()
         else:
             return False
         return True
 
-    async def _on_events(self, data: dict):
+    async def complete(self, reason: str = 'candidate_completed') -> None:
+        # counts must be stored first: the final verdict depends on how much video was analysed
+        await db(services.save_runtime_state)(self.session_id, *self.runtime.take_state())
+        s = await db(services.complete_session)(self.session_id, reason)
+        await self._apply_status('ended', s)
+
+    async def _on_batch(self, data: dict) -> None:
         payload, seq, sig = data.get('payload'), data.get('seq'), data.get('sig')
-        now = time.time()
         if not isinstance(payload, str) or not isinstance(seq, int) or len(payload) > MAX_PAYLOAD_BYTES:
             return
-        key = tokens.derive_session_key(settings.PROCTOR['TOKEN_SECRET'], self.session_id)
-        if not tokens.verify_batch(key, self.session_id, seq, payload, sig or ''):
-            await self.proctor_event('transport', {'issue': 'bad_signature'}, 'server')
+        key = session_tokens.derive_session_key(settings.PROCTOR['TOKEN_SECRET'], self.session_id)
+        if not session_tokens.verify_batch(key, self.session_id, seq, payload, str(sig or '')):
+            self.feed('transport', {'issue': 'bad_signature'})
             return
-        ok, expected = await database_sync_to_async(services.accept_telemetry_seq)(self.session_id, seq)
+        ok, expected = await db(services.accept_telemetry_seq)(self.session_id, seq)
         if not ok:
-            await self.proctor_event('transport', {'issue': 'seq_replay'}, 'server')
+            self.feed('transport', {'issue': 'seq_replay'})
             return
         if seq > expected:
-            await self.proctor_event('transport', {'issue': 'seq_gap', 'missing': seq - expected}, 'server')
+            self.feed('transport', {'issue': 'seq_gap', 'missing': seq - expected})
         try:
-            events = verify_events(json.loads(payload), now)
+            events = clean_events(json.loads(payload))
         except ValueError:
             return
         for e in events:
-            await self.proctor_event(e['kind'], e['data'], 'client')
+            self.feed(e['kind'], e['data'], 'client')
 
-    async def _on_heartbeat(self):
-        now = time.time()
-        self.runtime.pipeline.process_event(Event('heartbeat', now, {}, 'client'))
-        if now - self._last_hb_db >= 10:
-            self._last_hb_db = now
-            ua = next((v.decode() for k, v in self.scope.get('headers', []) if k == b'user-agent'), '')
-            _, issues = await database_sync_to_async(services.heartbeat)(self.session_id, ip=self._client_ip(), user_agent=ua)
-            for i in issues:
-                await self.proctor_event('transport', i, 'server')
-
-    async def proctor_event(self, kind: str, data: dict, origin: str = 'client'):
-        """Feed one event through the pipeline and persist anything that counts."""
-        signals = self.runtime.handle_event(kind, data, origin=origin)
-        if signals:
-            res = await database_sync_to_async(services.apply_signals)(
-                self.session_id, signals, jpeg=self.runtime.last_jpeg)
-            await self._announce(res)
+    async def _on_heartbeat(self, now: float) -> None:
+        await asyncio.to_thread(self.runtime.handle_event, 'heartbeat', {}, origin='client', ts=now)
+        if now - self._last_hb < min(HEARTBEAT_DB_INTERVAL_S, self.runtime.pipeline.policy.heartbeat_timeout_s / 4):
+            return
+        self._last_hb = now
+        status = await db(services.heartbeat)(self.session_id, self.conn_id, ip=self._ip, user_agent=self._ua)
+        await self._apply_status(status.status, status.session)
+        for issue in status.issues:
+            self.feed('transport', issue)
 
     # -- outbound ---------------------------------------------------------------
-    async def _announce(self, res: 'services.ApplyResult'):
+    async def _apply(self, signals, now: float | None = None) -> None:
+        if not signals or self.session_id is None:
+            return
+        r = self.runtime
+        res = await db(services.apply_signals)(self.session_id, signals, jpeg=r.last_jpeg, screen=r.last_screen, now=now)
+        for ev in res.persisted:
+            metrics.SIGNALS.labels(ev.kind).inc()
         d = res.decision
         if d is None:
             return
         if res.terminated:
-            await self.send(text_data=json.dumps({'type': 'terminated', 'message': d.message or
-                                                  'This interview has ended.', 'strikes': d.strikes}))
-            await self.close(code=4003)
-            return
-        if d.new_action and d.message:
-            await self.send(text_data=json.dumps({
-                'type': 'notice', 'level': Action(d.action).name.lower(), 'message': d.message,
-                'strikes': d.strikes, 'max_strikes': services.policy_for(
-                    await database_sync_to_async(ProctorSession.objects.get)(pk=self.session_id)).max_strikes}))
+            if not self._done:
+                self._done = True
+                await self.send_json({'type': 'terminated', 'message': d.message or 'This interview has ended.', 'strikes': d.strikes})
+                await self.close(code=CLOSE_TERMINATED)
+        elif d.new_action and d.message:
+            await self.send_json({'type': 'notice', 'level': Action(d.action).name.lower(), 'message': d.message,
+                                  'strikes': d.strikes, 'max_strikes': r.pipeline.policy.max_strikes})
 
-    async def _tick_loop(self):
-        try:
-            while True:
-                await asyncio.sleep(TICK_INTERVAL_S)
+    async def _tick_loop(self) -> None:
+        while True:
+            await asyncio.sleep(TICK_INTERVAL_S)
+            try:
                 now = time.time()
-                signals = self.runtime.tick(now)
-                if signals:
-                    res = await database_sync_to_async(services.apply_signals)(self.session_id, signals)
-                    await self._announce(res)
-                if now - self.runtime.last_state_save >= STATE_SAVE_INTERVAL_S:
-                    self.runtime.last_state_save = now
-                    await database_sync_to_async(services.save_runtime_state)(
-                        self.session_id, self.runtime.pipeline.export_state(), self.runtime.frames, self.runtime.dropped)
-        except asyncio.CancelledError:
-            raise
-        except Exception:                      # pragma: no cover
-            logger.exception('proctor tick loop crashed')
+                status = await db(services.poll)(self.session_id, self.conn_id)
+                if status is None or status.status != 'ok':
+                    await self._apply_status(status.status if status else 'ended', status.session if status else None)
+                    return
+                if status.session.state == ProctorSession.State.ACTIVE:
+                    await self._apply(await asyncio.to_thread(self.runtime.tick, now))
+                await self._check_side_camera(status.session, now)
+                await self.on_tick(status.session, now)
+                if now - self.runtime.last_save >= STATE_SAVE_INTERVAL_S:
+                    await db(services.save_runtime_state)(self.session_id, *self.runtime.take_state())
+            except asyncio.CancelledError:
+                raise
+            except Exception:                  # noqa: BLE001
+                logger.exception('tick failed')
+
+    async def _check_side_camera(self, s: ProctorSession, now: float) -> None:
+        if not self.runtime.pipeline.policy.require_side_camera:
+            return
+        on = s.side_camera_at is not None and now - s.side_camera_at.timestamp() < SIDE_CAMERA_TIMEOUT_S
+        await self.send_json({'type': 'side_camera', 'on': on})
+        if not on and s.state == ProctorSession.State.ACTIVE:
+            await self._apply([Signal(kind='side_camera_missing', category=Category.DEVICE, source=Source.SYSTEM, confidence=0.9,
+                                      severity=Severity.MEDIUM, ts=now)])
+
+    async def on_tick(self, s: ProctorSession, now: float) -> None:
+        """Hook for the voice socket."""
 
 
 class ProctorConsumer(ProctorMixin, AsyncWebsocketConsumer):
-    """Dedicated proctoring socket: frames + telemetry only (no voice)."""
+    """Camera check before the interview, or proctoring for an interview held elsewhere (frames + telemetry, no voice)."""
 
     async def connect(self):
-        if not await self.proctor_connect():
-            return
-        subs = self.scope.get('subprotocols') or []
-        await self.accept(subprotocol=SUBPROTOCOL if SUBPROTOCOL in subs else None)
-        await self.proctor_ready_message()
+        s = await self.proctor_connect()
+        if s is not None:
+            await self.proctor_ready(s)
 
     async def disconnect(self, code):
         await self.proctor_disconnect()
@@ -331,14 +372,12 @@ class ProctorConsumer(ProctorMixin, AsyncWebsocketConsumer):
     async def receive(self, text_data=None, bytes_data=None):
         if self.session_id is None:
             return
-        try:
-            if bytes_data:
-                await self.proctor_binary(bytes_data)
-            elif text_data:
-                if len(text_data) > settings.PROCTOR['MAX_WS_MESSAGE_BYTES']:
-                    return
-                data = json.loads(text_data)
-                if not await self.proctor_text(data):
-                    await self.send(text_data=json.dumps({'type': 'error', 'code': 'unknown_type'}))
-        except json.JSONDecodeError:
-            await self.send(text_data=json.dumps({'type': 'error', 'code': 'invalid_json'}))
+        if bytes_data:
+            self.proctor_binary(bytes_data[0], bytes_data[1:])
+        elif text_data and len(text_data) <= settings.PROCTOR['MAX_WS_MESSAGE_BYTES']:
+            try:
+                handled = await self.proctor_text(json.loads(text_data))
+            except (json.JSONDecodeError, AttributeError):
+                handled = False
+            if not handled:
+                await self.send_json({'type': 'error', 'code': 'bad_message'})

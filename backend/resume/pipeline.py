@@ -1,31 +1,37 @@
 """The orchestration layer: ``parse_resume`` and ``parse_resume_isolated``."""
 from __future__ import annotations
 
-import os
-import re
+import logging
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from . import contact as contact_mod
-from .dates import merge_intervals, union_months
+from .dates import union_months
 from .education import parse_education
 from .errors import EmptyResume, ParseTimeout, ResumeParseError
-from .experience import parse_experience, seniority_from, valid_interval
+from .experience import (
+    average_tenure_months, longest_gap_months, management_months, parse_experience, seniority_from, valid_interval,
+)
 from .extract import ExtractedDoc, Line, extract_docx, extract_pdf, extract_txt, lines_to_text
+from .latex import extract_tex
+from .ocr import extract_image
+from .odt import extract_odt
+from .rtf import extract_rtf
+from .web import extract_html, extract_markdown
 from .extras import build_summary, fallback_summary, parse_certifications, parse_languages, parse_projects
 from .integrity import build_integrity, make_fingerprint
 from .models import (
-    SCHEMA_VERSION, Contact, EducationEntry, ExperienceEntry, Link, ParsedResume, SourceInfo,
+    Contact, EducationEntry, ExperienceEntry, ParsedResume, SourceInfo,
 )
 from .plan import build_probe_plan
 from .privacy import strip_protected
 from .sections import Section, segment, split_inline_labels
 from .skills import Hit, aggregate, closure, get_taxonomy, match_lines
-from .util import Deadline
+from .text_utils import Deadline, ym_str
 from .validate import Limits, sniff_and_validate
 
 BytesLike = Union[bytes, bytearray, memoryview, str, Path]
-_STRICT = lambda: os.environ.get("RESUME_STRICT") == "1"   # noqa: E731  (tests re-raise stage errors)
+_log = logging.getLogger(__name__)
 
 _IGNORE_FOR_SKILLS = {"references", "declaration", "personal", "interests"}
 _IGNORE_FOR_CONTACT = {"references", "declaration"}
@@ -37,9 +43,8 @@ def _stage(name: str, warnings: List[str], default: Any, fn: Callable[[], Any], 
         return fn()
     except (ParseTimeout, ResumeParseError):
         raise
-    except Exception:
-        if _STRICT():
-            raise
+    except Exception as exc:
+        _log.warning("resume stage %s failed: %s", name, type(exc).__name__)     # type only: no resume text in logs
         warnings.append(f"stage_failed:{name}")
         return default
 
@@ -79,7 +84,7 @@ def parse_resume(
     default_region: str = "US",
     limits: Optional[Limits] = None,
 ) -> ParsedResume:
-    """Parse a PDF / DOCX / TXT resume into a :class:`ParsedResume`.
+    """Parse a resume (see :data:`resume.validate.SUPPORTED_EXTENSIONS`) into a :class:`ParsedResume`.
 
     Raises :class:`~resume.errors.ResumeParseError` subclasses for hard failures;
     sub-stage failures never raise (they add a ``stage_failed:<stage>`` warning).
@@ -94,6 +99,18 @@ def parse_resume(
         doc: ExtractedDoc = extract_pdf(sn.data, limits, deadline, ocr=ocr)
     elif sn.fmt == "docx":
         doc = extract_docx(sn.data, limits, deadline)
+    elif sn.fmt == "odt":
+        doc = extract_odt(sn.data, limits, deadline)
+    elif sn.fmt == "rtf":
+        doc = extract_rtf(sn.data, deadline)
+    elif sn.fmt == "tex":
+        doc = extract_tex(sn.data, deadline)
+    elif sn.fmt == "html":
+        doc = extract_html(sn.data, deadline)
+    elif sn.fmt == "md":
+        doc = extract_markdown(sn.data, deadline)
+    elif sn.fmt in ("png", "jpg"):
+        doc = extract_image(sn.data, deadline, ocr=ocr)
     else:
         doc = extract_txt(sn.data)
     deadline.check("extract")
@@ -172,7 +189,6 @@ def parse_resume(
     # ---- skills -------------------------------------------------------------------------
     skill_texts = ["" if line_sec[i] in _IGNORE_FOR_SKILLS else lines[i].text for i in range(n)]
     hits: List[Hit] = _stage("skills", warnings, [], lambda: match_lines(skill_texts, line_sec), deadline)
-    agg = aggregate(hits, line_sec) if hits else None
     hits_by_line: Dict[int, List[Hit]] = {}
     for h in hits:
         hits_by_line.setdefault(h.line, []).append(h)
@@ -208,7 +224,6 @@ def parse_resume(
             warnings.append("experience_section_not_found")
             for e in entries:
                 e.confidence = round(e.confidence * 0.8, 3)
-        today_clip = None
         for e in entries:
             if e.line_range:
                 a, b = e.line_range
@@ -229,6 +244,27 @@ def parse_resume(
         return out
 
     education = _stage("education", warnings, [], education_stage, deadline)
+
+    # words that are only an employer / school name ("Stripe") or a degree subject are not skills
+    orgs = [o.lower() for o in [e.company for e in experience] + [e.institution for e in education] if o]
+
+    def is_skill_use(h: Hit) -> bool:
+        if line_sec[h.line] == "skills":
+            return True
+        low = lines[h.line].text.lower()
+        if any(h.surface.lower() in o and o in low for o in orgs):
+            return False
+        return line_sec[h.line] != "education" or lines[h.line].text.count(",") >= 2
+
+    hits = [h for h in hits if is_skill_use(h)]
+    hits_by_line.clear()
+    for h in hits:
+        hits_by_line.setdefault(h.line, []).append(h)
+    for e in experience:
+        if e.line_range:
+            e.skills = names_for_lines(*e.line_range)
+            e.skill_idx = closure(idx_for_lines(*e.line_range), tax)
+    agg = aggregate(hits, line_sec) if hits else None
 
     projects = _stage("projects", warnings, [], lambda: [
         p for reg in _region(lines, sections, ["projects"]) for p in parse_projects(reg, names_for_lines)
@@ -260,8 +296,9 @@ def parse_resume(
     soft_out = agg.soft_skills if agg else []
     if agg:
         for idx, sk in agg.by_index.items():
-            iv_s = [valid_interval(e) for e in experience if idx in e.skill_idx]
-            sk.experience_months = union_months([iv for iv in iv_s if iv])
+            used = [iv for iv in (valid_interval(e) for e in experience if idx in e.skill_idx) if iv]
+            sk.experience_months = sk.months = union_months(used)
+            sk.last_used = ym_str(max(end for _, end in used)) if used else None
         # skills for entries come from experience stage; projects-only skills keep 0 months
 
     skill_stats: List[Dict[str, Any]] = []
@@ -285,6 +322,8 @@ def parse_resume(
         education=education, projects=projects, certifications=certifications, languages=languages,
         total_experience_months=total_months, total_experience_years=round(total_months / 12, 2),
         seniority_estimate=seniority, warnings=warnings,
+        average_tenure_months=average_tenure_months(experience), longest_gap_months=longest_gap_months(experience),
+        management_months=management_months(experience),
         sections_detected=[s.to_dict() for s in sections], redacted_fields=redacted, text=text,
     )
 
@@ -348,8 +387,17 @@ def _isolated_worker(payload: Tuple[Any, Optional[str], Dict[str, Any]]) -> Dict
     limits = kwargs.pop("limits_dict", None)
     if limits:
         kwargs["limits"] = Limits(**limits)
-    include_text = kwargs.pop("include_text", False)
-    return parse_resume(src, filename, **kwargs).to_dict(include_text=include_text)
+    include_text, include_images = kwargs.pop("include_text", False), kwargs.pop("include_images", False)
+    parsed = parse_resume(src, filename, **kwargs)
+    out = parsed.to_dict(include_text=include_text)
+    if include_images:
+        from .page_images import page_images
+
+        try:
+            out["images"] = page_images(src, parsed.source.format)
+        except Exception:  # the pictures are a help, not a requirement
+            out["images"] = []
+    return out
 
 
 def _set_rlimit(max_memory_mb: Optional[int]) -> None:
@@ -375,7 +423,7 @@ def parse_resume_isolated(
     default_region: str = "US",
     limits: Optional[Limits] = None,
     include_text: bool = False,
-    _target: Optional[Callable[[Any], Any]] = None,
+    include_images: bool = False,
 ) -> Dict[str, Any]:
     """Run :func:`parse_resume` in a short-lived *spawned* worker process and return ``to_dict()``.
 
@@ -383,8 +431,11 @@ def parse_resume_isolated(
     process: after ``hard_timeout_s`` the worker is killed and :class:`ParseTimeout` is raised; a crashed
     worker raises :class:`ResumeParseError`.  Documented exceptions of :func:`parse_resume` propagate
     unchanged.  Safe to call from Django views / Celery tasks (spawn, not fork, so no inherited DB
-    connections or locks); each call pays ~0.2-0.5 s of interpreter start-up, so use it for
+    connections or locks); each call pays for interpreter start-up and imports (about 3 s measured on a
+    Windows development PC), so use it for
     untrusted uploads and keep ``parse_resume`` for trusted/batch use.
+
+    ``include_images`` adds ``images``: JPEG pictures of the first pages (PDF and photos only).
     """
     import concurrent.futures as cf
     import multiprocessing as mp
@@ -399,13 +450,13 @@ def parse_resume_isolated(
             filename = Path(path_or_bytes).name
         path_or_bytes = load_bytes(path_or_bytes, lim)
     kwargs: Dict[str, Any] = {"time_budget_s": time_budget_s, "ocr": ocr, "default_region": default_region,
-                              "include_text": include_text}
+                              "include_text": include_text, "include_images": include_images}
     if limits:
         kwargs["limits_dict"] = limits.__dict__.copy()
     ctx = mp.get_context("spawn")
     ex = cf.ProcessPoolExecutor(max_workers=1, mp_context=ctx, initializer=_set_rlimit, initargs=(max_memory_mb,))
     try:
-        fut = ex.submit(_target or _isolated_worker, (bytes(path_or_bytes), filename, kwargs))
+        fut = ex.submit(_isolated_worker, (bytes(path_or_bytes), filename, kwargs))
         try:
             return fut.result(timeout=hard_timeout_s)
         except cf.TimeoutError:

@@ -13,13 +13,13 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping
+from typing import Any, Mapping
 
-from ..vision import attention as attention_mod
-from ..vision.baseline import Baseline
-from .detector import Event, EventDetector, FeatureExtractor, FrameContext, FrameDetector, build_detectors
+from ..vision import gaze_features as attention_mod
+from ..vision.pose_baseline import Baseline
+from .detector_base import Event, EventDetector, FeatureExtractor, FrameContext, FrameDetector, build_detectors
 from .policy import Policy
-from .types import Frame, Signal
+from .signal_types import Frame, Signal
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,10 @@ class Pipeline:
         self.policy = policy
         self.extractor = extractor
         self.objects_every = max(1, objects_every)
-        dets = build_detectors(policy.detectors, policy.detector_config)
+        config = {**policy.detector_config, 'connectivity': {'max_reconnects': policy.max_reconnects,
+                                                             **policy.detector_config.get('connectivity', {})},
+                  'screen_share': {'required': policy.require_screen_share}}
+        dets = build_detectors(policy.detectors, config)
         self.frame_detectors = [d for d in dets if isinstance(d, FrameDetector)]
         self.event_detectors = [d for d in dets if isinstance(d, EventDetector)]
         self.detectors = dets

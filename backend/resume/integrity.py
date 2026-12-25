@@ -48,13 +48,13 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 from .dates import gaps, merge_intervals
 from .experience import valid_interval
 from .models import EducationEntry, ExperienceEntry
 from .privacy import find_injection_phrases
-from .util import current_ym, norm_key, ym_str
+from .text_utils import current_ym, norm_key, ym_str
 
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 _RISK_WEIGHT = {"high": 0.45, "medium": 0.2, "low": 0.07, "info": 0.0}

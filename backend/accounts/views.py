@@ -1,0 +1,298 @@
+"""Organisation, members, API key and webhooks for signed-in recruiters."""
+from __future__ import annotations
+
+import hashlib
+import secrets
+from datetime import timedelta
+
+from django.conf import settings
+from django.db import IntegrityError, transaction
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from django.utils.decorators import method_decorator
+from django.views.decorators.csrf import ensure_csrf_cookie
+from rest_framework import serializers, status
+from rest_framework.authentication import SessionAuthentication
+from rest_framework.exceptions import APIException
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from api.throttling import WriteScopedThrottle
+from interview.interviewer_prompts import LANGUAGES
+from llm.model_factory import PURPOSES, ModelFactory
+from llm.providers import PROVIDERS, InvalidKey, ProviderUnreachable, check_key, describe
+from proctoring import webhooks
+from proctoring.framework.policy import ACCOMMODATIONS, PRESETS
+from proctoring.models import Tenant, WebhookDelivery
+
+from .encryption import decrypt, encrypt
+from .models import AiChoice, AiKey, AuditLog, MemberInvite, Membership, Role
+from .services import audit
+
+OWNER_ONLY = (Role.OWNER,)
+
+
+@method_decorator(ensure_csrf_cookie, name='get')
+class MeView(APIView):
+    """Who is signed in. Always 200, and sets the CSRF cookie the web app needs."""
+    authentication_classes = [SessionAuthentication]
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        user = request.user
+        m = Membership.objects.select_related('tenant').filter(user=user).first() if user.is_authenticated else None
+        return Response({
+            'user': {'email': user.email} if user.is_authenticated else None,
+            'organisation': m and {'id': str(m.tenant_id), 'name': m.tenant.name, 'role': m.role},
+            'features': {'email': settings.EMAIL_ENABLED},
+            # purposes that still lack a model; interviews need none missing
+            'ai_missing': ModelFactory(m.tenant).missing if m else [],
+            'languages': LANGUAGES, 'policies': sorted(PRESETS), 'accommodations': sorted(ACCOMMODATIONS)})
+
+
+class OrganisationSerializer(serializers.ModelSerializer):
+    name = serializers.CharField(max_length=120)
+    default_policy = serializers.ChoiceField(choices=sorted(PRESETS), required=False)
+    evidence_retention_days = serializers.IntegerField(min_value=1, max_value=730, allow_null=True, required=False)
+    webhook_url = serializers.URLField(allow_blank=True, required=False)
+
+    class Meta:
+        model = Tenant
+        fields = ['name', 'default_policy', 'evidence_retention_days', 'webhook_url', 'api_key_prefix']
+        read_only_fields = ['api_key_prefix']
+
+    def validate_webhook_url(self, url):
+        if url:
+            try:
+                webhooks.resolve_public(url)
+            except webhooks.UnsafeUrl as exc:
+                raise serializers.ValidationError(str(exc))
+        return url
+
+
+class CreateOrganisationView(APIView):
+    """First step after sign-up. A user belongs to one organisation."""
+    authentication_classes = [SessionAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        name = serializers.CharField(max_length=120, min_length=2).run_validation(request.data.get('name'))
+        try:
+            with transaction.atomic():
+                tenant, _ = Tenant.create_with_key(name)
+                Membership.objects.create(user=request.user, tenant=tenant, role=Role.OWNER)
+        except IntegrityError:
+            return Response({'error': 'already_member', 'detail': 'You already belong to an organisation.'}, status=409)
+        return Response({'id': str(tenant.id), 'name': tenant.name, 'role': Role.OWNER}, status=status.HTTP_201_CREATED)
+
+
+class OrganisationView(APIView):
+    write_roles = OWNER_ONLY
+
+    def get(self, request):
+        return Response(OrganisationSerializer(request.tenant).data)
+
+    def patch(self, request):
+        ser = OrganisationSerializer(request.tenant, data=request.data, partial=True)
+        ser.is_valid(raise_exception=True)
+        ser.save()
+        audit(request, 'organisation.updated', request.tenant, fields=sorted(ser.validated_data))
+        return Response(ser.data)
+
+
+class ApiKeyView(APIView):
+    write_roles = OWNER_ONLY
+
+    def post(self, request):
+        """Issue a new key. The previous one stops working."""
+        key = request.tenant.rotate_key()
+        audit(request, 'api_key.rotated', request.tenant)
+        return Response({'api_key': key})
+
+
+class ProviderUnavailable(APIException):
+    status_code = 503
+    default_code = 'provider_unavailable'
+
+
+def _check(provider: str, key: str) -> list[dict]:
+    try:
+        models = check_key(provider, key)
+    except InvalidKey as exc:
+        raise serializers.ValidationError({'api_key': str(exc)})
+    except ProviderUnreachable as exc:
+        raise ProviderUnavailable(str(exc))
+    if not models:
+        raise serializers.ValidationError({'api_key': 'The key is valid, but it cannot use any model. Check its quota and billing.'})
+    return models
+
+
+def _ai_state(tenant) -> dict:
+    f = ModelFactory(tenant)
+    return {'providers': describe(),
+            'keys': [{'provider': k.provider, 'ends_with': k.ends_with, 'checked_at': k.checked_at, 'models': k.models}
+                     for k in AiKey.objects.filter(tenant=tenant).order_by('id')],
+            'choices': {p: f.chosen(p) for p in PURPOSES}, 'missing': f.missing}
+
+
+class AiView(APIView):
+    """The organisation's AI keys, what they can use, and which model does what."""
+    read_roles = write_roles = OWNER_ONLY
+
+    def get(self, request):
+        return Response(_ai_state(request.tenant))
+
+    def patch(self, request):
+        """Choose models: ``{"voice": "google:gemini-live-1"}``, or ``{"provider": "openai"}`` to run all it can do on one provider.
+        Only models a saved key can use are accepted."""
+        f, picks = ModelFactory(request.tenant), {}
+        wanted = dict(request.data)
+        if provider := wanted.pop('provider', None):
+            wanted = {p: m for p in PURPOSES if (m := f.suggested(p, str(provider)))} | wanted
+            if not wanted:
+                raise serializers.ValidationError({'provider': 'There is no key for this provider.'})
+        for purpose, spec in wanted.items():
+            if purpose not in PURPOSES or spec not in {m['id'] for m in f.available(PURPOSES[purpose])}:
+                raise serializers.ValidationError({purpose: 'None of your keys can use this model for this.'})
+            picks[f'{purpose}_model'] = spec
+        AiChoice.objects.update_or_create(tenant=request.tenant, defaults=picks)
+        audit(request, 'ai.models_chosen', request.tenant, **picks)
+        return Response(_ai_state(request.tenant))
+
+
+class AiKeysView(APIView):
+    """Add or replace a key. It is checked first, model by model; this takes up to half a minute."""
+    write_roles = OWNER_ONLY
+    throttle_classes = [WriteScopedThrottle]
+    throttle_scope = 'ai'
+
+    def post(self, request):
+        provider = serializers.ChoiceField(choices=list(PROVIDERS)).run_validation(request.data.get('provider'))
+        key = serializers.CharField(max_length=400).run_validation(request.data.get('api_key'))
+        models = _check(provider, key)
+        AiKey.objects.update_or_create(tenant=request.tenant, provider=provider, defaults={
+            'key_encrypted': encrypt(key), 'ends_with': key[-4:], 'models': models})
+        audit(request, 'ai.key_saved', request.tenant, provider=provider, models=len(models))
+        return Response(_ai_state(request.tenant), status=201)
+
+
+class AiKeyView(APIView):
+    write_roles = OWNER_ONLY
+    throttle_classes = [WriteScopedThrottle]
+    throttle_scope = 'ai'
+
+    def _row(self, request, provider):
+        return get_object_or_404(AiKey, tenant=request.tenant, provider=provider)
+
+    def post(self, request, provider):
+        """Check the saved key again, for example after its quota changed."""
+        row = self._row(request, provider)
+        row.models = _check(provider, decrypt(row.key_encrypted))
+        row.save()
+        return Response(_ai_state(request.tenant))
+
+    def delete(self, request, provider):
+        self._row(request, provider).delete()
+        audit(request, 'ai.key_removed', request.tenant, provider=provider)
+        return Response(_ai_state(request.tenant))
+
+
+class WebhookView(APIView):
+    read_roles = write_roles = OWNER_ONLY
+
+    def get(self, request):
+        rows = WebhookDelivery.objects.filter(tenant=request.tenant).order_by('-created_at')[:50]
+        return Response({'secret': request.tenant.webhook_secret, 'deliveries': [
+            {'id': str(d.id), 'event_type': d.event_type, 'status': d.status, 'attempts': d.attempts,
+             'last_error': d.last_error, 'created_at': d.created_at} for d in rows]})
+
+    def post(self, request):
+        """Send a ping to the configured URL."""
+        d = webhooks.queue(request.tenant, 'ping', {'message': 'Webhook configured'})
+        if d is None:
+            return Response({'error': 'no_webhook_url', 'detail': 'Save a webhook URL first.'}, status=409)
+        return Response({'id': str(d.id)}, status=202)
+
+
+class MembersView(APIView):
+    write_roles = OWNER_ONLY
+
+    def get(self, request):
+        members = Membership.objects.filter(tenant=request.tenant).select_related('user').order_by('created_at')
+        invites = MemberInvite.objects.filter(tenant=request.tenant, accepted_at=None, expires_at__gt=timezone.now())
+        return Response({'members': [{'id': m.pk, 'email': m.user.email, 'role': m.role, 'you': m.user_id == request.user.pk} for m in members],
+                         'invites': [{'id': str(i.id), 'email': i.email, 'role': i.role, 'expires_at': i.expires_at} for i in invites]})
+
+    def post(self, request):
+        """Create a single-use join link."""
+        email = serializers.EmailField().run_validation(request.data.get('email'))
+        role = serializers.ChoiceField(choices=Role.choices).run_validation(request.data.get('role', Role.RECRUITER))
+        token = secrets.token_urlsafe(24)
+        inv = MemberInvite.objects.create(
+            tenant=request.tenant, email=email.lower(), role=role, invited_by=request.user,
+            token_hash=hashlib.sha256(token.encode()).hexdigest(), expires_at=timezone.now() + timedelta(days=7))
+        audit(request, 'member.invited', inv, email=email, role=role)
+        return Response({'id': str(inv.id), 'url': f'{settings.APP_BASE_URL}/join/{token}'}, status=201)
+
+
+class MemberView(APIView):
+    write_roles = OWNER_ONLY
+
+    def _member(self, request, pk):
+        return Membership.objects.select_related('user').filter(pk=pk, tenant=request.tenant).first()
+
+    def patch(self, request, pk):
+        role = serializers.ChoiceField(choices=Role.choices).run_validation(request.data.get('role'))
+        return self._change(request, pk, role)
+
+    def delete(self, request, pk):
+        return self._change(request, pk, None)
+
+    @transaction.atomic
+    def _change(self, request, pk, role):
+        Tenant.objects.select_for_update().get(pk=request.tenant.pk)       # serialises the last-owner check
+        m = self._member(request, pk)
+        if m is None:
+            return Response({'error': 'not_found'}, status=404)
+        last_owner = m.role == Role.OWNER and Membership.objects.filter(tenant=request.tenant, role=Role.OWNER).count() == 1
+        if last_owner and role != Role.OWNER:
+            return Response({'error': 'last_owner', 'detail': 'An organisation needs at least one owner.'}, status=409)
+        if role is None:
+            audit(request, 'member.removed', m, email=m.user.email)
+            m.delete()
+        else:
+            m.role = role
+            m.save(update_fields=['role'])
+            audit(request, 'member.role_changed', m, email=m.user.email, role=role)
+        return Response(status=204)
+
+
+class JoinView(APIView):
+    """Accept a member invitation as the signed-in user."""
+    authentication_classes = [SessionAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    @transaction.atomic
+    def post(self, request, token):
+        inv = MemberInvite.objects.select_for_update().select_related('tenant').filter(
+            token_hash=hashlib.sha256(token.encode()).hexdigest(), accepted_at=None, expires_at__gt=timezone.now()).first()
+        if inv is None:
+            return Response({'error': 'invite_not_found', 'detail': 'This link is not valid any more.'}, status=404)
+        if inv.email != request.user.email.lower():
+            return Response({'error': 'wrong_account', 'detail': f'This invitation is for {inv.email}. Sign in with that address.'}, status=403)
+        if Membership.objects.filter(user=request.user).exists():
+            return Response({'error': 'already_member', 'detail': 'You already belong to an organisation.'}, status=409)
+        Membership.objects.create(user=request.user, tenant=inv.tenant, role=inv.role)
+        inv.accepted_at = timezone.now()
+        inv.save(update_fields=['accepted_at'])
+        return Response({'name': inv.tenant.name, 'role': inv.role})
+
+
+class AuditLogView(APIView):
+    read_roles = OWNER_ONLY
+
+    def get(self, request):
+        rows = AuditLog.objects.filter(tenant=request.tenant)[:200]
+        return Response([{'at': r.created_at, 'actor': r.actor, 'action': r.action, 'object_type': r.object_type,
+                          'object_id': r.object_id, 'details': r.details} for r in rows])

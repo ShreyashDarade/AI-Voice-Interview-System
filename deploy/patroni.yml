@@ -1,0 +1,19 @@
+# Node name, addresses and passwords come from PATRONI_* environment variables (docker-compose.ha.yml).
+scope: interview
+bootstrap:
+  dcs:
+    ttl: 20                          # a dead primary is replaced within about 20 s
+    loop_wait: 5
+    retry_timeout: 5
+    maximum_lag_on_failover: 1048576
+    synchronous_mode: true           # an acknowledged write is on two nodes: failover loses nothing
+    postgresql:
+      use_pg_rewind: true
+      parameters: {max_connections: 200, wal_level: replica, hot_standby: "on", max_wal_senders: 10, wal_log_hints: "on"}
+  initdb: [{encoding: UTF8}, data-checksums]
+  pg_hba:
+    - host replication replicator all scram-sha-256
+    - host all all all scram-sha-256
+postgresql:
+  data_dir: /var/lib/postgresql/data/pgdata
+  bin_dir: /usr/lib/postgresql/17/bin

@@ -4,7 +4,8 @@ from __future__ import annotations
 import re
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from .dates import find_date_ranges, strip_ranges
+from .dates import MONTHS, find_date_ranges, strip_ranges
+from .experience import is_location_text
 from .extract import Line
 from .models import EducationEntry
 
@@ -25,7 +26,7 @@ _DEGREE_SPECS: List[Tuple[str, List[str], List[str]]] = [
                   r"B\.\s?S\.", r"BS", r"B\.\s?A\.", r"BA"],
      [r"bachelor'?s?" + _OF, r"undergraduate", r"baccalaureate"]),
     ("associate", [r"A\.\s?A\.\s?S\.?", r"AAS", r"A\.\s?S\.", r"A\.\s?A\.", r"AS", r"AA"],
-     [r"associate'?s?\s+degree", r"associate\s+of\s+[A-Za-z]+(?:\s+[A-Za-z]+){0,2}", r"associate\s+in\s+[A-Za-z]+"]),
+     [r"associate'?s?\s+degree", r"associate'?s?\s+of\s+[A-Za-z]+(?:\s+[A-Za-z]+){0,2}", r"associate'?s?\s+in\s+[A-Za-z]+(?:\s+[A-Za-z]+)?"]),
     ("diploma", [r"PGD"], [r"post\s*graduate\s+diploma", r"advanced\s+diploma", r"diploma", r"polytechnic"]),
     ("high_school", [r"HSC", r"SSC", r"XII", r"ISC", r"GED", r"A[- ]levels?"],
      [r"high\s+school", r"higher\s+secondary", r"senior\s+secondary", r"secondary\s+school", r"12th", r"10th", r"class\s+(?:10|12|x|xii)",
@@ -119,6 +120,10 @@ def extract_gpa(text: str) -> Tuple[Optional[float], Optional[float]]:
 def _clean_field(raw: str) -> str:
     f = raw.strip(" ,.;:-–—()")
     f = re.sub(r"\s+", " ", f)
+    words = f.split()
+    while words and words[-1].strip(".").lower() in MONTHS:          # "Liberal Arts Aug. 2014", cut at the year
+        words.pop()
+    f = " ".join(words)
     if not f or len(f) < 2 or len(f) > 70 or len(f.split()) > 9:
         return ""
     if _STOP_FIELD.search(f) or _INST_CUES.search(f) or re.search(r"\d{4}", f):
@@ -266,6 +271,16 @@ def parse_education(region: Sequence[Tuple[int, Line]], fallback: bool = False) 
         texts = [region[j][1].text for j in idxs]
         blob = " | ".join(texts)
         field = extract_field(line, e, raw)
+        if not field:                 # "PhD Princeton University, PhD in Computer Science"
+            again = re.search(re.escape(raw) + r"\s+in\s+([^,\t|(–—]+)", line)
+            field = _clean_field(again.group(1)) if again else ""
+        if not field:
+            # "PhD  Princeton University, Computer Science": the subject follows the school
+            after = [p.strip() for p in line[e:].strip().split("\t")[0].split(",")]
+            if len(after) == 2 and _INST_CUES.search(after[0]) and not _INST_CUES.search(after[1]):
+                field = _clean_field(after[1])
+                if field and is_location_text(field):
+                    field = ""
         # institution: own line first, then neighbours
         inst = extract_institution(re.sub(re.escape(raw), " ", line, count=1))
         if not inst:

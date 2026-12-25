@@ -1,0 +1,70 @@
+# Adds database failover:   docker compose -f docker-compose.yml -f docker-compose.ha.yml up --build -d
+#
+# Two PostgreSQL nodes under Patroni and three etcd nodes that elect the primary. Applications list both nodes in
+# DATABASE_HOSTS and follow the primary. For real protection, run the nodes on different machines (Swarm or Kubernetes);
+# a managed PostgreSQL with failover is an equally good answer.
+x-node: &node
+  build: {context: ., dockerfile: deploy/postgres-ha.Dockerfile}
+  image: ai-voice-interview-postgres-ha
+  restart: unless-stopped
+  depends_on: [etcd1, etcd2, etcd3]
+  healthcheck: {test: ["CMD", "curl", "-fs", "http://127.0.0.1:8008/readiness"], interval: 5s, timeout: 3s, retries: 30}
+
+x-node-env: &node-env
+  PATRONI_ETCD3_HOSTS: "etcd1:2379,etcd2:2379,etcd3:2379"
+  PATRONI_RESTAPI_LISTEN: 0.0.0.0:8008
+  PATRONI_POSTGRESQL_LISTEN: 0.0.0.0:5432
+  PATRONI_SUPERUSER_USERNAME: interview
+  PATRONI_SUPERUSER_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+  PATRONI_REPLICATION_USERNAME: replicator
+  PATRONI_REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:?set REPLICATION_PASSWORD}
+
+x-etcd: &etcd
+  image: quay.io/coreos/etcd:v3.5.21
+  restart: unless-stopped
+
+x-ha-env: &ha-env
+  DATABASE_HOSTS: "db1:5432,db2:5432"
+
+services:
+  db1:
+    <<: *node
+    environment: {<<: *node-env, PATRONI_NAME: db1, PATRONI_RESTAPI_CONNECT_ADDRESS: "db1:8008", PATRONI_POSTGRESQL_CONNECT_ADDRESS: "db1:5432"}
+    volumes: [db1:/var/lib/postgresql/data]
+  db2:
+    <<: *node
+    environment: {<<: *node-env, PATRONI_NAME: db2, PATRONI_RESTAPI_CONNECT_ADDRESS: "db2:8008", PATRONI_POSTGRESQL_CONNECT_ADDRESS: "db2:5432"}
+    volumes: [db2:/var/lib/postgresql/data]
+  etcd1:
+    <<: *etcd
+    command: etcd --name etcd1 --initial-advertise-peer-urls http://etcd1:2380 --listen-peer-urls http://0.0.0.0:2380 --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://etcd1:2379 --initial-cluster etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380 --initial-cluster-state new
+  etcd2:
+    <<: *etcd
+    command: etcd --name etcd2 --initial-advertise-peer-urls http://etcd2:2380 --listen-peer-urls http://0.0.0.0:2380 --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://etcd2:2379 --initial-cluster etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380 --initial-cluster-state new
+  etcd3:
+    <<: *etcd
+    command: etcd --name etcd3 --initial-advertise-peer-urls http://etcd3:2380 --listen-peer-urls http://0.0.0.0:2380 --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://etcd3:2379 --initial-cluster etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380 --initial-cluster-state new
+
+  # `db` keeps its name for the backup job; here it only creates the database on whichever node is primary.
+  db:
+    image: postgres:17-alpine
+    environment: {PGPASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}"}
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        until psql "host=db1,db2 user=interview dbname=postgres target_session_attrs=read-write" -tc "select 1 from pg_database where datname='interview'" | grep -q 1 \
+          || createdb --maintenance-db="host=db1,db2 user=interview dbname=postgres target_session_attrs=read-write" interview; do sleep 2; done
+        touch /tmp/ready && sleep infinity
+    volumes: !reset []
+    healthcheck: {test: ["CMD", "test", "-f", "/tmp/ready"], interval: 5s, retries: 60}
+    depends_on: {db1: {condition: service_healthy}, db2: {condition: service_started}}
+
+  api: {environment: *ha-env}
+  worker: {environment: *ha-env}
+  permissions: {environment: *ha-env}
+  schema:
+    environment: {LIQUIBASE_COMMAND_URL: "jdbc:postgresql://db1:5432,db2:5432/interview?targetServerType=primary"}
+  backup:
+    environment: {PGHOST: "db1,db2", PGTARGETSESSIONATTRS: any}
+
+volumes: {db1: {}, db2: {}}

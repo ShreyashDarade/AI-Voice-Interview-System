@@ -1,20 +1,20 @@
 """
 Proctoring persistence.
 
-Append-only ``ProctorEvent`` rows are hash-chained (see framework/audit.py) and
+Append-only ``ProctorEvent`` rows are hash-chained (see framework/audit_chain.py) and
 are the single source of truth: the risk engine's state is always rebuilt from
 them, so any worker can serve any request and a restart loses nothing.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import secrets
 import uuid
 
 from django.db import models
-from django.utils import timezone
 
-from .framework import audit
+from .framework import audit_chain
 
 
 class Tenant(models.Model):
@@ -26,7 +26,7 @@ class Tenant(models.Model):
     is_active = models.BooleanField(default=True)
     default_policy = models.CharField(max_length=20, default='standard')
     webhook_url = models.URLField(blank=True)
-    webhook_secret = models.CharField(max_length=64, blank=True, editable=False)
+    webhook_secret = models.CharField(max_length=80, blank=True, editable=False)     # Standard Webhooks "whsec_" format
     evidence_retention_days = models.PositiveIntegerField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -44,8 +44,20 @@ class Tenant(models.Model):
         secret = secrets.token_urlsafe(32)
         key = f'px_{prefix}_{secret}'
         t = cls.objects.create(name=name, api_key_prefix=prefix, api_key_hash=cls.hash_key(key),
-                               webhook_secret=secrets.token_hex(24), **kw)
+                               webhook_secret=cls.new_webhook_secret(), **kw)
         return t, key
+
+    @staticmethod
+    def new_webhook_secret() -> str:
+        return 'whsec_' + base64.b64encode(secrets.token_bytes(24)).decode()
+
+    def rotate_key(self) -> str:
+        """Replace the API key; the old one stops working immediately. Returns the plaintext once."""
+        prefix = secrets.token_hex(4)
+        key = f'px_{prefix}_{secrets.token_urlsafe(32)}'
+        self.api_key_prefix, self.api_key_hash = prefix, self.hash_key(key)
+        self.save(update_fields=['api_key_prefix', 'api_key_hash'])
+        return key
 
 
 class ProctorSession(models.Model):
@@ -67,7 +79,7 @@ class ProctorSession(models.Model):
     TERMINAL = ('completed', 'terminated', 'expired')
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    tenant = models.ForeignKey(Tenant, null=True, blank=True, on_delete=models.SET_NULL, related_name='sessions')
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name='sessions')
     interview = models.OneToOneField('core.Interview', on_delete=models.CASCADE, related_name='proctor_session')
     external_ref = models.CharField(max_length=128, blank=True, db_index=True)
 
@@ -91,6 +103,13 @@ class ProctorSession(models.Model):
     consent_version = models.CharField(max_length=20, blank=True)
     consent_ip = models.GenericIPAddressField(null=True, blank=True)
 
+    #: Id of the socket that currently owns this session. Only the owner may pause it when it disconnects.
+    #: Last picture from the phone that films the desk.
+    side_camera_at = models.DateTimeField(null=True, blank=True)
+    #: Outcome of the ID check: {"face_match", "name_match", "readable", "problems"}. The picture is not kept.
+    id_check = models.JSONField(null=True, blank=True)
+    owner_conn = models.CharField(max_length=36, blank=True)
+
     # calibration + per-detector state that must survive reconnects
     baseline = models.JSONField(default=dict, blank=True)
     detector_state = models.JSONField(default=dict, blank=True)
@@ -106,17 +125,17 @@ class ProctorSession(models.Model):
     telemetry_seq = models.BigIntegerField(default=-1)
     frames_analyzed = models.PositiveIntegerField(default=0)
     frames_dropped = models.PositiveIntegerField(default=0)
+    video_coverage = models.FloatField(null=True, blank=True)          # analysed / expected frames, set at the end
 
     # audit chain head
     event_seq = models.PositiveIntegerField(default=0)
-    chain_head = models.CharField(max_length=64, default=audit.GENESIS)
+    chain_head = models.CharField(max_length=64, default=audit_chain.GENESIS)
 
     started_at = models.DateTimeField(null=True, blank=True)
     ended_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     retention_until = models.DateTimeField(null=True, blank=True, db_index=True)
-    erased_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ['-created_at']
@@ -173,6 +192,7 @@ class Evidence(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     session = models.ForeignKey(ProctorSession, on_delete=models.CASCADE, related_name='evidence')
     event = models.ForeignKey(ProctorEvent, null=True, on_delete=models.SET_NULL, related_name='evidence_items')
+    source = models.CharField(max_length=8, default='camera')         # camera | screen
     file = models.FileField(upload_to=evidence_path)
     sha256 = models.CharField(max_length=64)
     size = models.PositiveIntegerField(default=0)
@@ -184,7 +204,7 @@ class Evidence(models.Model):
 
 
 class WebhookDelivery(models.Model):
-    """Transactional outbox: written in the same transaction as the state change."""
+    """Transactional outbox: the row and its delivery job commit together with the state change."""
     class Status(models.TextChoices):
         PENDING = 'pending', 'Pending'
         SENT = 'sent', 'Sent'
@@ -192,12 +212,11 @@ class WebhookDelivery(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name='deliveries')
-    session = models.ForeignKey(ProctorSession, on_delete=models.CASCADE, related_name='deliveries')
+    session = models.ForeignKey(ProctorSession, null=True, on_delete=models.CASCADE, related_name='deliveries')
     event_type = models.CharField(max_length=40)
     payload = models.JSONField()
     status = models.CharField(max_length=8, choices=Status.choices, default=Status.PENDING, db_index=True)
     attempts = models.PositiveSmallIntegerField(default=0)
-    next_attempt_at = models.DateTimeField(default=timezone.now, db_index=True)
     last_error = models.CharField(max_length=255, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 

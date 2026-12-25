@@ -1,66 +1,51 @@
-"""
-Production-ready Django settings for AI Interviewer.
-Security-hardened, performance-optimized, fully configured.
-"""
+"""Django settings. Every deploy-specific value comes from the environment (see .env.example)."""
+from __future__ import annotations
+
 import os
-import sys
-import logging.config
 from pathlib import Path
 
-# MediaPipe / TFLite are chatty on stderr
+# MediaPipe / TFLite log to stderr on import
 os.environ.setdefault('GLOG_minloglevel', '2')
 os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '2')
+os.environ.setdefault('PYDANTIC_AI_NO_BANNER', '1')
 
+import dj_database_url
+import structlog
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
-# Load environment variables
-load_dotenv()
-
-# Build paths
 BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / '.env')
 
-# =============================================================================
-# SECURITY SETTINGS
-# =============================================================================
 
-# Secret key - MUST be set in production
-SECRET_KEY = os.getenv('SECRET_KEY')
-if not SECRET_KEY:
-    if os.getenv('ENVIRONMENT', 'development') == 'production':
-        raise ValueError("SECRET_KEY must be set in production environment")
-    import secrets
-    SECRET_KEY = secrets.token_urlsafe(50)
-    print("WARNING: Using generated SECRET_KEY for development only")
-
-# Debug mode
-def _env_bool(name, default=False):
+def env_bool(name: str, default: bool = False) -> bool:
     return os.getenv(name, str(default)).strip().lower() in ('1', 'true', 'yes', 'on')
 
 
-DEBUG = _env_bool('DEBUG', False)
+def env_list(name: str, default: str = '') -> list[str]:
+    return [v.strip() for v in os.getenv(name, default).split(',') if v.strip()]
 
-# Allowed hosts
-ALLOWED_HOSTS = [h.strip() for h in os.getenv('ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',') if h.strip()]
 
-# Security middleware settings (SECURE_BROWSER_XSS_FILTER was removed in Django 4.0)
-SECURE_CONTENT_TYPE_NOSNIFF = True
-X_FRAME_OPTIONS = 'DENY'
-SECURE_REFERRER_POLICY = 'same-origin'
-if _env_bool('TRUST_PROXY_SSL_HEADER'):
-    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+def env_required(name: str) -> str:
+    value = os.getenv(name, '').strip()
+    if not value:
+        raise ImproperlyConfigured(f'{name} must be set (see .env.example)')
+    return value
 
-# HTTPS settings (enable in production)
-if not DEBUG:
-    SECURE_SSL_REDIRECT = True
-    SESSION_COOKIE_SECURE = True
-    CSRF_COOKIE_SECURE = True
-    SECURE_HSTS_SECONDS = 31536000
-    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
-    SECURE_HSTS_PRELOAD = True
 
-# =============================================================================
-# APPLICATION DEFINITION
-# =============================================================================
+# --- core --------------------------------------------------------------------------
+ENVIRONMENT = os.getenv('ENVIRONMENT', 'development')
+APP_VERSION = os.getenv('APP_VERSION', '2.0.0')
+DEBUG = env_bool('DEBUG', False)
+SECRET_KEY = env_required('SECRET_KEY')
+ALLOWED_HOSTS = env_list('ALLOWED_HOSTS', 'localhost,127.0.0.1')
+#: Public origin of the web app. Used in invite links and e-mails.
+APP_BASE_URL = os.getenv('APP_BASE_URL', 'http://localhost:5173').rstrip('/')
+CORS_ALLOWED_ORIGINS = env_list('CORS_ALLOWED_ORIGINS', APP_BASE_URL)
+CORS_ALLOW_CREDENTIALS = True
+CSRF_TRUSTED_ORIGINS = sorted({APP_BASE_URL, *CORS_ALLOWED_ORIGINS})
+#: Reverse proxies between the client and this process. Client IPs are read from X-Forwarded-For only when > 0.
+NUM_PROXIES = int(os.getenv('NUM_PROXIES', '0'))
 
 INSTALLED_APPS = [
     'daphne',
@@ -71,9 +56,18 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
+    'allauth',
+    'allauth.account',
+    'allauth.headless',
     'rest_framework',
+    'drf_spectacular',
     'corsheaders',
+    'django_structlog',
+    'procrastinate.contrib.django',
+    'accounts',
     'core',
+    'hiring',
+    'integrations',
     'proctoring',
     'api',
 ]
@@ -88,348 +82,216 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    'allauth.account.middleware.AccountMiddleware',
+    'django_structlog.middlewares.RequestMiddleware',
+    'api.metrics.MetricsMiddleware',
 ]
 
 ROOT_URLCONF = 'config.urls'
-
-TEMPLATES = [
-    {
-        'BACKEND': 'django.template.backends.django.DjangoTemplates',
-        'DIRS': [],
-        'APP_DIRS': True,
-        'OPTIONS': {
-            'context_processors': [
-                'django.template.context_processors.debug',
-                'django.template.context_processors.request',
-                'django.contrib.auth.context_processors.auth',
-                'django.contrib.messages.context_processors.messages',
-            ],
-        },
-    },
-]
-
-WSGI_APPLICATION = 'config.wsgi.application'
 ASGI_APPLICATION = 'config.asgi.application'
+TEMPLATES = [{
+    'BACKEND': 'django.template.backends.django.DjangoTemplates',
+    'DIRS': [],
+    'APP_DIRS': True,
+    'OPTIONS': {'context_processors': [
+        'django.template.context_processors.request',
+        'django.contrib.auth.context_processors.auth',
+        'django.contrib.messages.context_processors.messages',
+    ]},
+}]
 
-# =============================================================================
-# CHANNELS CONFIGURATION
-# =============================================================================
+# --- transport security ------------------------------------------------------------
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = 'DENY'
+SECURE_REFERRER_POLICY = 'same-origin'
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = 'Lax'
+if env_bool('TRUST_PROXY_SSL_HEADER'):
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+if not DEBUG:
+    SECURE_SSL_REDIRECT = env_bool('SECURE_SSL_REDIRECT', True)
+    # Probes and scrapers reach the container over plain HTTP; redirecting them marks healthy replicas as down.
+    SECURE_REDIRECT_EXEMPT = [r'^api/health/', r'^metrics$']
+    SESSION_COOKIE_SECURE = CSRF_COOKIE_SECURE = SECURE_SSL_REDIRECT
+    SECURE_HSTS_SECONDS = 31536000 if SECURE_SSL_REDIRECT else 0
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = SECURE_HSTS_PRELOAD = SECURE_SSL_REDIRECT
 
+# --- database ----------------------------------------------------------------------
+# PostgreSQL only: row locks, the job queue and the Liquibase changelog all depend on it.
+DATABASES = {'default': dj_database_url.parse(env_required('DATABASE_URL'))}
+if DATABASES['default']['ENGINE'] != 'django.db.backends.postgresql':
+    raise ImproperlyConfigured('DATABASE_URL must point to PostgreSQL')
+# With a replicated database list every node here ("db1:5432,db2:5432"). Connections go to whichever is primary, so a
+# failover needs no configuration change.
+if _hosts := [h.rpartition(':') if ':' in h else (h, ':', '5432') for h in env_list('DATABASE_HOSTS')]:
+    DATABASES['default'] |= {'HOST': ','.join(h for h, _, _ in _hosts), 'PORT': ','.join(p for _, _, p in _hosts)}
+    DATABASES['default'].setdefault('OPTIONS', {})['target_session_attrs'] = 'read-write'
+DATABASES['default']['CONN_HEALTH_CHECKS'] = True      # a pooled connection to a dead primary is replaced, not used
+DATABASES['default']['CONN_MAX_AGE'] = 0      # required with the pool, and advised by Django under ASGI
+DATABASES['default'].setdefault('OPTIONS', {}).update({
+    'connect_timeout': 4,
+    'pool': {'min_size': int(os.getenv('DB_POOL_MIN', '2')), 'max_size': int(os.getenv('DB_POOL_MAX', '16')),
+             'timeout': 10, 'max_lifetime': 1800},
+    'options': f"-c statement_timeout={int(os.getenv('DB_STATEMENT_TIMEOUT_MS', '30000'))}",
+})
+DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+# Liquibase owns the schema (db/changelog). `None` tells Django these apps have no migrations, so `manage.py migrate`
+# creates no tables and only runs post_migrate (content types and permissions). `manage.py schema_check` finds drift.
+MIGRATION_MODULES = {label: None for label in (
+    'admin', 'auth', 'contenttypes', 'sessions', 'account', 'procrastinate', 'accounts', 'core', 'hiring', 'integrations', 'proctoring')}
+
+# --- redis (optional) / cache / channel layer --------------------------------------
 REDIS_URL = os.getenv('REDIS_URL', '')
 if REDIS_URL:
+    CACHES = {'default': {'BACKEND': 'django.core.cache.backends.redis.RedisCache', 'LOCATION': REDIS_URL}}
     CHANNEL_LAYERS = {'default': {'BACKEND': 'channels_redis.core.RedisChannelLayer',
                                   'CONFIG': {'hosts': [REDIS_URL], 'capacity': 1000, 'expiry': 60}}}
 else:
-    # Single-process only (dev/tests). Set REDIS_URL for more than one worker.
+    # The cache must be shared between processes or rate limits multiply by the number of workers.
+    CACHES = {'default': {'BACKEND': 'django.core.cache.backends.db.DatabaseCache', 'LOCATION': 'django_cache'}}
+    # In-process only. Sockets also poll session state, so multi-process correctness does not depend on this layer.
     CHANNEL_LAYERS = {'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}}
 
-# =============================================================================
-# DATABASE CONFIGURATION
-# =============================================================================
-
-if os.getenv('DATABASE_URL'):
-    import dj_database_url
-    DATABASES = {'default': dj_database_url.config(conn_max_age=60, conn_health_checks=True)}
-else:
-    DATABASES = {
-        'default': {
-            'ENGINE': 'django.db.backends.sqlite3',
-            'NAME': BASE_DIR / 'db.sqlite3',
-            'OPTIONS': {'timeout': 20},
-        }
-    }
-
-DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
-
-# =============================================================================
-# LOGGING CONFIGURATION
-# =============================================================================
-
-LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO' if not DEBUG else 'DEBUG')
-
-LOGGING = {
-    'version': 1,
-    'disable_existing_loggers': False,
-    'formatters': {
-        'verbose': {
-            'format': '[{levelname}] {asctime} {name} {module}:{lineno} - {message}',
-            'style': '{',
-            'datefmt': '%Y-%m-%d %H:%M:%S',
-        },
-        'simple': {
-            'format': '[{levelname}] {message}',
-            'style': '{',
-        },
-    },
-    'filters': {
-        'require_debug_false': {
-            '()': 'django.utils.log.RequireDebugFalse',
-        },
-        'require_debug_true': {
-            '()': 'django.utils.log.RequireDebugTrue',
-        },
-    },
-    'handlers': {
-        'console': {
-            'level': 'DEBUG',
-            'class': 'logging.StreamHandler',
-            'formatter': 'verbose',
-            'stream': sys.stdout,
-        },
-        'file': {
-            'level': 'INFO',
-            'class': 'logging.handlers.RotatingFileHandler',
-            'filename': BASE_DIR / 'logs' / 'app.log',
-            'maxBytes': 1024 * 1024 * 10,  # 10MB
-            'backupCount': 5,
-            'formatter': 'verbose',
-        },
-        'error_file': {
-            'level': 'ERROR',
-            'class': 'logging.handlers.RotatingFileHandler',
-            'filename': BASE_DIR / 'logs' / 'error.log',
-            'maxBytes': 1024 * 1024 * 10,  # 10MB
-            'backupCount': 5,
-            'formatter': 'verbose',
-        },
-    },
-    'loggers': {
-        'django': {
-            'handlers': ['console', 'file'],
-            'level': LOG_LEVEL,
-            'propagate': False,
-        },
-        'django.request': {
-            'handlers': ['console', 'error_file'],
-            'level': 'WARNING',
-            'propagate': False,
-        },
-        'api': {
-            'handlers': ['console', 'file', 'error_file'],
-            'level': LOG_LEVEL,
-            'propagate': False,
-        },
-        'interview': {
-            'handlers': ['console', 'file', 'error_file'],
-            'level': LOG_LEVEL,
-            'propagate': False,
-        },
-    },
-    'root': {
-        'handlers': ['console'],
-        'level': LOG_LEVEL,
-    },
+# --- files -------------------------------------------------------------------------
+STATIC_URL = '/static/'
+STATIC_ROOT = BASE_DIR / 'staticfiles'
+MEDIA_ROOT = Path(os.getenv('MEDIA_ROOT') or BASE_DIR / 'media')
+MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
+STORAGES = {
+    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+    'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage' if DEBUG
+                    else 'whitenoise.storage.CompressedManifestStaticFilesStorage'},
 }
+if os.getenv('S3_BUCKET'):
+    STORAGES['default'] = {'BACKEND': 'storages.backends.s3.S3Storage', 'OPTIONS': {
+        'bucket_name': os.environ['S3_BUCKET'], 'region_name': os.getenv('AWS_REGION') or None,
+        'endpoint_url': os.getenv('S3_ENDPOINT_URL') or None, 'default_acl': None, 'querystring_auth': True,
+        'querystring_expire': 600, 'object_parameters': {'ServerSideEncryption': 'AES256'}}}
+FILE_UPLOAD_MAX_MEMORY_SIZE = DATA_UPLOAD_MAX_MEMORY_SIZE = 12 * 1024 * 1024
+MAX_RESUME_SIZE_MB = int(os.getenv('MAX_RESUME_SIZE_MB', '10'))
 
-# Create logs directory
-LOGS_DIR = BASE_DIR / 'logs'
-LOGS_DIR.mkdir(exist_ok=True)
-
-# =============================================================================
-# PASSWORD VALIDATION
-# =============================================================================
-
+# --- authentication ----------------------------------------------------------------
+AUTHENTICATION_BACKENDS = ['django.contrib.auth.backends.ModelBackend',
+                           'allauth.account.auth_backends.AuthenticationBackend']
 AUTH_PASSWORD_VALIDATORS = [
     {'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator'},
-    {'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator', 'OPTIONS': {'min_length': 10}},
     {'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator'},
     {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
 ]
 
-# =============================================================================
-# INTERNATIONALIZATION
-# =============================================================================
+# --- e-mail (optional; without it invite links are copied by hand) -------------------
+EMAIL_HOST = os.getenv('EMAIL_HOST', '')
+EMAIL_ENABLED = bool(EMAIL_HOST)
+EMAIL_PORT = int(os.getenv('EMAIL_PORT', '587'))
+EMAIL_HOST_USER = os.getenv('EMAIL_HOST_USER', '')
+EMAIL_HOST_PASSWORD = os.getenv('EMAIL_HOST_PASSWORD', '')
+EMAIL_USE_TLS = env_bool('EMAIL_USE_TLS', True)
+EMAIL_TIMEOUT = 15
+DEFAULT_FROM_EMAIL = os.getenv('DEFAULT_FROM_EMAIL', EMAIL_HOST_USER or 'no-reply@localhost')
+EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
+
+ACCOUNT_LOGIN_METHODS = {'email'}
+ACCOUNT_SIGNUP_FIELDS = ['email*', 'password1*']
+ACCOUNT_EMAIL_VERIFICATION = 'mandatory' if EMAIL_ENABLED else 'none'
+ACCOUNT_EMAIL_NOTIFICATIONS = EMAIL_ENABLED
+HEADLESS_ONLY = True
+HEADLESS_CLIENTS = ('browser',)
+HEADLESS_FRONTEND_URLS = {
+    'account_confirm_email': f'{APP_BASE_URL}/verify-email/{{key}}',
+    'account_reset_password': f'{APP_BASE_URL}/forgot-password',
+    'account_reset_password_from_key': f'{APP_BASE_URL}/reset-password/{{key}}',
+    'account_signup': f'{APP_BASE_URL}/signup',
+}
+
+# --- REST --------------------------------------------------------------------------
+REST_FRAMEWORK = {
+    'DEFAULT_AUTHENTICATION_CLASSES': ['accounts.auth.ApiKeyAuthentication',
+                                       'rest_framework.authentication.SessionAuthentication'],
+    # Closed by default: a view that forgets its permissions is not public.
+    'DEFAULT_PERMISSION_CLASSES': ['accounts.auth.HasTenant'],
+    'DEFAULT_PARSER_CLASSES': ['rest_framework.parsers.JSONParser', 'rest_framework.parsers.MultiPartParser'],
+    'DEFAULT_RENDERER_CLASSES': ['rest_framework.renderers.JSONRenderer'],
+    'DEFAULT_THROTTLE_CLASSES': ['api.throttling.PrincipalThrottle'],
+    'DEFAULT_THROTTLE_RATES': {
+        'anon': os.getenv('RATE_ANON', '120/min'), 'principal': os.getenv('RATE_PRINCIPAL', '600/min'),
+        'upload': os.getenv('RATE_UPLOAD', '60/hour'), 'ai': os.getenv('RATE_AI', '30/hour'),
+        'invite': os.getenv('RATE_INVITE', '300/hour'), 'preflight': os.getenv('RATE_PREFLIGHT', '120/hour'),
+    },
+    'NUM_PROXIES': NUM_PROXIES,
+    'DEFAULT_PAGINATION_CLASS': 'api.pagination.Pages',
+    'PAGE_SIZE': 25,
+    'EXCEPTION_HANDLER': 'api.exceptions.custom_exception_handler',
+    'DEFAULT_SCHEMA_CLASS': 'api.openapi_schema.ListedSchema',
+}
+SPECTACULAR_SETTINGS = {'TITLE': 'AI interview API', 'VERSION': APP_VERSION, 'SERVE_INCLUDE_SCHEMA': False,
+                        'SERVE_PERMISSIONS': ['rest_framework.permissions.AllowAny'],
+                        'SCHEMA_PATH_PREFIX': r'/api/'}
+
+# --- interviews ------------------------------------------------------------------------
+# There are no AI keys here on purpose: every organisation brings its own (accounts.AiKey, llm/providers.py).
+VOICE_CONNECT_TIMEOUT_S = float(os.getenv('VOICE_CONNECT_TIMEOUT_S', '15'))
+VOICE_MAX_RETRIES = int(os.getenv('VOICE_MAX_RETRIES', '4'))
+LLM_TIMEOUT_S = float(os.getenv('LLM_TIMEOUT_S', '60'))
+#: Encrypts keys that organisations store. Changing it makes them enter their keys again.
+STORED_SECRETS_KEY = os.getenv('STORED_SECRETS_KEY') or SECRET_KEY
+MAX_CONCURRENT_INTERVIEWS = int(os.getenv('MAX_CONCURRENT_INTERVIEWS', '20'))     # sockets per process
+INTERVIEW_HARD_LIMIT_EXTRA_MINUTES = int(os.getenv('INTERVIEW_HARD_LIMIT_EXTRA_MINUTES', '5'))
+RECORDING_ENABLED = env_bool('RECORDING_ENABLED', True)
+
+# --- proctoring (docs/ARCHITECTURE.md) -----------------------------------------------
+PROCTOR = {
+    'MODEL_DIR': Path(os.getenv('PROCTOR_MODEL_DIR') or BASE_DIR / 'models'),
+    'POOL_SIZE': int(os.getenv('PROCTOR_POOL_SIZE') or max(2, min(4, (os.cpu_count() or 4) // 2))),
+    'ENABLE_OBJECTS': env_bool('PROCTOR_ENABLE_OBJECTS', True),
+    'ENABLE_IDENTITY': env_bool('PROCTOR_ENABLE_IDENTITY', True),
+    'ENABLE_LIVENESS': env_bool('PROCTOR_ENABLE_LIVENESS', True),
+    'DEFAULT_POLICY': os.getenv('PROCTOR_DEFAULT_POLICY', 'standard'),
+    'TOKEN_SECRET': os.getenv('PROCTOR_TOKEN_SECRET') or SECRET_KEY,
+    'TOKEN_TTL_S': int(os.getenv('PROCTOR_TOKEN_TTL_S', str(4 * 3600))),
+    'MAX_FRAME_BYTES': int(os.getenv('PROCTOR_MAX_FRAME_BYTES', '300000')),
+    'MAX_FRAME_RATE_HZ': float(os.getenv('PROCTOR_MAX_FRAME_RATE_HZ', '6')),
+    'MAX_WS_MESSAGE_BYTES': int(os.getenv('PROCTOR_MAX_WS_MESSAGE_BYTES', '400000')),
+    'EVIDENCE_RETENTION_DAYS': int(os.getenv('PROCTOR_EVIDENCE_RETENTION_DAYS', '30')),
+    'SESSION_RETENTION_DAYS': int(os.getenv('PROCTOR_SESSION_RETENTION_DAYS', '90')),
+    'CONSENT_VERSION': os.getenv('PROCTOR_CONSENT_VERSION', '2026-12'),
+    'WEBHOOK_TIMEOUT_S': float(os.getenv('PROCTOR_WEBHOOK_TIMEOUT_S', '8')),
+    'WEBHOOK_MAX_ATTEMPTS': int(os.getenv('PROCTOR_WEBHOOK_MAX_ATTEMPTS', '8')),
+}
+
+# --- background jobs -----------------------------------------------------------------
+PROCRASTINATE_IMPORT_PATHS = ['proctoring.tasks', 'hiring.tasks', 'integrations.tasks']
+
+# --- observability -------------------------------------------------------------------
+METRICS_TOKEN = os.getenv('METRICS_TOKEN', '')          # bearer token for /metrics; empty = loopback only
+LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO')
+_shared = [structlog.contextvars.merge_contextvars, structlog.processors.TimeStamper(fmt='iso', utc=True),
+           structlog.stdlib.add_logger_name, structlog.stdlib.add_log_level]
+LOGGING = {
+    'version': 1, 'disable_existing_loggers': False,
+    'formatters': {'main': {
+        '()': structlog.stdlib.ProcessorFormatter,
+        'processors': [structlog.stdlib.ProcessorFormatter.remove_processors_meta]
+        + ([structlog.dev.ConsoleRenderer(colors=False)] if DEBUG
+           else [structlog.processors.format_exc_info, structlog.processors.JSONRenderer()]),
+        'foreign_pre_chain': _shared}},
+    'handlers': {'console': {'class': 'logging.StreamHandler', 'formatter': 'main'}},
+    'root': {'handlers': ['console'], 'level': LOG_LEVEL},
+    'loggers': {'httpx': {'level': 'WARNING'}, 'httpx2': {'level': 'WARNING'}, 'google_genai': {'level': 'WARNING'},
+                'procrastinate': {'level': 'WARNING'}},
+}
+structlog.configure(
+    processors=[structlog.stdlib.filter_by_level, *_shared, structlog.stdlib.PositionalArgumentsFormatter(),
+                structlog.processors.StackInfoRenderer(), structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
+    logger_factory=structlog.stdlib.LoggerFactory(), cache_logger_on_first_use=True)
+
+if os.getenv('SENTRY_DSN'):
+    import sentry_sdk
+    sentry_sdk.init(dsn=os.environ['SENTRY_DSN'], environment=ENVIRONMENT, release=APP_VERSION,
+                    traces_sample_rate=float(os.getenv('SENTRY_TRACES_SAMPLE_RATE', '0.05')), send_default_pii=False)
 
 LANGUAGE_CODE = 'en-us'
 TIME_ZONE = 'UTC'
 USE_I18N = True
 USE_TZ = True
-
-# =============================================================================
-# STATIC & MEDIA FILES
-# =============================================================================
-
-STATIC_URL = '/static/'
-STATIC_ROOT = BASE_DIR / 'staticfiles'
-STORAGES = {
-    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
-    'staticfiles': {'BACKEND': 'whitenoise.storage.CompressedManifestStaticFilesStorage'
-                    if not DEBUG else 'django.contrib.staticfiles.storage.StaticFilesStorage'},
-}
-
-MEDIA_URL = '/media/'
-MEDIA_ROOT = Path(os.getenv('MEDIA_ROOT_OVERRIDE') or os.getenv('MEDIA_ROOT') or BASE_DIR / 'media')
-
-# Create media directory
-MEDIA_ROOT.mkdir(exist_ok=True)
-
-# =============================================================================
-# CORS CONFIGURATION
-# =============================================================================
-
-CORS_ALLOWED_ORIGINS = [
-    origin.strip()
-    for origin in os.getenv('CORS_ALLOWED_ORIGINS', 'http://localhost:5173').split(',')
-    if origin.strip()
-]
-CORS_ALLOW_CREDENTIALS = True
-
-# =============================================================================
-# REST FRAMEWORK CONFIGURATION
-# =============================================================================
-
-REST_FRAMEWORK = {
-    'DEFAULT_PERMISSION_CLASSES': [
-        'rest_framework.permissions.AllowAny',
-    ],
-    'DEFAULT_PARSER_CLASSES': [
-        'rest_framework.parsers.JSONParser',
-        'rest_framework.parsers.MultiPartParser',
-        'rest_framework.parsers.FormParser',
-    ],
-    'DEFAULT_RENDERER_CLASSES': [
-        'rest_framework.renderers.JSONRenderer',
-    ],
-    'DEFAULT_THROTTLE_CLASSES': [
-        'rest_framework.throttling.AnonRateThrottle',
-    ],
-    'DEFAULT_THROTTLE_RATES': {
-        # More lenient in development, strict in production
-        'anon': '1000/hour' if DEBUG else '100/hour',
-        'upload': '100/hour' if DEBUG else '10/hour',
-        'interview': '200/hour' if DEBUG else '20/hour',
-        'proctor_create': '600/hour' if DEBUG else '120/hour',
-        'proctor_preflight': '600/hour' if DEBUG else '120/hour',
-    },
-    'EXCEPTION_HANDLER': 'api.exceptions.custom_exception_handler',
-}
-
-# =============================================================================
-# GEMINI API CONFIGURATION
-# =============================================================================
-
-GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
-if not GEMINI_API_KEY:
-    print("WARNING: GEMINI_API_KEY not set - interview functionality will not work")
-
-GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-2.5-flash-native-audio-preview-12-2025')
-GEMINI_VOICE_NAME = os.getenv('GEMINI_VOICE_NAME', 'Aoede')
-
-# Construct WebSocket URL securely (API key added at connection time, not stored)
-GEMINI_WS_BASE_URL = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent"
-
-# Gemini connection settings
-GEMINI_CONNECTION_TIMEOUT = int(os.getenv('GEMINI_CONNECTION_TIMEOUT', '30'))
-GEMINI_MAX_RETRIES = int(os.getenv('GEMINI_MAX_RETRIES', '3'))
-GEMINI_RETRY_DELAY = float(os.getenv('GEMINI_RETRY_DELAY', '2.0'))
-
-# =============================================================================
-# INTERVIEW CONFIGURATION
-# =============================================================================
-
-INTERVIEW_INTRODUCTION_REQUIRED = True
-INTERVIEW_ENABLE_CRITICAL_MODE = True
-INTERVIEW_MIN_ANSWER_LENGTH = 50
-INTERVIEW_MAX_DURATION_MINUTES = int(os.getenv('INTERVIEW_MAX_DURATION_MINUTES', '60'))
-INTERVIEW_SESSION_TIMEOUT_MINUTES = int(os.getenv('INTERVIEW_SESSION_TIMEOUT_MINUTES', '90'))
-
-# =============================================================================
-# AUDIO PROCESSING CONFIGURATION
-# =============================================================================
-
-VAD_ENERGY_THRESHOLD = float(os.getenv('VAD_ENERGY_THRESHOLD', '0.025'))
-VAD_ZCR_THRESHOLD = float(os.getenv('VAD_ZCR_THRESHOLD', '0.15'))
-VAD_SPEECH_FRAMES = int(os.getenv('VAD_SPEECH_FRAMES', '5'))
-VAD_SILENCE_FRAMES = int(os.getenv('VAD_SILENCE_FRAMES', '12'))
-NOISE_SUPPRESSION_ENABLED = os.getenv('NOISE_SUPPRESSION_ENABLED', 'True').lower() == 'true'
-
-# Audio buffer limits
-AUDIO_MAX_BUFFER_SIZE_MB = int(os.getenv('AUDIO_MAX_BUFFER_SIZE_MB', '50'))
-AUDIO_CLEANUP_INTERVAL_SECONDS = int(os.getenv('AUDIO_CLEANUP_INTERVAL_SECONDS', '30'))
-
-# =============================================================================
-# PROCTORING (see proctoring/ and docs/ARCHITECTURE.md)
-# =============================================================================
-
-PROCTOR = {
-    # model weights live here (fetch with `manage.py fetch_proctor_models`)
-    'MODEL_DIR': Path(os.getenv('PROCTOR_MODEL_DIR', BASE_DIR / 'models')),
-    'POOL_SIZE': int(os.getenv('PROCTOR_POOL_SIZE', '2')),       # concurrent model instances per process
-    'ENABLE_OBJECTS': _env_bool('PROCTOR_ENABLE_OBJECTS', True),
-    'ENABLE_IDENTITY': _env_bool('PROCTOR_ENABLE_IDENTITY', True),
-    'DEFAULT_POLICY': os.getenv('PROCTOR_DEFAULT_POLICY', 'standard'),
-    # candidate credentials
-    'TOKEN_SECRET': os.getenv('PROCTOR_TOKEN_SECRET', SECRET_KEY),
-    'TOKEN_TTL_S': int(os.getenv('PROCTOR_TOKEN_TTL_S', str(4 * 3600))),
-    # API-key auth for integrators (server-to-server). Required unless DEBUG.
-    'REQUIRE_API_KEY': _env_bool('PROCTOR_REQUIRE_API_KEY', not DEBUG),
-    # transport limits
-    'MAX_FRAME_BYTES': int(os.getenv('PROCTOR_MAX_FRAME_BYTES', '300000')),
-    'MAX_FRAME_RATE_HZ': float(os.getenv('PROCTOR_MAX_FRAME_RATE_HZ', '6')),
-    'MAX_WS_MESSAGE_BYTES': int(os.getenv('PROCTOR_MAX_WS_MESSAGE_BYTES', '400000')),
-    # retention / privacy
-    'EVIDENCE_RETENTION_DAYS': int(os.getenv('PROCTOR_EVIDENCE_RETENTION_DAYS', '30')),
-    'SESSION_RETENTION_DAYS': int(os.getenv('PROCTOR_SESSION_RETENTION_DAYS', '90')),
-    'CONSENT_VERSION': os.getenv('PROCTOR_CONSENT_VERSION', '2026-10'),
-    # webhooks
-    'WEBHOOK_TIMEOUT_S': float(os.getenv('PROCTOR_WEBHOOK_TIMEOUT_S', '8')),
-    'WEBHOOK_MAX_ATTEMPTS': int(os.getenv('PROCTOR_WEBHOOK_MAX_ATTEMPTS', '8')),
-}
-
-# =============================================================================
-# FILE UPLOAD CONFIGURATION
-# =============================================================================
-
-FILE_UPLOAD_MAX_MEMORY_SIZE = 10 * 1024 * 1024  # 10MB
-DATA_UPLOAD_MAX_MEMORY_SIZE = 10 * 1024 * 1024  # 10MB
-
-# Allowed file types
-ALLOWED_RESUME_EXTENSIONS = ['pdf', 'docx', 'txt']
-ALLOWED_RESUME_CONTENT_TYPES = [
-    'application/pdf',
-    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    'text/plain',
-]
-
-# =============================================================================
-# PERFORMANCE & RESOURCE LIMITS
-# =============================================================================
-
-# Limit concurrent WebSocket connections
-MAX_CONCURRENT_INTERVIEWS = int(os.getenv('MAX_CONCURRENT_INTERVIEWS', '50'))
-
-# Database query timeout
-DATABASE_QUERY_TIMEOUT_SECONDS = int(os.getenv('DATABASE_QUERY_TIMEOUT_SECONDS', '30'))
-
-# Memory limits for processing
-MAX_RESUME_SIZE_MB = int(os.getenv('MAX_RESUME_SIZE_MB', '10'))
-# Parse uploads in a throw-away subprocess with a hard timeout (a hostile PDF cannot hang or crash a web worker)
-RESUME_ISOLATED_PARSE = _env_bool('RESUME_ISOLATED_PARSE', True)
-MAX_AUDIO_CHUNK_SIZE_KB = int(os.getenv('MAX_AUDIO_CHUNK_SIZE_KB', '256'))
-
-# =============================================================================
-# HEALTH CHECK CONFIGURATION
-# =============================================================================
-
-HEALTH_CHECK_ENABLED = True
-HEALTH_CHECK_DATABASE = True
-HEALTH_CHECK_GEMINI_API = os.getenv('HEALTH_CHECK_GEMINI_API', 'True').lower() == 'true'
-
-# =============================================================================
-# DATA RETENTION & CLEANUP
-# =============================================================================
-
-# Auto-cleanup old data
-DATA_RETENTION_DAYS = int(os.getenv('DATA_RETENTION_DAYS', '90'))
-CLEANUP_ENABLED = os.getenv('CLEANUP_ENABLED', 'True').lower() == 'true'
-
-# =============================================================================
-# MONITORING & METRICS
-# =============================================================================
-
-ENABLE_METRICS = os.getenv('ENABLE_METRICS', 'True').lower() == 'true'
-METRICS_INTERVAL_SECONDS = int(os.getenv('METRICS_INTERVAL_SECONDS', '60'))
-
-# Application version
-APP_VERSION = os.getenv('APP_VERSION', '1.0.0')
-ENVIRONMENT = os.getenv('ENVIRONMENT', 'development')

@@ -1,0 +1,110 @@
+import { useQuery } from '@tanstack/react-query'
+import { Link2, Unplug } from 'lucide-react'
+import { useState } from 'react'
+import { Link } from 'react-router'
+import { api, request } from '../lib/api'
+import { dateTime } from '../lib/format'
+import { Button, CopyField, Dialog, Failed, Input, Loading, Note, onSubmit, Tag, useAction } from '../ui'
+
+interface Provider {
+  provider: string; name: string; connected: boolean; status: 'connected' | 'error' | 'disconnected'; last_sync_at: string | null; last_error: string
+  has_webhook_secret: boolean; webhook_url: string | null; fields: { name: string; label: string; required: boolean; secret: boolean; help: string }[]
+}
+export const useAts = () => useQuery({ queryKey: ['ats'], queryFn: () => api.get<{ providers: Provider[] }>('/api/integrations/') })
+
+/** Settings: one card per system. The form is described by the server, because each vendor asks for something else. */
+export function AtsConnections() {
+  const q = useAts()
+  const { run, busy, error, field } = useAction(['ats'])
+  const [open, setOpen] = useState<Provider | null>(null)
+  if (q.isPending) return <Loading />
+  if (q.error) return <Failed error={q.error} />
+  return (
+    <div className="stack">
+      <p className="muted">Import jobs and candidates, and get scores and decisions written back to the candidate's record. Integrity observations are never sent.</p>
+      <ul className="ats">
+        {q.data.providers.map((p) => (
+          <li key={p.provider}>
+            <div className="row between"><h3>{p.name}</h3>{p.connected && <Tag tone={p.status === 'error' ? 'bad' : 'good'}>{p.status === 'error' ? 'Problem' : 'Connected'}</Tag>}</div>
+            {p.last_error && <p className="error">{p.last_error}</p>}
+            {p.last_sync_at && <p className="hint">Last exchange {dateTime(p.last_sync_at)}</p>}
+            {p.connected && p.webhook_url && <CopyField label={`Webhook address for ${p.name}`} value={p.webhook_url} />}
+            <div className="actions">
+              <Button size="s" onClick={() => setOpen(p)}><Link2 size={16} aria-hidden />{p.connected ? 'Change access' : 'Connect'}</Button>
+              {p.connected && <Button size="s" kind="plain" busy={busy} onClick={() => void run(() => api.delete(`/api/integrations/${p.provider}/`), `${p.name} disconnected`)}><Unplug size={16} aria-hidden />Disconnect</Button>}
+            </div>
+          </li>
+        ))}
+      </ul>
+      <Dialog open={Boolean(open)} onClose={() => setOpen(null)} title={`Connect ${open?.name}`} description="The access is tried with the vendor before it is saved, and stored encrypted.">
+        {open && <form className="stack" onSubmit={onSubmit((d) => void run(() => request<Provider>('PUT', `/api/integrations/${open.provider}/`, Object.fromEntries(Object.entries(d).filter(([, v]) => v))), `${open.name} connected`).then((r) => r && setOpen(null)))}>
+          {open.fields.map((f) => <Input key={f.name} label={f.required ? f.label : `${f.label} (optional)`} name={f.name} type={f.secret ? 'password' : 'text'} autoComplete="off" required={f.required} hint={f.help || undefined} error={field(f.name)} />)}
+          {error && !Object.keys(error.fields).length && <Note tone="bad">{error.message}</Note>}
+          <Button type="submit" kind="ink" busy={busy}>Connect</Button>
+        </form>}
+      </Dialog>
+    </div>
+  )
+}
+
+interface VendorJob { id: string; title: string; job: string | null }
+
+/** Jobs page: bring an open job over as a draft. */
+export function ImportJob() {
+  const ats = useAts()
+  const on = ats.data?.providers.filter((p) => p.connected) ?? []
+  const [provider, setProvider] = useState('')
+  const jobs = useQuery({ queryKey: ['ats', provider, 'jobs'], queryFn: () => api.get<{ results: VendorJob[] }>(`/api/integrations/${provider}/jobs/`), enabled: Boolean(provider), staleTime: 60_000 })
+  const { run, busy, error } = useAction(['jobs', 'ats'])
+  if (!on.length) return null
+  return (
+    <>
+      {on.map((p) => <Button key={p.provider} onClick={() => setProvider(p.provider)}>Import from {p.name}</Button>)}
+      <Dialog open={Boolean(provider)} onClose={() => setProvider('')} title="Import a job" description="It arrives as a draft. Add what to score and what to ask, then open it.">
+        {jobs.isPending ? <Loading label="Asking for your open jobs" /> : jobs.error ? <Failed error={jobs.error} /> : !jobs.data.results.length ? <p className="muted">There are no open jobs.</p> : (
+          <ul className="pick">{jobs.data.results.map((j) => <li key={j.id}><span>{j.title}</span>{j.job ? <Link to={`/app/jobs/${j.job}`}>Open</Link> : <Button size="s" busy={busy} onClick={() => void run(() => api.post(`/api/integrations/${provider}/jobs/`, { external_job_id: j.id }), 'Job imported')}>Import</Button>}</li>)}</ul>
+        )}
+        {error && <Note tone="bad">{error.message}</Note>}
+      </Dialog>
+    </>
+  )
+}
+
+interface JobLink {
+  id: string; provider: string; external_job_title: string; stage_name: string; import_status: 'idle' | 'queued' | 'running' | 'done' | 'failed'
+  import_summary: { found?: number; invited?: number; already_invited?: number; skipped?: number; skipped_people?: { name: string; reason: string }[]; emails_queued?: boolean; error?: string }
+  auto_import: boolean
+}
+
+/** Job page: invite everyone who is at a chosen stage in the connected system. */
+export function ImportCandidates({ job }: { job: string }) {
+  const links = useQuery({ queryKey: ['ats', 'links', job], queryFn: () => api.get<{ results: JobLink[] }>(`/api/integrations/job-links/?job=${job}`), refetchInterval: (q) => (q.state.data?.results.some((l) => ['queued', 'running'].includes(l.import_status)) ? 2000 : false) })
+  const link = links.data?.results[0]
+  const [open, setOpen] = useState(false)
+  const [stage, setStage] = useState('')
+  const [auto, setAuto] = useState(false)
+  const stages = useQuery({ queryKey: ['ats', 'stages', link?.id], queryFn: () => api.get<{ results: { id: string; name: string }[] }>(`/api/integrations/job-links/${link!.id}/stages/`), enabled: open && Boolean(link) })
+  const people = useQuery({ queryKey: ['ats', 'preview', link?.id, stage], queryFn: () => api.get<{ results: { application_id: string; name: string; email: string; already_invited: boolean }[] }>(`/api/integrations/job-links/${link!.id}/preview/?stage_id=${encodeURIComponent(stage)}`), enabled: open && Boolean(stage) })
+  const { run, busy, error } = useAction(['ats', 'invites', 'jobs'])
+  if (!link) return null
+  const s = link.import_summary, fresh = people.data?.results.filter((p) => !p.already_invited).length ?? 0
+  return (
+    <div className="key-card">
+      <div className="row between"><p>Linked to <strong>{link.external_job_title}</strong>{link.auto_import && link.stage_name && `. New people at “${link.stage_name}” are invited automatically.`}</p><Button size="s" onClick={() => setOpen(true)}>Import candidates</Button></div>
+      {['queued', 'running'].includes(link.import_status) && <p className="hint" role="status">Importing</p>}
+      {link.import_status === 'done' && <p className="hint">{s.invited} invited, {s.already_invited} already there, {s.skipped} skipped.{s.emails_queued === false && ' E-mail is off on this server: use “New link” below for each person and send it yourself.'}</p>}
+      {link.import_status === 'failed' && <Note tone="bad">{s.error}</Note>}
+      <Dialog open={open} onClose={() => setOpen(false)} title="Import candidates" description="Everyone at the stage gets an invitation. Nobody is invited twice.">
+        <div className="stack">
+          {stages.isPending ? <Loading label="Asking for the stages" /> : stages.error ? <Failed error={stages.error} /> : (
+            <label className="field"><span className="label">Stage</span><select className="input" value={stage} onChange={(e) => setStage(e.target.value)}><option value="">Choose a stage</option>{stages.data.results.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}</select></label>
+          )}
+          {people.error ? <Failed error={people.error} /> : people.data && <ul className="pick">{people.data.results.map((p) => <li key={p.application_id}><span>{p.name}<br /><small className="muted">{p.email}</small></span>{p.already_invited && <Tag>Invited</Tag>}</li>)}</ul>}
+          <label className="check"><input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} /><span>Also invite people who reach this stage later</span></label>
+          {error && <Note tone="bad">{error.message}</Note>}
+          <Button kind="ink" busy={busy} disabled={!stage || (!fresh && !auto)} onClick={() => void run(() => api.post(`/api/integrations/job-links/${link.id}/import/`, { stage_id: stage, auto_import: auto })).then((r) => r && setOpen(false))}>{fresh ? `Invite ${fresh}` : 'Save'}</Button>
+        </div>
+      </Dialog>
+    </div>
+  )
+}

@@ -15,14 +15,14 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from .dates import DateRange, find_date_ranges, parse_duration, strip_ranges
+from .dates import DateRange, find_date_ranges, gaps, parse_duration, strip_ranges, union_months
 from .extract import Line
 from .lexicons import (
     ACTION_VERBS, CITIES, COUNTRIES, INDIAN_STATES, LOCATION_WORDS, US_STATES, CA_PROVINCES,
     company_score, has_title_word,
 )
 from .models import ExperienceEntry
-from .util import current_ym, ym_str
+from .text_utils import current_ym, norm_key, ym_str
 
 _LABEL_PREFIXES = (
     "responsibilities", "responsibility", "achievements", "key achievements", "environment", "technologies",
@@ -118,9 +118,18 @@ def labelled(text: str) -> Optional[Tuple[str, str]]:
     return (kind, m.group(2).strip()) if kind else None
 
 
+def is_entry_bullet(line: Line) -> bool:
+    """A bulleted entry header, ``• Acme <tab> Austin, TX``: two short columns, not a sentence."""
+    if not line.is_bullet or line.text.count("\t") != 1 or len(line.text) > 110:
+        return False
+    left, right = (p.strip() for p in line.text.split("\t"))
+    return bool(left) and not left.endswith(".") and len(left.split()) <= 9 and (
+        is_location_text(right) or bool(find_date_ranges(right)))
+
+
 def is_header_like(line: Line, text: Optional[str] = None) -> bool:
     t = (text if text is not None else line.text).strip()
-    if line.is_bullet and not line.numbered:
+    if line.is_bullet and not line.numbered and not is_entry_bullet(line):
         return False
     lab = labelled(t)
     if lab and lab[0] != "date":
@@ -327,11 +336,10 @@ def parse_experience(
     """Parse one contiguous region of ``(global_line_idx, Line)`` pairs."""
     warnings: List[str] = []
     n = len(region)
-    texts = [ln.text for _, ln in region]
     # 1. anchors
     anchors: List[_Anchor] = []
     for i, (_, ln) in enumerate(region):
-        if ln.is_bullet and not ln.numbered:
+        if ln.is_bullet and not ln.numbered and not is_entry_bullet(ln):
             continue
         rngs = find_date_ranges(ln.text)
         if not rngs:
@@ -562,3 +570,58 @@ def seniority_from(months: int, titles: Sequence[str]) -> str:
         if months >= 0.6 * bounds[lvl + 1]:
             lvl += 1
     return levels[lvl]
+
+
+# --------------------------------------------------------------------------- tenure metrics
+
+_MANAGEMENT_RE = re.compile(
+    r"\b(?:manager|managing|head|director|vp|vice\s+president|president|chief|cto|ceo|coo|cio|cfo|supervisor|"
+    r"lead(?:er)?)\b",
+    re.I,
+)
+# titles that carry one of those words without leading people
+_NOT_MANAGEMENT_RE = re.compile(
+    r"\b(?:intern|trainee|(?:account|product|relationship|community|social\s+media|customer\s+success)\s+manager|"
+    r"lead\s+generation)\b",
+    re.I,
+)
+
+
+def is_management_title(title: str) -> bool:
+    return bool(_MANAGEMENT_RE.search(title)) and not _NOT_MANAGEMENT_RE.search(title)
+
+
+def management_months(entries: Sequence[ExperienceEntry]) -> int:
+    """Months spent in managerial titles; concurrent roles count once."""
+    managed = [e for e in entries if is_management_title(e.title)]
+    dated = union_months([iv for iv in (valid_interval(e) for e in managed) if iv])
+    return dated + sum(e.duration_months for e in managed if e.date_precision == "duration")
+
+
+def average_tenure_months(entries: Sequence[ExperienceEntry]) -> int:
+    """Mean months per employer (promotions merge into one stay), internships excluded."""
+    spans: Dict[str, List[Tuple[int, int]]] = {}
+    undated: Dict[str, int] = {}
+    for i, e in enumerate(entries):
+        if e.employment_type == "internship":
+            continue
+        employer = norm_key(e.company) or f"#{i}"       # unnamed employers cannot be merged
+        iv = valid_interval(e)
+        if iv:
+            spans.setdefault(employer, []).append(iv)
+        elif e.date_precision == "duration" and e.duration_months:
+            undated[employer] = undated.get(employer, 0) + e.duration_months
+    stays = [union_months(spans.get(k, ())) + undated.get(k, 0) for k in {**spans, **undated}]
+    return round(sum(stays) / len(stays)) if stays else 0
+
+
+def longest_gap_months(entries: Sequence[ExperienceEntry]) -> int:
+    """Longest stretch between dated roles, or since the last one when no role is current."""
+    ivs = [iv for iv in (valid_interval(e) for e in entries) if iv]
+    if not ivs:
+        return 0
+    between = [months for _, _, months in gaps(ivs)]
+    if not any(e.is_current for e in entries):
+        between.append(current_ym() - max(end for _, end in ivs))
+    return max(between, default=0)
+

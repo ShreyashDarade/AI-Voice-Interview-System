@@ -1,27 +1,28 @@
 # syntax=docker/dockerfile:1
-FROM python:3.13-slim AS base
+FROM python:3.13-slim
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1
 
-# libegl1/libgles2/libgl1: MediaPipe 1.0 + OpenCV load these at runtime.
-# tesseract-ocr is optional (scanned resumes); remove if you do not need OCR.
+# libegl1/libgles2/libgl1: MediaPipe and OpenCV load these at runtime. libsndfile1: recordings. tesseract: scanned resumes.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libegl1 libgles2 libgl1 libglib2.0-0 tesseract-ocr \
+        libegl1 libgles2 libgl1 libglib2.0-0 libsndfile1 tesseract-ocr \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 app
 
 WORKDIR /app
-COPY backend/requirements.txt backend/requirements-ocr.txt ./
-RUN pip install -r requirements-ocr.txt
+COPY backend/requirements.txt ./
+RUN pip install -r requirements.txt
 
 COPY backend/ ./
-RUN mkdir -p models media logs staticfiles && chown -R app:app /app
+RUN mkdir -p models media staticfiles && chown -R app:app /app
 USER app
 
-# Download + checksum-verify the vision models into the image (set SKIP_MODELS=1 to mount them instead).
-ARG SKIP_MODELS=0
-RUN if [ "$SKIP_MODELS" != "1" ]; then python manage.py fetch_proctor_models; fi
-RUN SECRET_KEY=build DEBUG=false python manage.py collectstatic --noinput
+# Values that only satisfy settings.py while building; nothing connects.
+ENV SECRET_KEY=build DATABASE_URL=postgres://build:build@127.0.0.1/build
+# the models are part of the repository; this verifies their checksums
+RUN python manage.py fetch_models && python manage.py collectstatic --noinput
+ENV SECRET_KEY= DATABASE_URL=
 
 EXPOSE 8000
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health/').status==200 else 1)"
+HEALTHCHECK --interval=10s --timeout=5s --start-period=60s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/ready/', timeout=4)"
 CMD ["daphne", "-b", "0.0.0.0", "-p", "8000", "config.asgi:application"]

@@ -9,30 +9,22 @@ from django.http import FileResponse, Http404
 from rest_framework import serializers, status
 from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.response import Response
-from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
+from accounts.auth import CandidateTokenAuthentication, IsCandidate, owned_session
+from accounts.services import actor, audit
+from api.client_ip import request_ip as _ip
+from api.throttling import WriteScopedThrottle
 from core.models import Interview
 
-from . import runtime as rt
+from . import session_runtime as rt
 from . import services
-from .auth import (ApiKeyAuthentication, CandidateTokenAuthentication, IsCandidate, IsIntegrator,
-                   owned_session)
-from .framework.policy import ACCOMMODATIONS, PRESETS, get_policy
-from .models import Evidence, ProctorEvent, ProctorSession, Tenant
-from .vision.imaging import BadFrame, decode_jpeg
-from .vision.preflight import assess_readiness
+from .framework.policy import ACCOMMODATIONS, PRESETS
+from .models import Evidence, ProctorSession
+from .vision.image_decoding import BadFrame, decode_jpeg
+from .vision.camera_preflight import assess_readiness
 
 logger = logging.getLogger(__name__)
-
-
-def _ip(request):
-    return request.META.get('REMOTE_ADDR')
-
-
-class IntegratorView(APIView):
-    authentication_classes = [ApiKeyAuthentication]
-    permission_classes = [IsIntegrator]
 
 
 class CandidateView(APIView):
@@ -51,16 +43,16 @@ class CreateSessionSerializer(serializers.Serializer):
     reference_image = serializers.ImageField(required=False)
 
 
-class SessionCollectionView(IntegratorView):
+class SessionCollectionView(APIView):
     parser_classes = [JSONParser, MultiPartParser]
-    throttle_classes = [ScopedRateThrottle]
-    throttle_scope = 'proctor_create'
+    throttle_classes = [WriteScopedThrottle]
+    throttle_scope = 'invite'
 
     def post(self, request):
         ser = CreateSessionSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         d = ser.validated_data
-        interview = Interview.objects.filter(pk=d['interview_id']).first()
+        interview = Interview.objects.filter(pk=d['interview_id'], tenant=request.tenant).first()
         if interview is None:
             return Response({'error': 'interview_not_found'}, status=404)
         if ProctorSession.objects.filter(interview=interview).exists():
@@ -75,10 +67,9 @@ class SessionCollectionView(IntegratorView):
                 embedding = embed_reference(ex, d['reference_image'].read())
             except ValueError as exc:
                 return Response({'error': 'reference_image_rejected', 'detail': str(exc)}, status=422)
-        tenant = request.auth if isinstance(request.auth, Tenant) else None
         try:
             s = services.create_session(
-                interview=interview, tenant=tenant, policy_name=d.get('policy'), overrides=d['policy_overrides'],
+                interview=interview, tenant=request.tenant, policy_name=d.get('policy'), overrides=d['policy_overrides'],
                 accommodations=d['accommodations'], external_ref=d['external_ref'], reference_embedding=embedding)
         except services.ProctorError as exc:
             return Response({'error': exc.code, 'detail': str(exc)}, status=exc.http_status)
@@ -89,7 +80,7 @@ class SessionCollectionView(IntegratorView):
 def embed_reference(extractor, jpeg: bytes) -> list[float]:
     """Reference photo -> face embedding. The image itself is discarded."""
     import numpy as np
-    from .framework.types import Frame
+    from .framework.signal_types import Frame
     try:
         img = decode_jpeg(jpeg, target_width=800)
     except BadFrame as exc:
@@ -102,7 +93,7 @@ def embed_reference(extractor, jpeg: bytes) -> list[float]:
     return np.asarray(f['embedding'], dtype=float).round(6).tolist()
 
 
-class SessionDetailView(IntegratorView):
+class SessionDetailView(APIView):
     def get(self, request, session_id):
         s = owned_session(request, session_id)
         return Response({**services.candidate_view(s), 'verdict': s.verdict, 'risk_score': round(s.risk_score, 1),
@@ -115,35 +106,38 @@ class SessionDetailView(IntegratorView):
         s = owned_session(request, session_id)
         if not s.is_terminal:
             return Response({'error': 'session_active'}, status=409)
+        audit(request, 'interview.erased', s.interview)
         services.delete_session_data(s)
         return Response(status=204)
 
 
-class SessionReportView(IntegratorView):
+class SessionReportView(APIView):
     def get(self, request, session_id):
         return Response(services.build_report(owned_session(request, session_id)))
 
 
-class SessionEventsView(IntegratorView):
+class SessionEventsView(APIView):
     def get(self, request, session_id):
         s = owned_session(request, session_id)
-        after = int(request.query_params.get('after', 0))
-        limit = min(int(request.query_params.get('limit', 200)), 1000)
+        number = serializers.IntegerField(min_value=0)
+        after = number.run_validation(request.query_params.get('after', 0))
+        limit = min(number.run_validation(request.query_params.get('limit', 200)), 1000)
         qs = s.events.filter(seq__gt=after).order_by('seq')[:limit]
         return Response({'events': [{'seq': e.seq, 'ts': e.ts, 'kind': e.kind, 'category': e.category,
                                       'severity': e.severity, 'confidence': e.confidence, 'points': e.points,
                                       'counted': e.counted, 'details': e.details, 'hash': e.hash} for e in qs]})
 
 
-class SessionTerminateView(IntegratorView):
+class SessionTerminateView(APIView):
     def post(self, request, session_id):
         s = owned_session(request, session_id)
         reason = str(request.data.get('reason', 'manual'))[:200]
-        s = services.terminate_session(s.id, reason, by='integrator')
+        s = services.terminate_session(s.id, reason, by=actor(request)[1])
+        audit(request, 'interview.ended', s.interview)
         return Response({'state': s.state, 'verdict': s.verdict})
 
 
-class EvidenceDownloadView(IntegratorView):
+class EvidenceDownloadView(APIView):
     def get(self, request, session_id, evidence_id):
         s = owned_session(request, session_id)
         e = Evidence.objects.filter(pk=evidence_id, session=s).first()
@@ -153,7 +147,7 @@ class EvidenceDownloadView(IntegratorView):
                             headers={'Cache-Control': 'private, no-store', 'X-Content-SHA256': e.sha256})
 
 
-class PolicyCatalogView(IntegratorView):
+class PolicyCatalogView(APIView):
     def get(self, request):
         return Response({'presets': {n: f().to_dict() for n, f in PRESETS.items()},
                          'accommodations': {k: {'disables_detectors': list(v['detectors']),
@@ -161,9 +155,9 @@ class PolicyCatalogView(IntegratorView):
                                             for k, v in ACCOMMODATIONS.items()}})
 
 
-class CapabilitiesView(IntegratorView):
+class CapabilitiesView(APIView):
     def get(self, request):
-        from .framework.detector import registered
+        from .framework.detector_base import registered
         return Response({**rt.capabilities(), 'detectors': {n: list(c.emits) for n, c in registered().items()}})
 
 
@@ -182,8 +176,8 @@ class ConsentView(CandidateView):
 class PreflightView(CandidateView):
     """Upload one JPEG; get back what to fix (lighting, framing, extra people...)."""
     parser_classes = [MultiPartParser]
-    throttle_classes = [ScopedRateThrottle]
-    throttle_scope = 'proctor_preflight'
+    throttle_classes = [WriteScopedThrottle]
+    throttle_scope = 'preflight'
 
     def post(self, request, session_id):
         f = request.FILES.get('frame')
@@ -193,7 +187,7 @@ class PreflightView(CandidateView):
         if ex is None:
             result = {'ready': True, 'issues': ['camera_unavailable'], 'instructions': [], 'metrics': {}}
         else:
-            from .framework.types import Frame
+            from .framework.signal_types import Frame
             try:
                 img = decode_jpeg(f.read())
             except BadFrame as exc:
@@ -202,6 +196,35 @@ class PreflightView(CandidateView):
             result = assess_readiness(feats)
         services.record_preflight(session_id, result)
         return Response(result)
+
+
+class IdCheckView(CandidateView):
+    """Compare a photo of an identity document with the live face and the invited name. Neither picture is stored."""
+    parser_classes = [MultiPartParser]
+    throttle_classes = [WriteScopedThrottle]
+    throttle_scope = 'preflight'
+
+    def post(self, request, session_id):
+        from .vision.id_document import check_id_document
+        files = [request.FILES.get(n) for n in ('document', 'face')]
+        if any(f is None or f.size > 4_000_000 for f in files):
+            return Response({'error': 'two_pictures_required', 'detail': 'Send a picture of the document and one of your face.'}, status=400)
+        s = ProctorSession.objects.select_related('interview').get(pk=session_id)
+        try:
+            result = check_id_document(files[0].read(), files[1].read(), s.interview.candidate_name)
+        except BadFrame as exc:
+            return Response({'error': 'bad_picture', 'detail': str(exc)}, status=400)
+        services.record_id_check(session_id, result)
+        return Response({k: result.get(k) for k in ('readable', 'problems')} | {'ok': bool(result.get('face_match') and result.get('name_match'))})
+
+
+class SideCameraLinkView(CandidateView):
+    """Link for the phone. The token sits in the fragment, which browsers do not send to servers or logs."""
+
+    def post(self, request, session_id):
+        s = ProctorSession.objects.get(pk=session_id)
+        return Response({'url': f'{settings.APP_BASE_URL}/side/{session_id}#{services.issue_side_camera_token(s)}',
+                         'connected': s.side_camera_at is not None and time.time() - s.side_camera_at.timestamp() < 15})
 
 
 class StartView(CandidateView):

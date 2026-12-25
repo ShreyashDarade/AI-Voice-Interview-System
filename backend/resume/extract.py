@@ -1,15 +1,16 @@
-"""Layout-aware text extraction for PDF, DOCX and TXT.
+"""Layout-aware text extraction for PDF, DOCX and TXT (other formats: see their own modules).
 
 Every format is turned into the same representation: an ordered list of
 :class:`Line` objects (text + font size/bold/colour/bbox/page metadata) plus
 hyperlinks, hidden-text findings and document metadata.
 
 PDF
-    PyMuPDF ``get_text("dict")`` spans -> mini lines -> column detection
+    PDFium (:mod:`resume.pdf`) text segments -> column detection
     (full-width bands + left/right columns) -> row merging (so
     ``Title ........ Dates`` stays one line) -> header/footer removal ->
-    wrapped-line reflow and de-hyphenation.  Hidden text (white on white, tiny
-    fonts, off-page) is *removed* from the lines and reported separately.
+    wrapped-line reflow and de-hyphenation.  Hidden text (white on white, render
+    mode 3, fully transparent, tiny fonts, off-page) is *removed* from the lines
+    and reported separately.
 DOCX
     Direct, defensive XML walk (no DTD / entity resolution): body paragraphs,
     tables (layout tables are common), text boxes, headers/footers,
@@ -21,19 +22,19 @@ from __future__ import annotations
 
 import io
 import re
-import statistics
 import zipfile
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from .errors import EmptyResume, EncryptedFile, MaliciousFile, ResumeParseError, TooManyPages
-from .util import BULLET_CHARS, Deadline, count_nonprintable, normalize_line
+from . import pdf
+from .dates import find_date_ranges
+from .errors import EmptyResume, MaliciousFile, ParseTimeout, ResumeParseError, TooManyPages
+from .text_utils import BULLET_CHARS, Deadline, count_nonprintable, normalize_line
 from .validate import (
     Limits,
     decode_text,
     evaluate_pdf_active_content,
     safe_read_member,
-    scan_pdf_objects,
     scan_pdf_raw,
 )
 
@@ -80,10 +81,6 @@ class ExtractedDoc:
     raw_chars: int = 0
     has_photo: bool = False
     encoding: str = ""
-    pdf_tokens: Dict[str, int] = field(default_factory=dict)
-
-    def text(self) -> str:
-        return lines_to_text(self.lines)
 
 
 def lines_to_text(lines: List[Line]) -> str:
@@ -209,6 +206,27 @@ def reflow_pdf_lines(lines: List[Line]) -> List[Line]:
     return out
 
 
+_OPEN_RANGE = re.compile(r"(?i)(?:19|20)\d{2}\s*(?:[-–—]|to)(?:\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?)?$")
+_RANGE_TAIL = re.compile(r"(?i)(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s*)?(?:(?:19|20)\d{2}|present)$")
+
+
+def join_wrapped_dates(lines: List[Line]) -> List[Line]:
+    """A narrow date column wraps ``Apr 2019 - Dec | 2021``: give the first row its end date back."""
+    out: List[Line] = []
+    for ln in lines:
+        if out and ln.page == out[-1].page:
+            a = out[-1]
+            head, sep, rest = a.text.partition("\t")
+            tail, _, other = ln.text.partition("\t")
+            if _OPEN_RANGE.search(head.strip()) and _RANGE_TAIL.fullmatch(tail.strip()):
+                a.text = f"{head.strip()} {tail.strip()}{sep}{rest}"
+                if not other.strip():
+                    continue
+                ln.text = other.strip()
+        out.append(ln)
+    return out
+
+
 def reflow_text_lines(lines: List[Line]) -> List[Line]:
     """Reflow for plain text: indentation / lower-case continuation of bullets."""
     out: List[Line] = []
@@ -275,165 +293,12 @@ def extract_txt(data: bytes) -> ExtractedDoc:
 
 # --------------------------------------------------------------------------- PDF
 
-_URL_NOISE = re.compile(r"\s+")
-
-
-@dataclass
-class _Item:
-    x0: float
-    y0: float
-    x1: float
-    y1: float
-    text: str
-    size: float
-    bold: bool
-    color: int
-    chars: int
-
-
 def _lum(rgb: Tuple[float, float, float]) -> float:
     r, g, b = rgb
     return 0.299 * r + 0.587 * g + 0.114 * b
 
 
-def _is_near_white(color: int) -> bool:
-    r, g, b = (color >> 16) & 255, (color >> 8) & 255, color & 255
-    return min(r, g, b) >= 240
-
-
-def _span_is_bold(span: dict) -> bool:
-    if span.get("flags", 0) & 16:
-        return True
-    f = (span.get("font") or "").lower()
-    return any(k in f for k in ("bold", "black", "heavy", "semibold", "demi", "extrabold"))
-
-
-def _gather_page_graphics(page: Any, W: float, H: float) -> Tuple[List[Tuple[Any, float]], List[Tuple[float, float, float]], List[Tuple[float, float, float, float]]]:
-    """Return (filled rects with luminance, horizontal rules, image rects)."""
-    fills: List[Tuple[Any, float]] = []
-    rules: List[Tuple[float, float, float]] = []
-    try:
-        drawings = page.get_drawings()
-    except Exception:
-        drawings = []
-    for d in drawings[:4000]:
-        r = d.get("rect")
-        if r is None:
-            continue
-        fill = d.get("fill")
-        if fill is not None and len(fill) >= 3:
-            lum = _lum(fill[:3])
-            if lum < 0.85 and r.width > 3 and r.height > 3:
-                fills.append((r, lum))
-        h = r.height
-        w = r.width
-        if w >= 30 and h <= 2.5:
-            rules.append((r.x0, r.x1, (r.y0 + r.y1) / 2))
-        elif fill is None and w >= 30 and h <= 3:
-            rules.append((r.x0, r.x1, (r.y0 + r.y1) / 2))
-    imgs: List[Tuple[float, float, float, float]] = []
-    try:
-        for info in page.get_image_info():
-            bb = info.get("bbox")
-            if bb:
-                imgs.append(tuple(bb))
-    except Exception:
-        pass
-    return fills, rules, imgs
-
-
-def _on_dark_background(bbox: Tuple[float, float, float, float], fills, imgs, page_area: float) -> bool:
-    cx = (bbox[0] + bbox[2]) / 2
-    cy = (bbox[1] + bbox[3]) / 2
-    for r, _lum_v in fills:
-        if r.x0 - 1 <= cx <= r.x1 + 1 and r.y0 - 1 <= cy <= r.y1 + 1:
-            return True
-    for x0, y0, x1, y1 in imgs:
-        if x0 <= cx <= x1 and y0 <= cy <= y1 and (x1 - x0) * (y1 - y0) > 0.03 * page_area:
-            return True
-    return False
-
-
-def _page_items(page: Any, pno: int, hidden: List[Dict[str, Any]], pymupdf: Any) -> Tuple[List[_Item], List[Tuple[float, float, float]], int, int, List[Tuple[float, float, float, float]]]:
-    W, H = float(page.rect.width), float(page.rect.height)
-    area = W * H
-    flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_MEDIABOX_CLIP & ~pymupdf.TEXT_PRESERVE_IMAGES
-    d = page.get_text("dict", flags=flags, clip=pymupdf.INFINITE_RECT())
-    fills, rules, imgs = _gather_page_graphics(page, W, H)
-    items: List[_Item] = []
-    raw_chars = 0
-    nonprint = 0
-    for block in d.get("blocks", []):
-        if block.get("type") != 0:
-            continue
-        for line in block.get("lines", []):
-            spans = line.get("spans", [])
-            parts: List[Tuple[str, dict]] = []
-            for sp in spans:
-                t = sp.get("text", "")
-                if not t:
-                    continue
-                raw_chars += len(t)
-                nonprint += count_nonprintable(t) + len(re.findall(r"\(cid:\d+\)", t))
-                bb = sp["bbox"]
-                reason = None
-                if sp.get("size", 10) < 3.0 and t.strip():
-                    reason = "tiny_font"
-                elif t.strip() and (bb[2] < -2 or bb[0] > W + 2 or bb[3] < -2 or bb[1] > H + 2):
-                    reason = "off_page"
-                elif t.strip() and _is_near_white(sp.get("color", 0)) and not _on_dark_background(bb, fills, imgs, area):
-                    reason = "white_text"
-                if reason:
-                    if t.strip():
-                        hidden.append({"text": t.strip(), "reason": reason, "page": pno})
-                    continue
-                parts.append((t, sp))
-            if not parts:
-                continue
-            # join spans
-            text = ""
-            prev = None
-            for t, sp in parts:
-                if prev is not None:
-                    ptext, psp = prev
-                    gap = sp["bbox"][0] - psp["bbox"][2]
-                    size = max(sp.get("size", 10), 1.0)
-                    if not (text.endswith(" ") or t.startswith(" ")):
-                        if gap > 1.6 * size:
-                            text += "\t"
-                        elif gap > 0.12 * size:
-                            text += " "
-                text += t
-                prev = (t, sp)
-            if not text.strip():
-                continue
-            xs0 = min(sp["bbox"][0] for _, sp in parts)
-            ys0 = min(sp["bbox"][1] for _, sp in parts)
-            xs1 = max(sp["bbox"][2] for _, sp in parts)
-            ys1 = max(sp["bbox"][3] for _, sp in parts)
-            # dominant size / colour / bold by char weight
-            sizes: Dict[float, int] = {}
-            colors: Dict[int, int] = {}
-            bold_chars = 0
-            total = 0
-            for t, sp in parts:
-                n = len(t.strip())
-                if not n:
-                    continue
-                total += n
-                sizes[round(sp.get("size", 10), 1)] = sizes.get(round(sp.get("size", 10), 1), 0) + n
-                colors[sp.get("color", 0)] = colors.get(sp.get("color", 0), 0) + n
-                if _span_is_bold(sp):
-                    bold_chars += n
-            if not sizes:
-                continue
-            size = max(sizes.items(), key=lambda kv: kv[1])[0]
-            color = max(colors.items(), key=lambda kv: kv[1])[0]
-            items.append(_Item(xs0, ys0, xs1, ys1, text, size, bold_chars >= 0.6 * total, color, total))
-    return items, rules, raw_chars, nonprint, imgs
-
-
-def _detect_gutter(items: List[_Item], W: float) -> Optional[float]:
+def _detect_gutter(items: List[pdf.Segment], W: float) -> Optional[float]:
     """Return x of a vertical gutter splitting the page into two columns, else None."""
     if len(items) < 8:
         return None
@@ -493,11 +358,11 @@ def _detect_gutter(items: List[_Item], W: float) -> Optional[float]:
     return g
 
 
-def _rows(items: List[_Item]) -> List[List[_Item]]:
+def _rows(items: List[pdf.Segment]) -> List[List[pdf.Segment]]:
     """Group items that sit on the same visual row."""
     items = sorted(items, key=lambda it: (round((it.y0 + it.y1) / 2, 1), it.x0))
-    rows: List[List[_Item]] = []
-    cur: List[_Item] = []
+    rows: List[List[pdf.Segment]] = []
+    cur: List[pdf.Segment] = []
     cy0 = cy1 = 0.0
     for it in items:
         if cur:
@@ -515,10 +380,10 @@ def _rows(items: List[_Item]) -> List[List[_Item]]:
     return rows
 
 
-def _row_to_line(row: List[_Item], pno: int, W: float, H: float, column: int) -> Optional[Line]:
+def _row_to_line(row: List[pdf.Segment], pno: int, W: float, H: float, column: int) -> Optional[Line]:
     row = sorted(row, key=lambda it: it.x0)
     text = ""
-    prev: Optional[_Item] = None
+    prev: Optional[pdf.Segment] = None
     for it in row:
         t = it.text
         if prev is not None:
@@ -562,10 +427,70 @@ def _row_to_line(row: List[_Item], pno: int, W: float, H: float, column: int) ->
     )
 
 
-def order_page(items: List[_Item], pno: int, W: float, H: float) -> List[Line]:
+_DURATION_RE = re.compile(r"(?i)^(?:\d{1,2}\s+(?:years?|yrs?|months?|mos?)[\s,]*){1,2}$")
+_PLACE_RE = re.compile(r"^(?:remote|hybrid|on-?site|[^\d,|:]{2,30},\s*[^\d,|:]{2,24}(?:,\s*[^\d,|:]{2,20})?)$", re.I)
+
+
+def _is_meta(text: str) -> bool:
+    """A date, a duration or a place: what templates put in a narrow column beside an entry."""
+    t = text.strip()
+    return len(t) <= 40 and bool(_DURATION_RE.match(t) or _PLACE_RE.match(t) or find_date_ranges(t))
+
+
+def _meta_column(items: List[pdf.Segment], W: float) -> Optional[float]:
+    """Left edge of a right-aligned date / place column, which belongs to the rows beside it (not a second column)."""
+    side = [it for it in items if it.x0 > 0.62 * W]
+    meta = [it for it in side if _is_meta(it.text)]
+    if len(meta) < 2 or len(meta) < 0.75 * len(side) or not any(find_date_ranges(it.text) for it in meta):
+        return None
+    right = max(it.x1 for it in meta)
+    if sum(1 for it in meta if right - it.x1 <= 8) < 0.7 * len(meta):
+        return None
+    # a sidebar beside such a column is still a real second column
+    if _detect_gutter([it for it in items if it not in meta], W) is not None:
+        return None
+    return min(it.x0 for it in meta)
+
+
+def _order_with_meta(items: List[pdf.Segment], pno: int, W: float, H: float, edge: float) -> List[Line]:
+    """Rows as usual, except that a date / place level with a bullet moves up to the entry header above it."""
+    out: List[Line] = []
+    header_end = 0                      # where the next lifted value goes: after the last header line
+    bullet_x: Optional[float] = None    # indent of the bullet being read
+    for row in _rows(items):
+        meta = [it for it in row if it.x0 >= edge - 3 and _is_meta(it.text)]
+        main = [it for it in row if it not in meta]
+        first = min(main, key=lambda it: it.x0) if main else None
+        if first is not None:
+            if _BUL_RE.match(first.text.strip() + " x"):
+                # a bold bulleted row is an entry header ("• Google ... Mountain View"), not body text
+                bullet_x = None if all(it.bold for it in main if len(it.text.strip()) > 2) else first.x0
+            elif bullet_x is not None and first.x0 <= bullet_x + 2:
+                bullet_x = None
+        in_body = bullet_x is not None
+        if meta and in_body:
+            for it in meta:
+                ln = _row_to_line([it], pno, W, H, 0)
+                if ln:
+                    out.insert(header_end, ln)
+                    header_end += 1
+            row = main
+        if row:
+            ln = _row_to_line(row, pno, W, H, 0)
+            if ln:
+                out.append(ln)
+                if not in_body:
+                    header_end = len(out)
+    return out
+
+
+def order_page(items: List[pdf.Segment], pno: int, W: float, H: float) -> List[Line]:
     """Reading order: full-width bands on top of / between left-then-right columns."""
     if not items:
         return []
+    edge = _meta_column(items, W)
+    if edge is not None:
+        return _order_with_meta(items, pno, W, H, edge)
     g = _detect_gutter(items, W)
     out: List[Line] = []
     if g is None:
@@ -576,12 +501,12 @@ def order_page(items: List[_Item], pno: int, W: float, H: float) -> List[Line]:
         return out
     items = sorted(items, key=lambda it: (it.y0, it.x0))
 
-    def side(it: _Item) -> int:
+    def side(it: pdf.Segment) -> int:
         if it.x0 < g - 3 and it.x1 > g + 3:
             return 0
         return 1 if it.x1 <= g + 3 else 2
 
-    segments: List[Tuple[int, List[_Item]]] = []
+    segments: List[Tuple[int, List[pdf.Segment]]] = []
     for it in items:
         kind = 0 if side(it) == 0 else 1
         if segments and segments[-1][0] == kind:
@@ -647,58 +572,45 @@ def _parse_pdf_date(s: str) -> str:
     return f"{y}-{mo}-{d}"
 
 
-def _load_ocr() -> Optional[Callable[[bytes, Optional[int]], str]]:
-    """Return an OCR callable ``png_bytes, timeout -> text`` or ``None`` if unavailable."""
-    try:
-        import pytesseract  # type: ignore
-        from PIL import Image  # type: ignore
+def _extract_links_and_lines(page: pdf.Page, pno: int, out: ExtractedDoc) -> List[Line]:
+    out.raw_chars += page.raw_chars
+    out.nonprintable += page.nonprintable
+    out.hidden.extend({**h, "page": pno} for h in page.hidden)
+    out.links.extend({**lk, "page": pno} for lk in page.links)
+    lines = order_page(page.segments, pno, page.width, page.height)
+    _mark_rules(lines, page.rules)
+    return lines
 
-        pytesseract.get_tesseract_version()
-    except Exception:
-        return None
 
-    def run(png: bytes, timeout: Optional[int] = None) -> str:
-        img = Image.open(io.BytesIO(png))
-        kwargs = {"timeout": timeout} if timeout else {}
-        return pytesseract.image_to_string(img, **kwargs)
-
-    return run
+def _has_photo(page: pdf.Page) -> bool:
+    """A small, roughly square picture near the top of the first page."""
+    area = page.width * page.height
+    for x0, y0, x1, y1 in page.images:
+        w, h = x1 - x0, y1 - y0
+        if 0.008 * area < w * h < 0.22 * area and 0.55 <= (w / max(h, 1)) <= 1.5 and y0 < 0.45 * page.height:
+            return True
+    return False
 
 
 def extract_pdf(data: bytes, limits: Limits, deadline: Deadline, ocr: bool = True) -> ExtractedDoc:
-    try:
-        import pymupdf  # type: ignore
-    except ImportError:  # pragma: no cover
-        import fitz as pymupdf  # type: ignore
-
-    try:
-        prev_display = pymupdf.TOOLS.mupdf_display_errors()
-        pymupdf.TOOLS.mupdf_display_errors(False)          # hostile PDFs would otherwise spam stderr
-    except Exception:
-        prev_display = None
-    try:
-        doc = pymupdf.open(stream=data, filetype="pdf")
-    except Exception as exc:
-        _restore_display(pymupdf, prev_display)
-        raise ResumeParseError(f"PDF could not be opened: {str(exc)[:120]}") from exc
-    try:
-        if doc.needs_pass:
-            raise EncryptedFile("PDF is password protected; remove the password and upload again.")
-        n_pages = doc.page_count
+    with pdf.open_document(data) as (doc, repaired):
+        n_pages = pdf.page_count(doc)
         if n_pages <= 0:
             raise ResumeParseError("PDF has no pages")
         if n_pages > limits.hard_max_pages:
             raise TooManyPages(f"PDF has {n_pages} pages; the hard limit is {limits.hard_max_pages}.")
-        out = ExtractedDoc(method="pymupdf-dict", pages=n_pages)
+        out = ExtractedDoc(method="pypdfium2", pages=n_pages)
+        if repaired:
+            out.warnings.append("pdf_repaired")
 
-        # active content
-        raw = scan_pdf_raw(data)
-        try:
-            objs = scan_pdf_objects(doc)
-        except Exception:
-            objs = {}
-        merged, fatal, flags = evaluate_pdf_active_content(raw, objs)
-        out.pdf_tokens = {k: v for k, v in merged.items() if v}
+        # active content: the bytes as uploaded, then as PDFium re-serialises them
+        found = scan_pdf_raw(data)
+        resaved = pdf.resaved_bytes(doc)
+        if resaved is None:
+            out.warnings.append("active_content_scan_partial")
+        else:
+            found = {k: max(v, found[k]) for k, v in scan_pdf_raw(resaved).items()}
+        fatal, flags = evaluate_pdf_active_content(found)
         out.flags.extend(flags)
         if fatal:
             raise MaliciousFile(fatal)
@@ -712,73 +624,61 @@ def extract_pdf(data: bytes, limits: Limits, deadline: Deadline, ocr: bool = Tru
                 "message": f"Only the first {read_pages} of {n_pages} pages were analysed.",
                 "details": {"pages": n_pages, "analysed": read_pages},
             })
-        md = doc.metadata or {}
+        md = pdf.metadata(doc)
         out.metadata = {
-            "producer": md.get("producer") or "", "creator": md.get("creator") or "",
-            "title": md.get("title") or "", "author": md.get("author") or "",
-            "created": _parse_pdf_date(md.get("creationDate") or ""),
-            "modified": _parse_pdf_date(md.get("modDate") or ""),
+            "producer": md.get("Producer") or "", "creator": md.get("Creator") or "",
+            "title": md.get("Title") or "", "author": md.get("Author") or "",
+            "created": _parse_pdf_date(md.get("CreationDate") or ""),
+            "modified": _parse_pdf_date(md.get("ModDate") or ""),
             "pages": n_pages,
         }
 
         all_lines: List[Line] = []
         page_text_chars: Dict[int, int] = {}
-        for pno in range(read_pages):
-            deadline.check(f"pdf-page-{pno + 1}")
-            page = doc[pno]
-            W, H = float(page.rect.width), float(page.rect.height)
-            items, rules, raw_chars, nonprint, imgs = _page_items(page, pno + 1, out.hidden, pymupdf)
-            out.raw_chars += raw_chars
-            out.nonprintable += nonprint
-            plines = order_page(items, pno + 1, W, H)
-            _mark_rules(plines, rules)
-            page_text_chars[pno + 1] = sum(len(l.text) for l in plines)
+        pictorial: set = set()          # pages with something OCR could read
+        for index in range(read_pages):
+            deadline.check(f"pdf-page-{index + 1}")
+            page = pdf.read_page(doc, index, deadline)
+            plines = _extract_links_and_lines(page, index + 1, out)
+            page_text_chars[index + 1] = sum(len(l.text) for l in plines)
             all_lines.extend(plines)
-            if pno == 0:
-                area = W * H
-                for x0, y0, x1, y1 in imgs:
-                    w, h = x1 - x0, y1 - y0
-                    if 0.008 * area < w * h < 0.22 * area and 0.55 <= (w / max(h, 1)) <= 1.5 and y0 < 0.45 * H:
-                        out.has_photo = True
-            try:
-                for lk in page.get_links():
-                    uri = lk.get("uri")
-                    if uri and lk.get("kind") == pymupdf.LINK_URI:
-                        label = ""
-                        try:
-                            label = re.sub(r"\s+", " ", page.get_textbox(lk["from"])).strip()[:120]
-                        except Exception:
-                            pass
-                        out.links.append({"url": uri.strip(), "label": label, "page": pno + 1})
-            except Exception:
-                out.warnings.append("link_extraction_failed")
+            if page.images or page.paths:
+                pictorial.add(index + 1)
+            if index == 0:
+                out.has_photo = _has_photo(page)
+            if page.truncated and "text_truncated" not in out.warnings:
+                out.warnings.append("text_truncated")
+            if page.ocr_text_layer and "ocr_text_layer" not in out.warnings:
+                out.warnings.append("ocr_text_layer")
 
         # sparse -> OCR
         total_chars = sum(page_text_chars.values())
-        sparse = total_chars < 200 * max(read_pages, 1)
-        if sparse:
-            sparse_pages = [p for p, c in page_text_chars.items() if c < 100]
-            runner = _load_ocr() if ocr else None
-            if runner is None:
+        if total_chars < 200 * max(read_pages, 1):
+            sparse_pages = [p for p, c in page_text_chars.items() if c < 100 and p in pictorial]
+            from . import ocr as ocr_mod          # here: ocr imports this module
+
+            tess = ocr_mod.engine() if ocr else None
+            if tess is None:
                 out.warnings.append("ocr_unavailable_scanned_pdf" if ocr else "sparse_text_ocr_disabled")
             else:
-                for pno1 in sparse_pages:
-                    deadline.check(f"ocr-page-{pno1}")
-                    page = doc[pno1 - 1]
+                for pno in sparse_pages:
+                    deadline.check(f"ocr-page-{pno}")
                     try:
-                        png = page.get_pixmap(dpi=200).tobytes("png")
-                        rem = deadline.remaining()
-                        txt = runner(png, int(rem) if rem != float("inf") and rem >= 1 else None)
-                    except Exception as exc:
+                        from PIL import Image
+
+                        png = pdf.render_png(doc, pno - 1, dpi=200)
+                        ocr_lines = ocr_mod.image_lines(tess, Image.open(io.BytesIO(png)), pno, deadline)
+                    except ParseTimeout:
+                        raise
+                    except Exception:
                         out.warnings.append("ocr_failed")
                         continue
-                    ocr_lines = _ocr_text_to_lines(txt, pno1)
-                    if sum(len(l.text) for l in ocr_lines) > page_text_chars.get(pno1, 0):
-                        all_lines = [l for l in all_lines if l.page != pno1] + ocr_lines
+                    if sum(len(l.text) for l in ocr_lines) > page_text_chars.get(pno, 0):
+                        all_lines = [l for l in all_lines if l.page != pno] + ocr_lines
                         out.ocr_used = True
                 if out.ocr_used:
                     all_lines.sort(key=lambda l: l.page)  # stable: keeps in-page order
-                    out.method = "pymupdf-dict+ocr"
+                    out.method = "pypdfium2+ocr"
             if not all_lines:
                 raise EmptyResume(
                     "No extractable text: this looks like a scanned/image-only PDF and OCR is unavailable"
@@ -786,40 +686,11 @@ def extract_pdf(data: bytes, limits: Limits, deadline: Deadline, ocr: bool = Tru
                 )
         if not out.ocr_used:
             all_lines = _remove_repeated_margins(all_lines, read_pages)
-            all_lines = reflow_pdf_lines(all_lines)
+            all_lines = reflow_pdf_lines(join_wrapped_dates(all_lines))
         out.lines = all_lines
         if not out.lines:
             raise EmptyResume("PDF contains no visible text")
         return out
-    finally:
-        try:
-            doc.close()
-        except Exception:
-            pass
-        _restore_display(pymupdf, prev_display)
-
-
-def _restore_display(pymupdf: Any, prev: Optional[bool]) -> None:
-    if prev is not None:
-        try:
-            pymupdf.TOOLS.mupdf_display_errors(prev)
-        except Exception:
-            pass
-
-
-def _ocr_text_to_lines(txt: str, page: int) -> List[Line]:
-    lines: List[Line] = []
-    raw = (txt or "").splitlines()
-    n = max(len(raw), 1)
-    for i, r in enumerate(raw):
-        norm = normalize_line(r)
-        if not norm:
-            continue
-        body, bullet = strip_bullet(norm)
-        if body.strip():
-            lines.append(Line(text=body.strip(), page=page, is_bullet=bullet, source="ocr",
-                              ry0=i / n, ry1=(i + 1) / n, bbox=(0.0, float(i), 0.0, float(i))))
-    return reflow_text_lines(lines)
 
 
 # --------------------------------------------------------------------------- DOCX
@@ -849,11 +720,11 @@ def _parse_xml(blob: bytes):
 
     head = blob[:4096].lower()
     if b"<!doctype" in head or b"<!entity" in head:
-        raise MaliciousFile("DOCX XML contains a DTD / entity declaration (not produced by Word).")
+        raise MaliciousFile("Document XML contains a DTD / entity declaration (no word processor writes one).")
     try:
         return etree.fromstring(blob, _xml_parser())
     except etree.XMLSyntaxError as exc:
-        raise ResumeParseError(f"DOCX XML is malformed: {str(exc)[:100]}") from exc
+        raise ResumeParseError(f"document XML is malformed: {str(exc)[:100]}") from exc
 
 
 def _near_white_hex(val: Optional[str]) -> bool:
@@ -1206,7 +1077,7 @@ def extract_docx(data: bytes, limits: Limits, deadline: Deadline) -> ExtractedDo
         out.links = ctx.links
         out.hidden = ctx.hidden
         out.has_photo = ctx.has_photo
-        out.nonprint = ctx.nonprint
+        out.nonprintable = ctx.nonprint
         out.raw_chars = ctx.raw_chars
         # core properties
         try:

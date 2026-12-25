@@ -104,6 +104,17 @@ for _sec, _syns in LEXICON.items():
     for _s in _syns:
         _SYNONYM[_s] = _sec
 _FUZZY_CHOICES = [s for s in _SYNONYM if len(s) >= 7]
+_UNSPACED = {s.replace(" ", ""): s for s in _SYNONYM}
+_LETTER_SPACED = re.compile(r"(?:[^\W\d_] ?&? ){3,}[^\W\d_]")
+
+
+def unspace_heading(text: str) -> str:
+    """``E X P E R I E N C E`` -> ``EXPERIENCE`` (the known heading, so word breaks come back)."""
+    if not _LETTER_SPACED.fullmatch(text):
+        return text
+    joined = re.sub(r"\s+", "", text).lower()
+    known = _UNSPACED.get(joined.replace("&", "and"))
+    return known.upper() if known else text
 
 
 def _norm_heading(text: str) -> str:
@@ -176,7 +187,7 @@ def detect_headings(lines: List[Line]) -> List[Tuple[int, str, float, bool, str]
         # strip decorative edges:  "— EXPERIENCE —", "## Experience", "Experience ───"
         cleaned = re.sub(r"^[\s#*_=\-–—~•·|>\[\(]+|[\s#*_=\-–—~•·|<\]\)]+$", "", raw)
         colon = cleaned.endswith(":")
-        cleaned = cleaned.rstrip(":").strip()
+        cleaned = unspace_heading(cleaned.rstrip(":").strip())
         if not cleaned:
             continue
         words = cleaned.split()
@@ -257,20 +268,3 @@ def segment(lines: List[Line]) -> List[Section]:
         sections.append(Section(sec, text, idx, end, conf, inline))
     # An all-caps/inline heading found inside the first lines is fine; but a "header" with no lines is dropped.
     return [s for s in sections if not (s.name == "header" and s.end <= s.start)]
-
-
-def section_of_line(sections: List[Section], idx: int) -> str:
-    for s in sections:
-        if s.start <= idx < s.end:
-            return s.name
-    return "header"
-
-
-def lines_of(lines: List[Line], sections: List[Section], *names: str) -> List[Tuple[int, Line]]:
-    """All ``(index, line)`` belonging to sections called ``names`` (heading line excluded)."""
-    out: List[Tuple[int, Line]] = []
-    for s in sections:
-        if s.name in names:
-            for i in range(s.content_start, s.end):
-                out.append((i, lines[i]))
-    return out

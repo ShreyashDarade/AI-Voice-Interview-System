@@ -1,11 +1,11 @@
-"""WebSocket URL routing."""
-from django.urls import re_path
+from django.urls import path
 
-from proctoring.routing import websocket_urlpatterns as proctoring_ws
-
-from . import consumers
+from interview.consumers import InterviewConsumer
+from proctoring.consumers import ProctorConsumer
+from proctoring.side_camera import SideCameraConsumer
 
 websocket_urlpatterns = [
-    re_path(r'^ws/interview/(?P<interview_id>[0-9a-f-]{36})/$', consumers.InterviewConsumer.as_asgi()),
-    *proctoring_ws,
+    path('ws/interview/<uuid:interview_id>/', InterviewConsumer.as_asgi()),
+    path('ws/side-camera/<uuid:session_id>/', SideCameraConsumer.as_asgi()),
+    path('ws/proctor/<uuid:session_id>/', ProctorConsumer.as_asgi()),
 ]

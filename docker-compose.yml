@@ -1,31 +1,97 @@
-# Local/staging stack:  docker compose up --build
+# Production-shaped stack:  docker compose up --build -d      (configuration: backend/.env, see .env.example)
+#
+# web (nginx) -> api x2 -> postgres, redis        worker x2 runs the job queue        schema applies Liquibase first
+x-backend: &backend
+  build: {context: ., dockerfile: backend/Dockerfile}
+  image: ai-voice-interview-api
+  env_file: backend/.env
+  environment: &env
+    DATABASE_URL: postgres://interview:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/interview
+    REDIS_URL: redis://redis:6379/0
+    ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost},api,127.0.0.1
+    TRUST_PROXY_SSL_HEADER: "true"
+    NUM_PROXIES: ${NUM_PROXIES:-1}
+    MEDIA_ROOT: /app/media
+  volumes: [media:/app/media]
+  restart: unless-stopped
+  depends_on:
+    db: {condition: service_healthy}
+    redis: {condition: service_healthy}
+    schema: {condition: service_completed_successfully}
+
 services:
+  web:
+    build: {context: ., dockerfile: deploy/web.Dockerfile}
+    ports: ["${WEB_PORT:-8080}:80"]
+    depends_on: {api: {condition: service_healthy}}
+    restart: unless-stopped
+    healthcheck: {test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"], interval: 10s, timeout: 3s, retries: 3}
+
+  api:
+    <<: *backend
+    # Interviews in progress reconnect to another replica within the 90 s grace period, so replicas are replaced one by one.
+    deploy: {replicas: 2, update_config: {parallelism: 1, order: start-first, failure_action: rollback}}
+    stop_grace_period: 30s
+
+  worker:
+    <<: *backend
+    command: python manage.py procrastinate worker --concurrency 8
+    deploy: {replicas: 2}
+    stop_grace_period: 90s
+    healthcheck: {test: ["CMD", "python", "manage.py", "procrastinate", "healthchecks"], interval: 60s, timeout: 50s, retries: 3}
+
+  schema:
+    build: {context: ., dockerfile: deploy/liquibase.Dockerfile}
+    environment:
+      LIQUIBASE_COMMAND_URL: jdbc:postgresql://db:5432/interview
+      LIQUIBASE_COMMAND_USERNAME: interview
+      LIQUIBASE_COMMAND_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      LIQUIBASE_COMMAND_CHANGELOG_FILE: root.yaml
+      LIQUIBASE_SEARCH_PATH: /liquibase/changelog
+    command: update
+    depends_on: {db: {condition: service_healthy}}
+
+  permissions:                       # Django content types and permissions for the admin site
+    <<: *backend
+    command: sh -c "python manage.py migrate --noinput && python manage.py schema_check"
+    restart: "no"
+    healthcheck: {disable: true}
+
   db:
     image: postgres:17-alpine
-    environment: {POSTGRES_DB: interview, POSTGRES_USER: interview, POSTGRES_PASSWORD: change-me}
+    environment: {POSTGRES_DB: interview, POSTGRES_USER: interview, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}"}
+    command: ["postgres", "-c", "max_connections=200", "-c", "wal_level=replica"]
     volumes: [pgdata:/var/lib/postgresql/data]
+    restart: unless-stopped
     healthcheck: {test: ["CMD-SHELL", "pg_isready -U interview"], interval: 5s, retries: 10}
+
+  backup:                            # hourly dump, kept for 7 days (RPO 1 h). Copy the volume off this host.
+    image: postgres:17-alpine
+    environment: {PGHOST: db, PGPASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}"}
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        while true; do
+          f=/backups/interview-$$(date -u +%Y%m%dT%H%M%SZ).dump
+          pg_dump -U interview -Fc interview > $$f.part && mv $$f.part $$f || rm -f $$f.part
+          find /backups -name '*.dump' -mtime +7 -delete
+          sleep 3600
+        done
+    volumes: [backups:/backups]
+    depends_on: {db: {condition: service_healthy}}
+    restart: unless-stopped
+
   redis:
     image: redis:8-alpine
-  api: &app
-    build: {context: ., dockerfile: backend/Dockerfile}
-    env_file: .env
-    environment:
-      DATABASE_URL: postgres://interview:change-me@db:5432/interview
-      REDIS_URL: redis://redis:6379/0
-      TRUST_PROXY_SSL_HEADER: "true"
-    depends_on: {db: {condition: service_healthy}, redis: {condition: service_started}}
-    ports: ["8000:8000"]
-    volumes: [media:/app/media]
-    command: sh -c "python manage.py migrate --noinput && daphne -b 0.0.0.0 -p 8000 config.asgi:application"
-  watchdog:                      # pauses silent sessions, expires abandoned ones, delivers webhooks
-    <<: *app
-    ports: []
-    command: python manage.py proctor_watchdog
-    healthcheck: {disable: true}
-  purge:                         # retention: delete expired evidence/sessions daily
-    <<: *app
-    ports: []
-    command: sh -c "while true; do python manage.py proctor_purge; sleep 86400; done"
-    healthcheck: {disable: true}
-volumes: {pgdata: {}, media: {}}
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    restart: unless-stopped
+    healthcheck: {test: ["CMD", "redis-cli", "ping"], interval: 5s, retries: 10}
+
+  prometheus:
+    image: prom/prometheus:v3.8.0
+    profiles: [monitoring]
+    volumes: ["./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro", "./deploy/alerts.yml:/etc/prometheus/alerts.yml:ro", "./deploy/metrics_token:/etc/prometheus/metrics_token:ro", "prometheus:/prometheus"]
+    ports: ["127.0.0.1:9090:9090"]
+    restart: unless-stopped
+
+volumes: {pgdata: {}, media: {}, backups: {}, prometheus: {}}

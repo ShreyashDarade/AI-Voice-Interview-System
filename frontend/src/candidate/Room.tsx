@@ -1,0 +1,130 @@
+import { Maximize, MonitorUp, PhoneOff } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { clock } from '../lib/format'
+import { Button, Dialog, Note } from '../ui'
+import { candidateApi, Connection, type Credentials, type Ending } from './connection'
+import type { Exercise } from '../lib/types'
+import type { Devices } from './DeviceCheck'
+import { ExercisePanel } from './ExercisePanel'
+import { VoiceLine } from './VoiceLine'
+
+interface Line { speaker: 'candidate' | 'interviewer'; text: string }
+type Props = { token: string; cred: Credentials; devices: Devices; info: { job: { title: string }; organisation: string; require_screen_share: boolean }; onEnd: (how: Ending, message?: string) => void }
+
+export function Room({ token, cred, devices, info, onEnd }: Props) {
+  const self = useRef<HTMLVideoElement>(null)
+  const link = useRef<Connection | null>(null)
+  const end = useRef(onEnd)
+  const [levels, setLevels] = useState<{ mic: AnalyserNode; speaker: AnalyserNode } | null>(null)
+  const [state, setState] = useState<'connecting' | 'live' | 'reconnecting'>('connecting')
+  const [lines, setLines] = useState<Line[]>([])
+  const [current, setCurrent] = useState<Line | null>(null)
+  const [notice, setNotice] = useState<{ text: string; last: boolean } | null>(null)
+  const [clockBase, setClock] = useState<{ startedAt: number; minutes: number; skew: number } | null>(null)
+  const [now, setNow] = useState(() => Date.now())
+  const [speaking, setSpeaking] = useState(false)
+  const [asking, setAsking] = useState(false)
+  const [full, setFull] = useState(true)
+  const [exercise, setExercise] = useState<{ question: number; data: Exercise } | null>(null)
+  const [phone, setPhone] = useState(true)
+  const [sharing, setSharing] = useState(Boolean(devices.screen))
+
+  useEffect(() => { end.current = onEnd })
+
+  useEffect(() => {
+    if (self.current) self.current.srcObject = devices.stream
+    const c = new Connection(cred, devices.stream, {
+      connection: (s) => setState(s === 'open' ? 'live' : 'reconnecting'),
+      ended: (how, message) => end.current(how, message),
+      message: (m) => {
+        if (m.type === 'ready' && m.started_at && m.server_time) {
+          setClock({ startedAt: Date.parse(m.started_at), minutes: m.duration_minutes ?? 30, skew: Date.parse(m.server_time) - Date.now() })
+          if (m.turns) setLines(m.turns as Line[])
+        } else if (m.type === 'voice') setState(m.status === 'connected' ? 'live' : 'reconnecting')
+        else if (m.type === 'transcript') {
+          if (m.final) { setLines((l) => [...l, { speaker: m.speaker, text: m.text }]); setCurrent(null) }
+          else setCurrent({ speaker: m.speaker, text: m.text })
+        } else if (m.type === 'exercise') setExercise({ question: m.question, data: { prompt: m.prompt, function: m.function, starter: m.starter, tests: m.tests } })
+        else if (m.type === 'side_camera') setPhone(m.on)
+        else if (m.type === 'speech') setSpeaking(m.on)
+        else if (m.type === 'notice') setNotice({ text: m.message, last: m.level === 'flag' })
+      },
+    }, () => candidateApi.begin(token))
+    link.current = c
+    let gone = false
+    void c.openInterview(devices.ctx).then(() => {
+      if (gone || !c.microphone || !c.speaker) return
+      setLevels({ mic: c.microphone.level, speaker: c.speaker.level })
+      if (devices.screen) c.shareScreen(devices.screen)
+    })
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault()
+    window.addEventListener('beforeunload', warn)
+    return () => { gone = true; window.removeEventListener('beforeunload', warn); void c.close() }
+  }, [token, cred, devices])
+
+  useEffect(() => {
+    const id = setInterval(() => { setNow(Date.now()); setFull(Boolean(document.fullscreenElement)) }, 1000)
+    return () => clearInterval(id)
+  }, [])
+  useEffect(() => {
+    if (!notice) return
+    const id = setTimeout(() => setNotice(null), 12000)
+    return () => clearTimeout(id)
+  }, [notice])
+  useEffect(() => {
+    const t = devices.screen?.getVideoTracks()[0]
+    const stop = () => setSharing(false)
+    t?.addEventListener('ended', stop)
+    return () => t?.removeEventListener('ended', stop)
+  }, [devices])
+
+  const reshare = async () => {
+    try {
+      const s = await navigator.mediaDevices.getDisplayMedia({ video: { displaySurface: 'monitor' } })
+      link.current?.shareScreen(s)
+      s.getVideoTracks()[0]!.addEventListener('ended', () => setSharing(false), { once: true })
+      setSharing(true)
+    } catch { /* the candidate closed the picker; the prompt stays */ }
+  }
+
+  const elapsed = clockBase ? now + clockBase.skew - clockBase.startedAt : 0
+  const left = clockBase ? clockBase.minutes * 60_000 - elapsed : null
+  const question = current?.speaker === 'interviewer' ? current : [...lines].reverse().find((l) => l.speaker === 'interviewer')
+  const last = lines.at(-1)
+  const answer = current?.speaker === 'candidate' ? current.text : last?.speaker === 'candidate' && !current ? last.text : ''
+
+  return (
+    <div className="room" data-coding={Boolean(exercise)}>
+      <header className="room-head">
+        <p><strong>{info.job.title}</strong><span className="muted">{info.organisation}</span></p>
+        <p className="time" aria-live="off">{left === null ? '' : left > 0 ? `${clock(left)} left` : 'Wrapping up'}</p>
+        <Button kind="red" onClick={() => setAsking(true)}><PhoneOff size={18} aria-hidden /><span>End interview</span></Button>
+      </header>
+      <div className="room-notes" aria-live="assertive">
+        {notice && <Note tone={notice.last ? 'bad' : 'warn'}>{notice.text}</Note>}
+        {info.require_screen_share && !sharing && <Note tone="bad">Your screen is no longer shared. <Button size="s" onClick={() => void reshare()}><MonitorUp size={16} aria-hidden />Share it again</Button></Note>}
+        {!phone && <Note tone="warn">Your phone is not filming any more. Check that its page is still open.</Note>}
+        {!full && document.fullscreenEnabled && <Note>You left full screen. <Button size="s" onClick={() => void document.documentElement.requestFullscreen()}><Maximize size={16} aria-hidden />Go back</Button></Note>}
+      </div>
+
+      <main id="main" className="room-main">
+        <p className="room-state" role="status">
+          {state === 'connecting' ? 'Connecting you to the interviewer' : state === 'reconnecting' ? 'Reconnecting. Please stay on this page.' : speaking ? 'Listening to you' : 'Speak whenever you are ready. You can interrupt.'}
+        </p>
+        <h1 className="question" aria-live="polite">{question?.text ?? ' '}</h1>
+        <VoiceLine mic={levels?.mic ?? null} speaker={levels?.speaker ?? null} />
+        {exercise && <ExercisePanel key={exercise.question} question={exercise.question} exercise={exercise.data} onSubmit={(s) => link.current?.sendCode(s)} />}
+        <p className="answer" aria-hidden>{answer.length > 220 ? `…${answer.slice(-220)}` : answer}</p>
+      </main>
+
+      <video ref={self} className="self" autoPlay muted playsInline aria-label="Your camera" />
+
+      <Dialog open={asking} onClose={() => setAsking(false)} title="End the interview now?" description="The conversation so far is sent to the hiring team. You cannot come back to it.">
+        <div className="actions">
+          <Button kind="red" onClick={() => { setAsking(false); link.current?.finish() }}>End interview</Button>
+          <Button kind="plain" onClick={() => setAsking(false)}>Keep going</Button>
+        </div>
+      </Dialog>
+    </div>
+  )
+}

@@ -10,14 +10,22 @@
 | Live video frames | **No** (analysed in memory) | – | Never forwarded to an LLM or third party. |
 | Violation stills (JPEG ≤ 640 px) | Yes, bounded | `Evidence`, `PROCTOR_EVIDENCE_RETENTION_DAYS` (30) | ≤ `max_evidence_per_session` (40) and ≥ 10 s apart; SHA-256 bound into the audit chain; downloadable only by the owning tenant. |
 | Face embedding of the candidate (identity template) | Session only | `detector_state['identity']` | **Wiped when the session ends** (complete / terminate / expire). |
+| Voice embedding of the candidate (second-voice check) | **No** | process memory until the socket closes | Compared on our own server. Never written, never sent. |
+| Pictures for the ID check | **No** | – | Compared in memory; only the outcome (face, name, readable) is kept with the session. |
+| Phone camera stills (if the job asks for it) | Only at flagged moments | `Evidence`, 30 days | Same limits as the main camera. |
+| Code written in exercises | Yes | with the interview | Runs in the candidate's browser; the submission goes to the voice and scoring model. |
+| Voluntary fairness answers | Yes | `core_fairnessanswer`, with the interview | Only totals leave the database; groups under 5 are withheld. |
 | Embedding of an integrator-supplied reference photo | Session only | `reference_embedding` | The photo itself is discarded immediately; embedding wiped at session end. |
 | Event log (signals, lifecycle) | Yes | `ProctorEvent`, `PROCTOR_SESSION_RETENTION_DAYS` (90) | Hash-chained. Contains numbers (confidence, durations), no images. |
 | Consent (time, version, IP) | Yes | on the session | Required before the session can start. |
-| Candidate text sent to an LLM (only if a provider is configured) | Redacted of email/phone/URLs; not stored by us beyond the result | Anthropic / OpenAI / your gateway, or **nothing leaves the host with Ollama** | Needs a processor agreement and disclosure in the consent text. Never video, never integrity data. Disable with `LLM_ENABLED=false`. |
-| Resume text & parsed data | Yes | `Resume` | Protected attributes (DOB, gender, marital status, nationality, photo) are dropped by the resume engine. |
+| Candidate text sent to a text model | Redacted of e-mail, phone and URLs | the provider chosen for scoring and drafting | The organisation's own key and contract. Only providers whose key the organisation has added are ever used. |
+| Interview audio | Yes (`RECORDING_ENABLED`) | `Recording`, `PROCTOR_SESSION_RETENTION_DAYS` (90) | Sent live to the voice provider the organisation chose (Google or OpenAI); the consent text names it. Use a paid key: free-tier content may be used to improve the provider's products. |
+| Transcript, drafted scores, decisions | Yes | until the interview is erased or expires | Scoring sees the transcript with the name masked; never the resume, video or integrity data. |
+| Screen stills (only if the job asks for screen sharing) | Only at flagged moments | `Evidence`, 30 days | The latest still is held in memory. |
+| Resume text & parsed data | Yes | `Resume`, 90 days | Text and page pictures go to the drafting model. Page pictures can show a photo or date of birth; the stored result does not contain them. Protected attributes (DOB, gender, marital status, nationality, photo) are dropped by the resume engine. |
 
-Erasure: `DELETE /api/proctor/sessions/<id>/` (after the session ended) hard-deletes events and evidence files;
-`manage.py proctor_purge` enforces retention daily.
+Erasure: "Erase this interview" in the app or `DELETE /api/interviews/<id>/erase/` deletes the interview, recording, transcript, scores, events,
+stills and resume. The daily `proctoring.purge` job enforces retention.
 
 ## Deliberate non-features
 
@@ -36,17 +44,19 @@ Erasure: `DELETE /api/proctor/sessions/<id>/` (after the session ended) hard-del
 |---|---|
 | **GDPR Art. 9** (face used for identification is special-category data) – explicit consent / legal basis, DPIA, EU residency | Consent gate (`consent_required`, versioned); identity checks are policy-optional and can be turned off per session (`disable_detectors: ["identity"]`); deploy in an EU region; DPIA checklist below. |
 | **GDPR Art. 22** (solely automated decisions) | Soft evidence → `review`; only policy-configured hard conditions terminate; every termination is explainable (`report.summary.top_reasons`, timeline) and appealable by the integrator via the events/evidence API. |
-| **GDPR Art. 17** erasure / retention | `DELETE` endpoint, `proctor_purge`, evidence TTL, biometric wipe. |
+| **GDPR Art. 17** erasure / retention | Erase action, daily purge job, evidence TTL, biometric wipe. |
 | **EU AI Act** (proctoring & employment screening are Annex III high-risk; logging, human oversight, bias testing, technical documentation) – ⚠ the "Digital Omnibus" reportedly moved the Annex III deadline to 2 Dec 2027; Art. 50 transparency unchanged | Tamper-evident event log; `review` verdict + webhooks for human oversight; policy fingerprint/version in every report for reproducibility; evaluation harness is on the roadmap (not done). |
 | **Illinois BIPA** (notice, written consent, public retention schedule, destruction) | Consent record; retention schedule = this document + env vars; templates destroyed at session end. |
 | **Illinois AI Video Interview Act** (notify, explain, consent *before* the interview, delete within 30 days on request) | Consent before start; erasure endpoint; the integrator must present the explanation text (backend returns `consent_version`). |
 | **Illinois HB 3773 (from 1 Jan 2026)** – notice when AI influences employment decisions | Integrator responsibility; report supplies the factors. |
-| **NYC Local Law 144** (annual independent bias audit, candidate notice) | Roadmap: bias-audit export. Until then an integrator must obtain its own audit. |
+| **NYC Local Law 144** (annual independent bias audit, candidate notice) | The fairness report gives selection rates and impact ratios by sex, ethnicity and age band. The audit itself must come from an independent auditor. |
 | **ADA / accommodations** | Named accommodations (`relaxed_gaze`, `assistive_technology`, `reference_notes`, `shared_space`) stored on the session and shown in the report. |
 | **FCRA exposure** for scoring (Eightfold action) | We expose *evidence for review*, not a hiring score; keep it that way in downstream use. |
 | **Security** | API keys stored as SHA-256 + constant-time compare; per-session scoped, short-lived HMAC candidate tokens; signed + sequence-numbered telemetry; tenant isolation (404 for foreign sessions); WS Origin validation; SSRF-guarded webhooks; frame size/rate limits and JPEG header checks before decode; no API key in URLs (Gemini key is sent by the SDK in a header). |
 
-## Consent text the front end must show (minimum)
+## Consent text
+
+The candidate page (`frontend/src/candidate/Flow.tsx`) shows all of this. If you build your own page, it is the minimum:
 
 1. That video and audio are analysed *during* the interview by software to detect rule violations, and what is checked
    (face presence, gaze/head direction, objects such as phones, identity continuity, browser activity).
@@ -66,6 +76,10 @@ Erasure: `DELETE /api/proctor/sessions/<id>/` (after the session ended) hard-del
 
 | Model | Use | Licence | Caveat |
 |---|---|---|---|
+| Silero VAD `silero_vad.onnx` | speech detection | MIT | – |
 | MediaPipe `face_landmarker.task`, `efficientdet_lite0.tflite` | landmarks/pose, objects | Apache-2.0 terms (Google) | ⚠ confirm the bundle terms for your use. |
+| MiniFASNet `minifasnet_v2.onnx`, `minifasnet_v1se.onnx` (Silent-Face, export by yakhyo/face-anti-spoofing) | liveness hint | Apache-2.0 | The authors do not publish their training data → legal review. |
+| WeSpeaker CAM++ `campplus_voxceleb.onnx` | second voice | Apache-2.0 | Trained on VoxCeleb (CC BY 4.0): attribute it. |
+| Tesseract English | resumes, ID text | Apache-2.0 | – |
 | OpenCV Zoo `SFace` | identity embeddings | Apache-2.0 | Training-data provenance has been questioned in opencv_zoo issues #313/#318 → legal review. |
 | **Not used**: Ultralytics YOLO (AGPL-3.0, network use triggers copyleft), InsightFace pretrained weights (non-commercial) | – | – | Do not swap these in without a commercial licence. |

@@ -13,7 +13,7 @@ Protected attributes
 from __future__ import annotations
 
 import re
-from typing import Iterable, List, Set, Tuple
+from typing import List, Tuple
 
 from .extract import Line
 

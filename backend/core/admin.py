@@ -1,25 +1,19 @@
 from django.contrib import admin
-from .models import Resume, Interview, Question
+
+from .models import Interview, Resume, Scorecard
 
 
 @admin.register(Resume)
 class ResumeAdmin(admin.ModelAdmin):
-    list_display = ['id', 'candidate_name', 'email', 'experience_years', 'created_at']
-    list_filter = ['experience_years', 'created_at']
-    search_fields = ['candidate_name', 'email', 'skills']
-    readonly_fields = ['id', 'created_at', 'updated_at']
+    list_display = ['id', 'tenant', 'candidate_name', 'email', 'created_at']
+    search_fields = ['candidate_name', 'email']
 
 
 @admin.register(Interview)
 class InterviewAdmin(admin.ModelAdmin):
-    list_display = ['id', 'resume', 'status', 'experience_level', 'strikes', 'start_time']
-    list_filter = ['status', 'experience_level', 'created_at']
-    search_fields = ['resume__candidate_name']
-    readonly_fields = ['id', 'created_at', 'updated_at']
+    list_display = ['id', 'tenant', 'candidate_name', 'status', 'start_time', 'end_time']
+    list_filter = ['status']
+    search_fields = ['candidate_name', 'candidate_email']
 
 
-@admin.register(Question)
-class QuestionAdmin(admin.ModelAdmin):
-    list_display = ['id', 'interview', 'category', 'difficulty', 'asked_at']
-    list_filter = ['category', 'difficulty']
-    search_fields = ['text']
+admin.site.register(Scorecard)

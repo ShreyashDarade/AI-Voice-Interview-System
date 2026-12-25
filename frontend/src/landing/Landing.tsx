@@ -1,0 +1,104 @@
+import { useQuery } from '@tanstack/react-query'
+import { useState } from 'react'
+import { Link } from 'react-router'
+import type { Competency, CompetencyScore, Recording, Turn } from '../lib/types'
+import '../pages/app.css'
+import { PlayerBar, ScoreRows, Transcript, usePlayer } from '../pages/ReviewSheet'
+import { btn, Mark, Score, Tag, useTitle } from '../ui'
+import { Conversation } from './Conversation'
+import { InkTrail } from './InkTrail'
+import './landing.css'
+
+/** One interview held with this product, exported with `manage.py export_interview`. */
+interface Recorded { job: string; summary: string; scores: CompetencyScore[]; turns: Turn[]; recordings: Recording[]; peaks: [number, number][]; competencies: Competency[] }
+const NO_TURNS: Turn[] = []
+const NO_RECORDINGS: Recording[] = []
+const source = (r: Recording) => `/interview/${r.id}.ogg`
+
+const CHECKS: [string, string][] = [
+  ['Presence', 'One person in view, the same person throughout.'],
+  ['Attention', 'Long looks away, measured against how that person normally sits.'],
+  ['Surroundings', 'Phones, books and other screens in the picture.'],
+  ['Picture', 'Frozen, looped or virtual cameras, and voices without lip movement.'],
+  ['Browser', 'Switched tabs, pasted text and second displays.'],
+]
+
+export default function Landing() {
+  useTitle('Voice interviews for hiring teams')
+  const { data } = useQuery({ queryKey: ['recorded-interview'], queryFn: async () => (await fetch('/interview/interview.json')).json() as Promise<Recorded>, staleTime: Infinity })
+  const player = usePlayer(data?.recordings ?? NO_RECORDINGS, source)
+  const [focus, setFocus] = useState<number | null>(null)
+  const [lit, setLit] = useState<number | null>(null)
+  const [mine, setMine] = useState<Record<string, number>>({})
+  const turns = data?.turns ?? NO_TURNS
+  const hear = (seq: number) => {
+    const t = turns.find((x) => x.seq === seq)
+    setFocus(seq)
+    if (t) player.seek(t.offset_ms)
+  }
+  const rated = (data?.scores ?? []).map((s) => ({ v: mine[s.competency] ?? s.score, w: s.weight })).filter((s): s is { v: number; w: number } => s.v !== null)
+  const overall = rated.length ? Math.round((rated.reduce((a, s) => a + s.v * s.w, 0) / rated.reduce((a, s) => a + s.w, 0)) * 10) / 10 : null
+  const decided = Object.keys(mine).length > 0
+
+  return (
+    <div className="land">
+      <header className="land-head wrap">
+        <Link to="/" className="brand"><Mark />AI Voice Interview</Link>
+        <nav aria-label="Main"><a href="#listen">Recorded interview</a><a href="#checks">Checks</a><a href="#setup">Your setup</a><Link to="/login">Sign in</Link><Link className={btn('ink')} to="/signup">Create an account</Link></nav>
+      </header>
+      <main id="main">
+        <section className="hero">
+          <div className="wrap hero-text">
+            <h1>Voice interviews for hiring teams, led by AI</h1>
+            <p className="lead">The interviewer asks every candidate your questions, out loud, in 24 languages. You get the recording, the words and a drafted score. A person decides.</p>
+            <div className="actions"><Link className={btn('ink', 'l')} to="/signup">Create an account</Link><a className={btn('tonal', 'l')} href="#listen">Hear an interview</a></div>
+          </div>
+          {data && (
+            <div className="hero-sheet wrap">
+              <div className="window">
+                <div className="window-side"><Conversation turns={turns} peaks={data.peaks} total={player.total} at={player.at} playing={player.playing} onSeek={player.seek} /></div>
+                <div className="window-main"><div className="row between"><p className="window-title">Scorecard</p><Tag tone="pencil">Drafted by AI</Tag></div><div className="overall"><Score value={overall} large /><p className="pencil">{data.summary}</p></div><ul className="window-rows">{data.scores.slice(0, 2).map((s) => <li key={s.competency}><Score value={s.score} /><div><p className="window-name">{s.competency}</p>{s.evidence[0] && <p>“{s.evidence[0].quote}”</p>}</div></li>)}</ul></div>
+              </div>
+            </div>
+          )}
+        </section>
+
+        <section id="listen" className="wrap listen">
+          <div className="split-head"><h2>A recorded interview, word by word</h2><p className="muted">This conversation was held with the product for the job “{data?.job}”. The interviewer is the real one. The candidate is a synthesized voice.</p></div>
+          <PlayerBar player={player} turns={turns} lit={lit} onLight={setLit} />
+          <Transcript turns={turns} player={player} focus={focus} lit={lit} onLight={setLit} />
+        </section>
+
+        <section id="scores" className="ink-band"><InkTrail />
+          <div className="wrap ink-grid">
+            <div className="stack">
+              <h2>The AI drafts scores in pencil. You write in ink.</h2>
+              <p>Every drafted score quotes the candidate, and every quote is looked up in the transcript before you see it. Press a quote to hear it. Set your own score and it replaces the draft.</p>
+              <div className="overall"><Score value={overall} large inked={decided} /><p>{decided ? 'Your scores are in. The overall mark is yours now.' : 'Still a draft. Try setting a score yourself.'}</p></div>
+            </div>
+            <div className="paper">{data && <ScoreRows scores={data.scores.slice(0, 2)} turns={turns} overrides={mine} onQuote={hear} onLight={setLit} onScore={(c, v) => setMine((m) => { const n = { ...m }; if (v === null) delete n[c]; else n[c] = v; return n })} />}</div>
+          </div>
+        </section>
+
+        <section id="checks" className="wrap checks">
+          <div className="stack">
+            <h2>Integrity checks a person can judge</h2>
+            <p className="lead">Camera analysis runs on your own server. It notes what it saw and when, with a still picture. Nothing is ever read into a face: no emotions, no personality.</p>
+          </div>
+          <dl>{CHECKS.map(([t, d]) => <div key={t}><dt>{t}</dt><dd>{d}</dd></div>)}</dl>
+        </section>
+
+        <section id="setup" className="wrap setup">
+          <h2>Runs on your server, with the models you choose</h2>
+          <div className="setup-grid">
+            <div><h3>Bring your own keys</h3><p>Paste a Google, OpenAI or Anthropic key and pick from the models it can use, for scoring and for drafting.</p></div>
+            <div><h3>Connect your hiring system</h3><p>A documented API creates interviews and returns results. Signed webhooks tell you when one is finished or scored.</p></div>
+            <div><h3>Delete on schedule</h3><p>Pictures go after 30 days and interviews after 90, or on the days you set. One button erases a candidate at once.</p></div>
+          </div>
+          <div className="close"><p>Write one job description and invite your first candidate today.</p><Link className={btn('ink', 'l')} to="/signup">Create an account</Link></div>
+        </section>
+      </main>
+      <footer className="wrap foot"><span className="brand"><Mark />AI Voice Interview</span><nav aria-label="Footer"><Link to="/login">Sign in</Link><a href="/api/docs/">API documentation</a></nav></footer>
+    </div>
+  )
+}

@@ -15,6 +15,8 @@ urlpatterns = [
     # candidate-facing
     path('sessions/<uuid:session_id>/consent/', v.ConsentView.as_view(), name='proctor-consent'),
     path('sessions/<uuid:session_id>/preflight/', v.PreflightView.as_view(), name='proctor-preflight'),
+    path('sessions/<uuid:session_id>/id-check/', v.IdCheckView.as_view(), name='proctor-id-check'),
+    path('sessions/<uuid:session_id>/side-camera/', v.SideCameraLinkView.as_view(), name='proctor-side-camera'),
     path('sessions/<uuid:session_id>/start/', v.StartView.as_view(), name='proctor-start'),
     path('sessions/<uuid:session_id>/complete/', v.CompleteView.as_view(), name='proctor-complete'),
 ]

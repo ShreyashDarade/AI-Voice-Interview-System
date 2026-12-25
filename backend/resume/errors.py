@@ -10,7 +10,7 @@ Suggested HTTP mapping for a Django integration layer:
 =================  ====  =====================================================
 Exception          HTTP  Meaning
 =================  ====  =====================================================
-UnsupportedFormat  415   not PDF/DOCX/TXT (e.g. legacy .doc, images, binary)
+UnsupportedFormat  415   not an accepted type (legacy .doc, GIF, binary ...)
 FileTooLarge       413   over the byte limit
 TooManyPages       413   PDF over the hard page limit
 EncryptedFile      422   password protected PDF

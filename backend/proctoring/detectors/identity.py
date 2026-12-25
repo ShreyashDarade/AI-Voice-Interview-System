@@ -12,9 +12,9 @@ from collections import deque
 
 import numpy as np
 
-from ..framework.detector import FrameContext, FrameDetector, register
-from ..framework.types import Category, Severity, Signal, Source
-from ..framework.util import clamp01
+from ..framework.detector_base import FrameContext, FrameDetector, register
+from ..framework.signal_types import Category, Severity, Signal, Source
+from ..framework.detector_helpers import clamp01
 
 
 def cosine(a, b) -> float:

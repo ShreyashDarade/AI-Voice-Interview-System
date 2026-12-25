@@ -1,178 +1,258 @@
 # Architecture
 
-This is a **backend-only** product: an AI voice interviewer plus an API-first proctoring engine. There is no
-UI, admin console or review dashboard in scope; integrators consume REST, WebSocket and signed webhooks.
+High-level design first, then the low-level decisions. Every behaviour described here is implemented; what is not is listed
+at the end.
 
-Design rule: **framework first.** Detection logic is a plugin; policy is data; the verdict is a deterministic,
-replayable function of persisted evidence. Adding a cheating signal means writing one class.
+## 1. Requirements
 
-```
- candidate browser (any client)                                        integrator backend (ATS, …)
-   │  JPEG frames @ ~2 Hz  │ signed telemetry batches │ mic audio            │ API key
-   ▼                       ▼                          ▼                      ▼
-┌──────────────────────────────────────────────────────────────────────────────────────────┐
-│ transport      proctoring.consumers.ProctorMixin  (ProctorConsumer, InterviewConsumer)    │
-│                token auth · size/rate limits · back-pressure · signed-batch verification  │
-├──────────────────────────────────────────────────────────────────────────────────────────┤
-│ SessionRuntime (per session, in-process)                                                  │
-│   VisionExtractor ──► features ──► Baseline ──► attention ──► FrameDetectors ─┐           │
-│   (shared, pooled)    faces·pose·gaze  per-candidate                          ├─► Signals │
-│                       objects·embedding  calibration     EventDetectors ──────┘           │
-│                                                            (telemetry · VAD · turns)      │
-├──────────────────────────────────────────────────────────────────────────────────────────┤
-│ proctoring.services.apply_signals   (one DB transaction, session row locked)              │
-│   RiskEngine rebuilt from persisted events ─► ingest (cooldowns, grace, caps) ─► evaluate │
-│   ─► hash-chained ProctorEvent + Evidence still ─► state/verdict ─► webhook outbox        │
-└──────────────────────────────────────────────────────────────────────────────────────────┘
-```
+**What it does.** A recruiter turns a job description into a rubric and questions, and invites candidates with a link. The
+candidate consents, checks camera and microphone, shows an ID if the job asks for one, talks with an AI interviewer and solves coding
+exercises. The recruiter gets a recording, a
+transcript, a drafted scorecard with verified quotes and a list of integrity observations, and records a decision. External
+systems do the same through the API and webhooks.
 
-## Why the engine is rebuilt from the database
+**Targets.** Assumed, because nobody has given numbers yet. Change them here first, then redo section 2.
 
-Only *temporal* detector state (how long has this face been missing?) lives in memory. Everything that can
-change a verdict is persisted in the same transaction as the decision. A worker restart, a reconnect to a
-different process, or an HTTP call that lands on another worker cannot lose or corrupt evidence; at worst a
-detector re-warms for a few seconds. It also makes every verdict reproducible: replay the events under the
-stored policy and you get the same score.
+| | Target |
+|---|---|
+| Load | 1,000 interviews a day, 30 minutes each, over a 10-hour day |
+| Interviewer reply | p95 under 2 s after the candidate stops speaking |
+| Scorecard | within 5 minutes of the end |
+| Availability | 99.9% a month (43 minutes) for starting and continuing interviews |
+| Losing one API process | interviews continue after a reconnect of under 10 s; at most the current sentence is lost |
+| Recovery | RPO 1 hour (hourly dump), RTO 30 minutes |
 
-## Concepts
+## 2. Estimates
 
-| Concept | Where | Notes |
+| Quantity | Calculation | Result |
 |---|---|---|
-| `Signal` | `framework/types.py` | One observation: kind, category, confidence, details. *Evidence, not a verdict.* Keyword-only. |
-| `FrameDetector` / `EventDetector` | `framework/detector.py` | Per-session plugin classes registered with `@register`. A detector may be both (`av_sync`). |
-| `FeatureExtractor` | `framework/detector.py`, `vision/engine.py` | Computes expensive shared features once per frame. Process-wide singleton owning the models. |
-| `Baseline` | `vision/baseline.py` | Learns the candidate's own neutral pose in the first seconds; all gaze/pose rules measure deviation from it. |
-| `Policy` / `Rule` | `framework/policy.py` | All thresholds, weights, cooldowns, caps, detector sets. Presets `lenient`/`standard`/`strict`, sparse per-session overrides, accommodations. Fingerprinted and stored with the session. |
-| `RiskEngine` | `framework/scoring.py` | Cooldowns, grace period, per-category caps, exponential decay (live score) vs cumulative score (verdict), sticky escalation, strikes. |
-| `Pipeline` | `framework/pipeline.py` | extractor → baseline → detectors with failure isolation and per-detector latency stats. |
-| Hash chain | `framework/audit.py` | `hash = sha256(prev ‖ canonical_json(record))` on every event; edits, deletions, reordering and tail truncation are detected by `verify_chain`. |
-| Tokens | `framework/tokens.py` | Compact HMAC tokens (no JWT algorithm negotiation): `candidate` scope bound to one session; per-session telemetry key. |
+| Concurrent interviews | 1,000 x 0.5 h / 10 h, peak 3x | 50 average, **150 peak** |
+| Frames to analyse | 150 x 2/s | 300/s |
+| CPU for frames | 300/s x ~70 ms | **~21 cores at peak** |
+| Upload per candidate | 2 x 60 KB + 32 KB/s audio | ~1.2 Mbit/s, 180 Mbit/s at peak |
+| Database | state poll every 4 s, heartbeat every 8 s, state save every 15 s, telemetry | 100-200 small queries/s at peak |
+| Storage | 12 MB audio + up to 2.4 MB stills + resume, 90 days | ~15 MB each, **~1.4 TB** |
+| Voice model sessions | one per interview | 150 concurrent (provider quota) |
 
-## Detector catalogue
+**Conclusion.** The bottleneck is CPU for camera analysis, then the provider's session quota. The database is not close to a
+limit. So the API tier scales out, and PostgreSQL stays one primary with a standby for failover.
 
-Every detector below is registered in `proctoring/detectors/` and enabled/disabled/tuned by policy.
-The *kinds* are what the risk engine scores; every kind has a rule in `framework/policy.py` (enforced by a test).
+*70 ms is a planning figure.* One browser session measured 135 ms per frame, queueing included, on a development PC that other jobs
+kept at 100% CPU. Measure `proctor_frame_seconds` on your own hardware. `MAX_CONCURRENT_INTERVIEWS=20` per process means 40 frames/s,
+or about 3 cores: plan 4 vCPUs per replica and 8 + 1 replicas for the peak above.
 
-| Detector | Family | Emits | How it works (no LLM) |
-|---|---|---|---|
-| `face_presence` | frame | `face_missing`, `multiple_faces`, `face_out_of_frame` | MediaPipe FaceLandmarker face count; sustained-duration state machines with flicker tolerance; secondary face must be ≥12 % of primary area; a motionless second face (poster) lowers confidence; a covered camera is *not* "missing". |
-| `video_quality` | frame | `camera_blocked`, `poor_video_quality` | Brightness/contrast/sharpness (Laplacian variance) on the frame. |
-| `gaze` | frame | `gaze_off_screen`, `looking_down` | Head pose (transformation matrix) + eye direction (blendshapes) measured **relative to the candidate's baseline**; sustained ≥ N s; head turned while eyes compensate is not flagged. |
-| `head_pose` | frame | `head_turned_away` | Yaw deviation from baseline, sustained. |
-| `reading_pattern` | frame | `reading_pattern` | **Experimental.** Sawtooth (slow sweep + fast return) in the horizontal eye signal with a still head, ≥4 cycles with regular period. |
-| `periodic_glance` | frame | `periodic_glance` | Regular (CV < 0.2) or very frequent short glances off-screen. |
-| `objects` | frame | `phone_detected`, `reference_material`, `additional_person` | EfficientDet-Lite0 (COCO): phone / book / laptop / tv / extra person bodies; k-of-n frame voting; min box size and score. |
-| `identity` | frame | `identity_changed`, `identity_mismatch` | SFace embeddings of near-frontal, eyes-open, single-face crops; enrol 5, reject inconsistent enrolment (two people), flag after 3 consecutive low similarities; optional comparison with an integrator-supplied reference photo (only the embedding is kept, wiped at session end). |
-| `feed_integrity` | frame | `frozen_feed`, `static_image_suspected`, `feed_loop_suspected`, `frame_timing_anomaly` | Exact duplicate frames; a face that never blinks/moves for 45 s (photo held up); near-exact repeat of an earlier span of video while the scene is live (pre-recorded loop); non-monotonic client clock. |
-| `av_sync` | frame + event | `av_desync` | Server-side voice activity with no matching mouth motion for a frontal, visible face (audio injected via virtual cable / TTS, or someone else speaking). |
-| `response_latency` | event | `latency_signature` | Metronomic delay before every answer (relaying questions to an assistant); needs ≥ 8 turns. |
-| `browser_telemetry` | event | `tab_hidden`, `window_blur`, `fullscreen_exit`, `clipboard_paste`, `clipboard_copy`, `context_menu`, `devtools_open`, `multiple_displays`, `virtual_camera`, `camera_changed`, `blocked_shortcut`, `remote_access_suspected`, `client_integrity` | Client-reported context. **Untrusted by design**; corroboration only. Virtual-camera labels are classified strong (OBS, ManyCam, …) vs weak (phone-as-webcam apps, which are legitimate). |
-| `client_integrity` | event | `client_integrity`, `client_silent`, `device_changed`, `concurrent_session` | Bad signatures, replayed/gapped sequence numbers, UA/IP changes, heartbeat loss. |
-| `connectivity` | event | `disconnected`, `excessive_reconnects` | Gap length and reconnect count (policy-limited). |
+## 3. High-level design
 
-### Writing a new detector
-
-```python
-from proctoring.framework.detector import FrameDetector, FrameContext, register
-from proctoring.framework.types import Signal, Category, Severity, Source
-
-@register
-class HandOverMouth(FrameDetector):
-    name = "hand_over_mouth"
-    emits = ("hand_over_mouth",)
-    requires = frozenset({"primary"})          # skipped when the feature is absent
-    def process(self, ctx: FrameContext):
-        ...
-        return [Signal(kind="hand_over_mouth", category=Category.BEHAVIOR, severity=Severity.LOW,
-                       confidence=0.7, source=Source.VISION, details={...}, ts=ctx.frame.ts)]
 ```
-Then add a `Rule` for the kind in `BASE_RULES` (weight, cooldown, strike?, hard action?) and list the detector in the
-preset's `detectors`. `tests/test_docs.py` fails until the catalogue above mentions it.
+ candidate / recruiter browser                       integrator (ATS)
+        |  HTTPS, WSS (one origin)                        | HTTPS + API key
+        v                                                 v
+ +---------------------------- web: nginx ------------------------------+
+ |  serves the React app; balances /api /_allauth /ws over the replicas  |
+ +-----------------------------------------------------------------------+
+        |                                  |
+        v                                  v
+ +-- api replica 1 --+            +-- api replica N --+          Gemini Live or
+ | Daphne (ASGI)     |            |                   | <------> OpenAI Realtime
+ |  REST             |            |                   |
+ |  interview socket |            |                   |
+ |  vision model pool|            |                   |
+ +--------+----------+            +---------+---------+
+          |        \                       /   |
+          |         +---- Redis ----------+    |      push between replicas, cache, rate limits
+          v              (optional)            v      (polling and PostgreSQL take over without it)
+ +-------------------- PostgreSQL ----------------------+        object storage or volume
+ | business data, hash-chained event log, job queue     |        recordings, stills, resumes
+ +-------------------------+----------------------------+
+                           ^
+                  worker x2 (Procrastinate)  --> text model (scorecards), webhooks, ATS, e-mail, retention
+```
 
-## Risk model
-
-* `points = rule.weight × confidence`; a kind is counted at most once per `cooldown_s` (a phone on the desk
-  is one incident per 30 s, not 60 per minute).
-* **Grace period** (default 20 s after start) mutes soft signals while the camera and baseline settle; tampering and
-  identity signals always count.
-* **Category caps** stop one noisy sensor from reaching termination alone.
-* **Live score** decays with a half-life (transient glances fade); **cumulative score** does not (you cannot wait
-  an incident out) and feeds the end-of-session verdict.
-* **Actions**: `WARN` → `FLAG` → `TERMINATE`, sticky (never de-escalate). Thresholds on the live score; strikes
-  (rules marked `strike`) terminate at `max_strikes` when the policy says so; individual rules can force a minimum
-  action (e.g. `identity_changed` → `TERMINATE` under `strict`).
-* **Verdict**: `fail` (terminated), `review` (flagged, cumulative score ≥ `review_at`, or any HIGH+ severity event),
-  else `clear`. Abandonment (`expired`) always goes to `review`, never `fail`.
-* **Candidate messages** are generic and actionable ("Please remove other devices from view"); they never name a
-  detector or threshold.
-
-### Presets
-
-| | lenient | standard | strict |
-|---|---|---|---|
-| rule weight scale | ×0.6 | ×1.0 | ×1.25 |
-| warn / flag / terminate (live score) | 30 / 55 / 100 | 20 / 40 / 85 | 15 / 30 / 70 |
-| strikes terminate | no (flags only) | at 3 | at 2 |
-| grace period | 30 s | 20 s | 15 s |
-| face missing / second face (sustained) | 8 s / 4 s | 4 s / 2 s | 2.5 s / 1.5 s |
-| virtual camera, identity change, feed loop | flag | flag | **terminate** |
-
-### Accommodations (first-class, audited)
-
-`relaxed_gaze`, `assistive_technology`, `reference_notes`, `shared_space` switch off the specific detectors/rules a
-disability or circumstance would otherwise trip, without weakening integrity-critical checks (identity, tampering,
-multiple faces stay on unless the accommodation explicitly covers them). They are stored on the session and shown in the report.
-
-## Transport
-
-* **Candidate WebSocket** `/ws/proctor/<session_id>/` (proctoring only) or `/ws/interview/<interview_id>/` (voice + proctoring).
-  Auth: `Sec-WebSocket-Protocol: proctor.v1, <candidate_token>` (preferred, keeps the token out of URLs/logs) or `?token=`.
-* **Frames**: binary = `!Id` header (uint32 seq, float64 client time) + JPEG (≤ 300 KB, ≤ 4096² px checked from the
-  SOF marker *before* decoding). On the voice socket prefix with `PXF1`. Frames arriving faster than
-  `MAX_FRAME_RATE_HZ` or while the previous frame is still being analysed are **dropped** (no queue ⇒ never lags real time).
-* **Telemetry**: `{"type":"events","seq":n,"payload":"<json array>","sig":"<hmac>"}`; sequence numbers must increase,
-  signatures bind session + seq + body; unknown kinds and oversized events are discarded.
-* **Server → client**: `ready`, `status` (faces, calibrated), `notice` (warning with strike counts), `terminated`, `error`.
-
-## Persistence
-
-`ProctorSession` (state machine `created → preflight → active ⇄ paused → completed | terminated | expired`),
-`ProctorEvent` (append-only, hash-chained), `Evidence` (single JPEG stills at violation time, bounded count and
-interval, SHA-256 bound into the chain, auto-expiring), `Tenant` (API key stored as SHA-256), `WebhookDelivery`
-(transactional outbox, at-least-once, exponential backoff, HMAC-signed, SSRF-guarded).
-
-Operations: `proctor_watchdog` (pause silent sessions after the heartbeat timeout, expire abandoned ones, deliver
-webhooks), `proctor_purge` (retention), `fetch_proctor_models`, `create_tenant`.
-
-## Optional LLM layer (`backend/llm/`)
-
-Policy: **video and integrity decisions never involve an LLM** (a test fails if `proctoring` imports `llm`). Text-only
-helpers may use one *if you configure a provider* – otherwise everything falls back to deterministic code.
-
-| Provider | Enabled by | Notes |
+| Part | Technology | Why |
 |---|---|---|
-| Anthropic | `ANTHROPIC_API_KEY` (model default `claude-sonnet-5-5`, override `LLM_MODEL`) | Messages API over `httpx`, no SDK dependency |
-| OpenAI / any OpenAI-compatible server | `OPENAI_API_KEY` + `LLM_MODEL` (`OPENAI_BASE_URL` for vLLM, LM Studio, …) | We do not guess a default model id |
-| Ollama (local) | `OLLAMA_MODEL` (+ `OLLAMA_HOST`) | Nothing leaves the machine |
+| Schema | Liquibase 5, formatted SQL | Reviewed SQL with a rollback for every change; Django migrations are switched off |
+| Jobs and schedules | Procrastinate on PostgreSQL | A job commits in the same transaction as the change that caused it. No broker to run |
+| Accounts | django-allauth headless | Session cookie + CSRF, password reset and e-mail confirmation without own code |
+| Voice | google-genai and openai, direct | The researched frameworks add a media server or lack reconnects (docs/reports) |
+| Typed model output | Pydantic AI | One interface for eight providers, with validation and retry |
+| Code exercises | CodeMirror and Pyodide in a sandboxed frame | Candidates' code never reaches a server, so there is no code-execution service to secure |
+| Database failover | Patroni with etcd, multi-host connection string | The client finds the primary; no proxy in between |
+| Speech detection | Silero VAD on onnxruntime | Proctoring must not depend on a remote model |
+| Webhooks | Standard Webhooks signatures | Receivers verify with an existing library |
+| Observability | Prometheus, structlog JSON, Sentry | Alerts in `deploy/alerts.yml` |
 
-`LLM_ENABLED=false` is a kill switch; `LLM_PROVIDER` forces a choice. Uses: tailored interview questions
-(`interview/question_generator.py`, templates as fallback) and `POST /api/interview/<id>/evaluate/` – a transcript summary
-with evidence snippets that is **decision support, flagged `human_review_required`, never a hire/reject verdict**, and
-receives no integrity data. All candidate text is redacted (email/phone/URL), control/bidi characters stripped,
-injection phrasing neutralised, wrapped as `<data>`; replies are parsed, schema-checked and clipped; failures fall back to
-rules. The live voice interviewer itself is Gemini Live (`interview/gemini_live.py`); swapping the voice stack is out of scope.
+## 4. Low-level design
 
-## Resume engine
+### 4.1 Who owns a session
 
-See [`backend/resume/README.md`](../backend/resume/README.md). Offline and deterministic: layout-aware PDF/DOCX
-extraction, section segmentation, taxonomy-based skills, month-granular experience with interval union, integrity
-flags (hidden text, keyword stuffing, timeline anomalies, prompt-injection text), a similarity fingerprint, and a
-deterministic interview probe plan that is injected (sanitised) into the voice interviewer's system prompt.
+`proctoring_proctorsession.owner_conn` holds the id of the one socket that owns the session. It is changed under a row lock.
 
-## Scaling notes
+* **attach** sets the new owner, resumes a paused session and tells the previous owner to close (4009).
+* **disconnect** pauses the session only if the closing socket is still the owner. A late disconnect of a replaced socket, on this
+  replica or another, therefore changes nothing.
+* **heartbeat** answers `ok`, `replaced` or `ended`, and resumes a session that was paused for silence.
+* A change made elsewhere (recruiter ends the interview, another replica takes over) is **pushed** through the channel layer and
+  **polled** every 4 seconds. The push is for speed, the poll for correctness.
 
-* CPU-bound: ~20–70 ms per analysed frame (FaceLandmarker ≈ 17 ms warm on a laptop CPU; EfficientDet every 2nd frame;
-  SFace every 4 s). At 2 fps that is ≈ 4–14 % of one core per candidate. `PROCTOR_POOL_SIZE` model instances per process.
-* Run N Daphne processes behind a load balancer with `REDIS_URL` and PostgreSQL. A candidate's socket is sticky to one
-  process for its lifetime; correctness never depends on stickiness (see above).
-* GPU is not required.
+```
+created -> preflight -> active <-> paused -> completed | terminated | expired
+             consent     start     30 s silent or          90 s without return (to a person, never "fail")
+                                   connection lost
+```
+
+### 4.2 One interview socket
+
+Microphone, camera, telemetry and the voice model share a socket and must not delay each other:
+
+* **Microphone (tag 1):** recorder, voice bridge and speech detector, directly in the receive loop.
+* **Camera (tag 2):** at most one frame is in analysis, in a thread pool; a frame that arrives meanwhile is dropped, never queued.
+* **Events:** an ordered, bounded queue with its own task. The pipeline has a lock because frames run in threads.
+* **Database calls** use the default thread pool and a connection pool of `DB_POOL_MAX`, not Channels' single shared thread.
+
+### 4.3 Voice bridge (`interview/voice_bridge.py`)
+
+The base class owns reconnecting, buffering and instructions; `gemini_voice.py` and `openai_voice.py` translate one provider each. OpenAI
+sessions cannot be resumed, so there every reconnect starts with the recap.
+
+Reconnects with the last resumption handle on GoAway (at a turn boundary, or 5 s before the deadline) and on errors, with backoff.
+Microphone audio is buffered for 4 s meanwhile. After two failures with a handle it starts a fresh session with a recap of the
+transcript. Context-window compression removes the 15-minute limit. Turn-taking and interruptions are the model's; the browser cancels
+echo and drops unplayed audio on `interrupted`. The interviewer ends the call with a tool; the server closes after the goodbye has
+been *heard*. A wrap-up instruction goes out one minute before the end, and a hard limit follows 5 minutes after it. When nobody has spoken for 30 s and no exercise is open, the interviewer asks whether the
+candidate needs time, at most twice in a row.
+
+### 4.4 Transcript and recording
+
+Turns are stored when they end, timed by when they became audible. The recorder uses the microphone as its clock: the model
+sends speech faster than real time, so its audio waits in a buffer that drains at playback speed. Result: Ogg Opus, candidate left,
+interviewer right, one file per connection.
+
+### 4.5 Scoring (`llm/transcript_scoring.py`)
+
+Runs as a job after the end. The model sees the rubric and the transcript with the candidate's name masked. It never sees the resume,
+the video or integrity data. Each score needs quotes; code looks every quote up in the candidate's turns (fuzzy match, 88/100) and sends
+the answer back if it is missing. After the last retry an unsupported score is withdrawn, not shown. "Not enough evidence" is a valid
+result. Submitted code counts as evidence like a spoken answer. People can override every score, and only a signed-in person can record a decision.
+
+### 4.6 Bring your own key (`llm/providers.py`, `llm/model_factory.py`)
+
+The platform has no AI keys. Until an organisation adds one, the app shows only the key screen and the API answers 412 `ai_key_required`.
+
+* **Which models a key can use.** The provider's list also names models that the key may not call. `check_key` therefore sends each candidate
+  model one minimal request (voice models get a real live session) and keeps those that answer. A model that is overloaded or has used up its
+  quota is listed with that label; a blocked one is not listed. This takes about half a minute and costs a fraction of a cent.
+* **Which model does what.** `ModelFactory(tenant)` resolves `voice`, `scoring` and `drafting`: the owner's choice, or else a suggestion from
+  the usable models. One switch at the top moves everything a provider can do to it (`PATCH {"provider": "openai"}`).
+* **When a model fails.** Text tasks go on to two more models of the same provider, then to the best one of every other provider with a key.
+  An interview does the same while it runs: out of quota moves on at once, other failures after the retries, and the new model continues from a
+  recap. The candidate agrees to every provider that could be used; `plan.voice_providers` holds that list and nothing outside it is tried.
+* **Storage.** Keys are encrypted (Fernet, `STORED_SECRETS_KEY`); only the last four characters are ever returned.
+
+### 4.7 Proctoring engine
+
+A plugin framework: `VisionExtractor` computes shared features once per frame; detectors turn them and browser events into `Signal`s;
+the `RiskEngine` scores signals under a `Policy`. Only temporal state is in memory. The engine is rebuilt from stored events for every
+decision, so a verdict can be reproduced from the log.
+
+* **Risk:** `points = weight x confidence`, one count per cooldown, caps per category, a live score that decays and a cumulative one
+  that does not. Strikes and thresholds escalate warn, flag, terminate, and never step back.
+* **Fails closed:** a session does not start when its policy needs video and the models are missing. A clear verdict needs at least
+  60% of the expected frames (`min_video_coverage`); otherwise a person decides.
+* **Fair:** gaze is measured against the candidate's own resting position. Accommodations switch off specific rules and appear in the report.
+* **Tamper-evident:** each event's hash covers the previous one, a database trigger rejects updates, and webhooks carry the newest hash.
+
+| Detector | Signals |
+|---|---|
+| `face_presence` | `face_missing`, `multiple_faces`, `face_out_of_frame` |
+| `video_quality` | `camera_blocked`, `poor_video_quality` |
+| `gaze`, `head_pose` | `gaze_off_screen`, `looking_down`, `head_turned_away` |
+| `reading_pattern`, `periodic_glance` (experimental) | the same names |
+| `objects` | `phone_detected`, `reference_material`, `additional_person` |
+| `identity` | `identity_changed`, `identity_mismatch` |
+| `feed_integrity` | `frozen_feed`, `static_image_suspected`, `feed_loop_suspected`, `frame_timing_anomaly` |
+| `av_sync`, `response_latency` | `av_desync`, `latency_signature` |
+| `video_presence` | `video_missing` |
+| `liveness` | `spoof_suspected` |
+| `second_voice` | `second_voice` |
+| side camera | `side_camera_missing` and the object signals |
+| `screen_share` | `screen_share_stopped`, `screen_share_partial` |
+| `browser_telemetry` | `tab_hidden`, `window_blur`, `fullscreen_exit`, `clipboard_*`, `devtools_open`, `multiple_displays`, `virtual_camera`, ... |
+| `client_integrity`, `connectivity` | `client_integrity`, `client_silent`, `device_changed`, `concurrent_session`, `disconnected`, `excessive_reconnects` |
+
+To add one, write a class with `@register` in `proctoring/detectors/`, give its signals a `Rule` in `framework/policy.py`, and add a
+label in `frontend/src/lib/format.ts`.
+
+**Checks around the interview**
+
+| Check | How | Limits |
+|---|---|---|
+| ID document | portrait compared with the live face (SFace), text with the invited name (Tesseract). Outcome kept, pictures not | Says nothing about whether a document is genuine. Latin script only. Anything but a full match goes to a person |
+| Phone as second camera | QR code with a one-session token; stills over `/ws/side-camera/` | Judged for people and phones; a missing phone is a signal |
+| Liveness | two MiniFASNet models, every 2 s | Our sample: 8 of 11 replayed screens found, 3 of 15 printed photos. A hint, not protection |
+| Second voice | CAM++ voice embeddings; the first ~9 s of speech are the reference | 18 s of another voice found in 20 of 20 test sessions, 5 s of it in 3 of 20. Whoever speaks first is the reference |
+
+### 4.8 Coding exercises
+
+A question can carry an exercise: task, function name, starter code, tests. The interviewer opens it with a tool call and stays quiet.
+`public/runner.html` runs in a frame without origin, cookies or access to the page; each run is a worker that is stopped after 5 s
+(JavaScript) or 10 s (Python). Runs and the submission are stored with the interview. The test results come from the candidate's browser,
+so they can be forged: reviewers see the code itself, and the interviewer asks about it.
+
+### 4.9 Resumes (`resume/`, `llm/resume_extraction.py`)
+
+Rules read text and layout in a separate process with a time limit. Then a model looks at the text and the page pictures and sorts them into
+jobs, schools and skills. Code drops every value that does not occur in the document, so nothing can be invented. When no model
+answers, the result of the rules stays.
+
+### 4.10 Applicant tracking systems (`integrations/`)
+
+One interface for Greenhouse, Lever and Ashby: link a job, preview and import candidates of a stage as invites, and write the score, the
+decision (or that there is none yet) and a link back. Integrity data is never sent. Incoming webhooks are verified per connection.
+
+### 4.11 Fairness report
+
+After the interview a candidate may answer three voluntary questions. `core/fairness_report.py` turns them into selection rates and impact
+ratios per group. Reviewers never see single answers, and small groups are withheld.
+
+### 4.12 Access
+
+| Caller | Credential | Reaches |
+|---|---|---|
+| Owner, recruiter, reviewer | session cookie + CSRF | their organisation; writes by role |
+| Integrator | `Bearer px_...` | their organisation; cannot record decisions, manage members or change keys |
+| Candidate | invitation link, then a 4-hour token for one session | that interview only |
+
+Endpoints are closed by default (`HasTenant`), and another organisation's object is a 404. Rate limits are shared between processes and
+take a lock per caller, so a parallel burst cannot pass them.
+
+### 4.13 Data
+
+`proctoring_tenant` is the root. `hiring_job` has `hiring_competency` and `hiring_jobquestion`; `hiring_invite` links a job to a
+`core_interview`, which copies rubric and questions into `plan` so later edits do not change past interviews. An interview owns
+`core_transcriptturn`, `core_recording`, `core_scorecard` with `core_competencyscore`, `core_humanreview` (append-only) and one
+`proctoring_proctorsession` with its events and evidence.
+
+**When the database grows:** a larger primary first; then a read replica for analytics and reports; then monthly partitions of
+`proctoring_proctorevent`; sharding by `tenant_id` last. Every table already leads to a tenant.
+
+## 5. Failure behaviour
+
+| Failure | What happens |
+|---|---|
+| API replica dies or is replaced | sockets reconnect to another replica; the voice session resumes from its handle |
+| Voice model unreachable | five attempts, then the page keeps retrying for 80 s and the session stays resumable |
+| Text model overloaded | the next usable model of the organisation; then 4 retries; then "failed" with a button to try again |
+| Redis down or absent | with it configured, cache and push fail until it is back; without it, PostgreSQL holds the cache and sockets poll |
+| Slow webhook receiver | delays only its own job; 8 retries over about a day |
+| Worker down | jobs wait in PostgreSQL; `/api/health/ready/` reports `jobs_late` |
+| PostgreSQL primary down | Patroni promotes the standby; pooled connections to the dead node are replaced. Measured on one machine: 0.5 s after the promotion, open sockets kept. With the plain `docker-compose.yml` there is one node, and the API reports not ready |
+
+## 6. Trade-offs and what is not built
+
+* **Vision runs inside the API process.** That saves moving frames, but ties sockets to CPU. If replicas become expensive, split the
+  extractor into its own service: `FeatureExtractor` is the seam.
+* **Liquibase and Django models are written separately.** `manage.py schema_check` fails when they disagree; CI runs it.
+* **EfficientDet-Lite0 stays the object detector.** D-FINE-N and RF-DETR Nano were measured on 35 photos: not clearly better, 7 to 15 times slower.
+* **Not built:** deepfake detection (no model with clear terms and evidence), a locked-down browser (needs an installed program), interviews by
+  phone, authenticity checks of ID documents (needs a verification service).
+* **Built but not run:** the Compose files, S3 storage, e-mail delivery, a load test, and writing to a real ATS account.

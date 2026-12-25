@@ -1,6 +1,6 @@
 """Date-range parsing and interval arithmetic (month granularity).
 
-Months are integers (``year * 12 + month - 1``, see :mod:`resume.util`).
+Months are integers (``year * 12 + month - 1``, see :mod:`resume.text_utils`).
 Intervals are *inclusive* on both ends: ``Jan 2020 - Mar 2020`` is 3 months.
 
 Conventions for imprecise dates (documented, deliberately conservative):
@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass
 from typing import Iterable, List, Optional, Tuple
 
-from .util import current_ym, ym
+from .text_utils import current_ym, ym
 
 MONTHS = {
     "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3, "apr": 4, "april": 4,
@@ -64,11 +64,6 @@ class DateRange:
     end_prec: str = "month"
     confidence: float = 1.0
 
-    @property
-    def effective_end(self) -> Optional[int]:
-        return current_ym() if self.is_current else self.end
-
-
 @dataclass
 class _Tok:
     kind: str                       # 'point' | 'pres' | 'season' | 'acad' | 'mo_only'
@@ -89,7 +84,6 @@ def _full_year(y2: int) -> int:
 def _tokens(text: str) -> List[_Tok]:
     toks: List[_Tok] = []
     for m in _TOKEN_RE.finditer(text):
-        g = m.lastgroup
         raw = m.group(0)
         if m.group("mo_only"):
             toks.append(_Tok("mo_only", m.start(), m.end(), month=MONTHS[m.group("mo_o").lower().rstrip(".")], raw=raw))
@@ -185,6 +179,9 @@ def find_date_ranges(text: str) -> List[DateRange]:
                 e_year_only = nxt.prec == "year"
                 s = _start_ym(t, nxt.year if e_year_only else None)
                 e = _end_ym(nxt, s_year_only)
+                if t.kind == "season" and e_year_only and "and" in text[t.end:nxt.start].lower():
+                    lo, hi = _SEASON_RANGE[t.season or "summer"]       # "Summer 2012 and 2013"
+                    e = ym(nxt.year or 0, hi)
                 conf = 1.0
                 if s_year_only or e_year_only:
                     conf = 0.75

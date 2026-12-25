@@ -1,0 +1,88 @@
+import '@fontsource-variable/funnel-display'
+import '@fontsource-variable/funnel-sans'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { lazy, StrictMode, Suspense } from 'react'
+import { createRoot } from 'react-dom/client'
+import { createBrowserRouter, Navigate, Outlet, RouterProvider, ScrollRestoration } from 'react-router'
+import { ApiError } from './lib/api'
+import { followPointer } from './lib/ink'
+import './styles.css'
+import { btn, Loading, Toasts, useTitle } from './ui'
+
+const client = new QueryClient({
+  defaultOptions: { queries: { staleTime: 10_000, retry: (n, e) => !(e instanceof ApiError && e.status >= 400 && e.status < 500) && n < 2 } },
+})
+
+const Landing = lazy(() => import('./landing/Landing'))
+const Candidate = lazy(() => import('./candidate/Flow'))
+const SideCamera = lazy(() => import('./candidate/SideCamera'))
+const AppShell = lazy(() => import('./pages/AppShell'))
+const Interviews = lazy(() => import('./pages/Interviews'))
+const InterviewPage = lazy(() => import('./pages/Interview'))
+const Jobs = lazy(() => import('./pages/Jobs'))
+const JobPage = lazy(() => import('./pages/Job'))
+const Analytics = lazy(() => import('./pages/Analytics'))
+const Setup = lazy(() => import('./pages/Setup'))
+const Settings = lazy(() => import('./pages/Settings'))
+const authPages = () => import('./pages/Auth')
+const page = (name: keyof Awaited<ReturnType<typeof authPages>>) => lazy(() => authPages().then((m) => ({ default: m[name] })))
+const [Login, Signup, Forgot, Reset, Verify, Welcome, Join] = [page('Login'), page('Signup'), page('Forgot'), page('Reset'), page('Verify'), page('Welcome'), page('Join')]
+
+function Root() {
+  return (
+    <>
+      <a className="skip" href="#main">Skip to content</a>
+      <Suspense fallback={<div style={{ padding: 40 }}><Loading /></div>}><Outlet /></Suspense>
+      <ScrollRestoration />
+    </>
+  )
+}
+
+function Missing() {
+  useTitle('Page not found')
+  return (
+    <main id="main" style={{ padding: '18vh 24px', maxWidth: 620, margin: '0 auto' }} className="stack">
+      <h1>There is no page at this address</h1>
+      <p className="muted">The link may be old, or part of it is missing.</p>
+      <div className="actions"><a className={btn('ink')} href="/">Go to the start page</a></div>
+    </main>
+  )
+}
+
+const router = createBrowserRouter([{
+  element: <Root />,
+  errorElement: <Missing />,
+  children: [
+    { path: '/', element: <Landing /> },
+    { path: '/i/:token', element: <Candidate /> },
+    { path: '/side/:session', element: <SideCamera /> },
+    { path: '/login', element: <Login /> },
+    { path: '/signup', element: <Signup /> },
+    { path: '/forgot-password', element: <Forgot /> },
+    { path: '/reset-password/:key', element: <Reset /> },
+    { path: '/verify-email/:key', element: <Verify /> },
+    { path: '/welcome', element: <Welcome /> },
+    { path: '/join/:token', element: <Join /> },
+    {
+      path: '/app', element: <AppShell />, children: [
+        { index: true, element: <Navigate to="interviews" replace /> },
+        { path: 'interviews', element: <Interviews /> },
+        { path: 'interviews/:id', element: <InterviewPage /> },
+        { path: 'jobs', element: <Jobs /> },
+        { path: 'jobs/new', element: <JobPage key="new" /> },
+        { path: 'jobs/:id', element: <JobPage /> },
+        { path: 'analytics', element: <Analytics /> },
+        { path: 'setup', element: <Setup /> },
+        { path: 'settings', element: <Settings /> },
+      ],
+    },
+    { path: '*', element: <Missing /> },
+  ],
+}])
+
+followPointer()
+createRoot(document.getElementById('root')!).render(
+  <StrictMode>
+    <QueryClientProvider client={client}><Toasts><RouterProvider router={router} /></Toasts></QueryClientProvider>
+  </StrictMode>,
+)

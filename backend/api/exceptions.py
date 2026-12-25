@@ -1,84 +1,42 @@
-"""
-Custom exception handling for production-ready error responses.
-"""
+"""One error shape for the whole API: ``{"error": "<machine code>", "detail": "<text>", "fields": {...}?}``."""
+from __future__ import annotations
+
 import logging
-from rest_framework.views import exception_handler
-from rest_framework.response import Response
-from rest_framework import status
+
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import DatabaseError, OperationalError
+from django.db import DatabaseError
+from django.http import Http404
+from rest_framework import exceptions
+from rest_framework.response import Response
+from rest_framework.views import exception_handler
+
+from proctoring.services import ProctorError
 
 logger = logging.getLogger(__name__)
 
 
+def _first(detail) -> str:
+    while isinstance(detail, (list, dict)):
+        detail = next(iter(detail.values() if isinstance(detail, dict) else detail), '')
+    return str(detail)
+
+
 def custom_exception_handler(exc, context):
-    """
-    Custom exception handler for all API views.
-    Provides structured error responses with proper logging.
-    """
-    # Call REST framework's default exception handler first
-    response = exception_handler(exc, context)
-    
-    # Get request info for logging
-    request = context.get('view').request if context.get('view') else None
-    path = request.path if request else 'unknown'
-    method = request.method if request else 'unknown'
-    
-    # Handle database errors
-    if isinstance(exc, (DatabaseError, OperationalError)):
-        logger.error(f"Database error at {method} {path}: {str(exc)}", exc_info=True)
-        return Response(
-            {
-                'error': 'Database error occurred',
-                'detail': 'Please try again later',
-                'code': 'database_error'
-            },
-            status=status.HTTP_503_SERVICE_UNAVAILABLE
-        )
-    
-    # Handle Django validation errors
+    if isinstance(exc, ProctorError):
+        return Response({'error': exc.code, 'detail': str(exc)}, status=exc.http_status)
     if isinstance(exc, DjangoValidationError):
-        logger.warning(f"Validation error at {method} {path}: {str(exc)}")
-        return Response(
-            {
-                'error': 'Validation error',
-                'detail': str(exc),
-                'code': 'validation_error'
-            },
-            status=status.HTTP_400_BAD_REQUEST
-        )
-    
-    # Handle unhandled exceptions
+        exc = exceptions.ValidationError(exc.messages)
+    response = exception_handler(exc, context)
     if response is None:
-        logger.error(
-            f"Unhandled exception at {method} {path}: {type(exc).__name__}: {str(exc)}",
-            exc_info=True
-        )
-        return Response(
-            {
-                'error': 'Internal server error',
-                'detail': 'An unexpected error occurred',
-                'code': 'internal_error'
-            },
-            status=status.HTTP_500_INTERNAL_SERVER_ERROR
-        )
-    
-    # Enhance existing response with structured data
-    if hasattr(response, 'data'):
-        # Add error code if not present
-        if isinstance(response.data, dict) and 'code' not in response.data:
-            response.data['code'] = get_error_code(exc)
-        
-        # Log the error
-        if response.status_code >= 500:
-            logger.error(f"Server error at {method} {path}: {exc}", exc_info=True)
-        elif response.status_code >= 400:
-            logger.warning(f"Client error at {method} {path}: {exc}")
-    
+        logger.exception('unhandled error in %s', type(context.get('view')).__name__, exc_info=exc)
+        if isinstance(exc, DatabaseError):
+            return Response({'error': 'database_unavailable', 'detail': 'Please try again in a moment.'}, status=503)
+        return Response({'error': 'internal_error', 'detail': 'Something went wrong on our side.'}, status=500)
+    if isinstance(exc, exceptions.ValidationError):
+        fields = exc.detail if isinstance(exc.detail, dict) else None
+        response.data = {'error': 'invalid', 'detail': _first(exc.detail), **({'fields': fields} if fields else {})}
+    elif isinstance(exc, Http404):
+        response.data = {'error': 'not_found', 'detail': 'Not found.'}
+    elif isinstance(exc, exceptions.APIException):
+        response.data = {'error': exc.get_codes() if isinstance(exc.get_codes(), str) else 'error', 'detail': _first(exc.detail)}
     return response
-
-
-def get_error_code(exc):
-    """Get error code from exception type."""
-    exc_name = type(exc).__name__.lower()
-    return exc_name.replace('error', '').replace('exception', '') or 'unknown_error'

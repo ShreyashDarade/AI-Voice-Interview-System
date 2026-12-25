@@ -36,23 +36,11 @@ logs/
 *~
 .DS_Store
 
-# Frontend - Only include src folder
+# Frontend
 frontend/node_modules/
 frontend/dist/
-frontend/build/
 frontend/.vite/
-frontend/.cache/
-frontend/package-lock.json
-frontend/yarn.lock
-frontend/pnpm-lock.yaml
-
-# Exclude everything in frontend except src
-frontend/*
-!frontend/src/
-!frontend/package.json
-!frontend/vite.config.js
-!frontend/index.html
-!frontend/.gitkeep
+frontend/.taste-skill/
 
 # Testing
 .pytest_cache/
@@ -78,5 +66,4 @@ logs/
 *.sqlite3-backup
 *.db-backup
 
-# Vision model weights are downloaded, never committed
-backend/models/
+deploy/metrics_token

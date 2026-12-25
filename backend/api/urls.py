@@ -1,24 +1,27 @@
-"""
-URL routes for AI Interviewer API.
-"""
 from django.urls import path
-from .views import (
-    HealthCheckView,
-    ResumeUploadView, ResumeDetailView,
-    InterviewStartView, InterviewStatusView, InterviewEndView, InterviewEvaluateView,
-)
+from rest_framework.routers import DefaultRouter
+
+from hiring import views as h
+
+from . import views as v
+
+router = DefaultRouter(use_regex_path=False)
+router.include_root_view = False
+router.register('jobs', h.JobViewSet)
+router.register('invites', h.InviteViewSet)
+router.register('interviews', v.InterviewViewSet)
+router.register('resumes', v.ResumeViewSet)
 
 urlpatterns = [
-    # Health check
-    path('health/', HealthCheckView.as_view(), name='health'),
-    
-    # Resume endpoints
-    path('resume/upload/', ResumeUploadView.as_view(), name='resume-upload'),
-    path('resume/<uuid:resume_id>/', ResumeDetailView.as_view(), name='resume-detail'),
-    
-    # Interview endpoints
-    path('interview/start/', InterviewStartView.as_view(), name='interview-start'),
-    path('interview/<uuid:interview_id>/status/', InterviewStatusView.as_view(), name='interview-status'),
-    path('interview/<uuid:interview_id>/end/', InterviewEndView.as_view(), name='interview-end'),
-    path('interview/<uuid:interview_id>/evaluate/', InterviewEvaluateView.as_view(), name='interview-evaluate'),
+    path('health/live/', v.LiveView.as_view()),
+    path('health/ready/', v.ReadyView.as_view()),
+    path('analytics/', v.AnalyticsView.as_view()),
+    path('analytics/fairness/', v.FairnessView.as_view()),
+    path('recordings/<uuid:recording_id>/', v.RecordingView.as_view()),
+    path('candidate/<str:token>/', h.CandidateInviteView.as_view()),
+    path('candidate/<str:token>/resume/', h.CandidateResumeView.as_view()),
+    path('candidate/<str:token>/begin/', h.CandidateBeginView.as_view()),
+    path('candidate/<str:token>/feedback/', h.CandidateFeedbackView.as_view()),
+    path('candidate/<str:token>/fairness/', h.CandidateFairnessView.as_view()),
+    *router.urls,
 ]

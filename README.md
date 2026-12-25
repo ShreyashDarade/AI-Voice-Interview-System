@@ -1,72 +1,56 @@
-# AI Voice Interview + Proctoring Backend
+# AI Voice Interview
 
-A **backend-only** (REST + WebSocket + webhooks) platform that runs an AI voice interview and proctors it:
+Voice interviews for hiring teams. A recruiter pastes a job description, edits the drafted rubric and questions, and sends a link. The
+candidate talks with an AI interviewer in the browser and can solve coding exercises there. The recruiter gets the recording, the transcript and a drafted scorecard in which
+every score quotes the candidate, plus integrity observations to judge. **A person decides.**
 
-* **Proctoring engine** – plugin *framework* (detectors → signals → explainable risk engine → tamper-evident log),
-  on-device video analysis with **no LLM**: face presence/extra people, per-candidate-calibrated gaze & head pose,
-  phones/books/second persons, identity continuity, frozen/static/looped feeds, audio-visual desync, answer-latency
-  signature, signed browser telemetry. Presets `lenient | standard | strict`, accommodations, consent, evidence stills,
-  retention/erasure, signed webhooks, full session report.
-* **Resume engine** – offline, rule-based, layout-aware parsing with integrity flags and a deterministic interview
-  probe plan (`backend/resume/`).
-* **Voice interviewer** – Gemini Live via the official `google-genai` SDK, with session resumption.
-* **Optional LLM helpers** (text only; Anthropic / OpenAI-compatible / local Ollama; off unless configured; never in
-  proctoring).
+| | |
+|---|---|
+| **Interviewer** | Gemini Live or OpenAI Realtime, 24 languages, interruptible, reconnects without losing the conversation |
+| **Coding** | Python and JavaScript in a sandbox inside the candidate's browser; the interviewer asks about the submitted code |
+| **Resumes** | PDF, Word, ODT, RTF, LaTeX, Markdown, HTML, text and pictures; every value read by the model must occur in the document |
+| **Scorecard** | Typed output; each quote is checked against the transcript in code; every score can be overridden |
+| **Integrity** | On-server camera analysis, liveness hint, second voice, ID check, phone as second camera, screen sharing, hash-chained log, accommodations. No emotion analysis |
+| **Models** | Bring your own key (Google, OpenAI, Anthropic, Mistral, Groq, xAI, DeepSeek, OpenRouter). Each model is tried with the key; only those that answer are listed. The platform has no keys of its own |
+| **Integration** | Greenhouse, Lever and Ashby, documented API, signed webhooks, organisation roles, audit log, retention and erasure |
 
-Read: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/API.md`](docs/API.md) ·
-[`docs/COMPETITIVE_ANALYSIS.md`](docs/COMPETITIVE_ANALYSIS.md) · [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) ·
-[`backend/resume/README.md`](backend/resume/README.md)
+## Start
 
-> `frontend/` is the legacy demo client. It predates the token/consent/proctoring protocol and **does not work against
-> this backend until updated** (it opens the voice socket without a candidate token). The backend contract is in `docs/API.md`.
-
-## Quick start
-
-Requires **Python ≥ 3.12** (Django 6.1, NumPy 2.5; tested on 3.13).
+Requirements and commands: [docs/OPERATIONS.md](docs/OPERATIONS.md). In short: fill in `backend/.env`, then
 
 ```bash
-cd backend
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements-dev.txt
-# MediaPipe 1.0 / OpenCV need system libs on Linux:  sudo apt install libegl1 libgles2 libgl1
-cp ../.env.example .env                    # set GEMINI_API_KEY for voice
-python manage.py migrate
-python manage.py fetch_proctor_models      # ~50 MB, SHA-256 verified, never committed
-python manage.py create_tenant "My ATS"    # prints the API key once
-daphne -b 127.0.0.1 -p 8000 config.asgi:application
-python manage.py proctor_watchdog          # separate process: pause/expire sessions, deliver webhooks
+cd backend  && python manage.py liquibase update        # the detection models are in the repository
+daphne -p 8000 config.asgi:application          # and, separately: python manage.py procrastinate worker
+cd frontend && npm install && npm run dev       # http://localhost:5173
 ```
 
-Docker: `docker compose up --build` (Postgres + Redis + API + watchdog + purge).
+Sign up, and the app asks for an AI key first. Without one nothing else opens.
 
-## Tests
+## Find your way
 
-```bash
-cd backend && pytest -q                                   # ~200 tests, offline
-# real-model integration tests (head-pose sign convention, calibration, duplicate/static feeds, WS with real video):
-PROCTOR_TEST_PORTRAIT=/path/to/frontal_face.jpg pytest -q proctoring/tests/test_vision_models.py proctoring/tests/test_ws.py
-```
+| Path | What |
+|---|---|
+| `backend/db/changelog/` | The schema, owned by Liquibase |
+| `backend/interview/` | Voice bridge, prompt, recorder, speech detection, interview socket |
+| `backend/proctoring/` | Detectors, risk engine, sessions, webhooks |
+| `backend/llm/` | Providers, model factory, rubric and exercise drafting, scoring, resume reading |
+| `backend/integrations/` | Applicant tracking systems |
+| `backend/models/` | Detection models, checksums in `proctoring/vision/model_assets.py` |
+| `backend/hiring/`, `backend/accounts/`, `backend/core/` | Jobs and invites; organisations and access; interviews and results |
+| `backend/resume/` | Offline resume parser ([README](backend/resume/README.md)) |
+| `frontend/src/candidate/`, `frontend/src/pages/` | Interview room; recruiter app |
+| `deploy/` | nginx, images, alerts, PostgreSQL failover |
 
-## Layout
+**File names.** Django's own names stay (`models.py`, `views.py`, `serializers.py`, `urls.py`, `consumers.py`, `services.py`, `tasks.py`). Every
+other module is snake_case and says what is in it: `audio_recorder.py`, `transcript_scoring.py`.
 
-```
-backend/
-  proctoring/   framework/ (types, detector API, policy, scoring, pipeline, tokens, audit)  vision/  detectors/
-                services.py consumers.py views.py webhooks.py models.py management/commands/
-  resume/       offline resume engine            llm/         optional text-only LLM helpers
-  interview/    Gemini Live client, audio front-end (NumPy), question generator
-  api/          REST (resume, interview, health), voice WebSocket
-  core/         Resume / Interview models        config/      settings (+ settings_test)
-docs/           architecture · API · competitors · compliance
-```
+[Architecture](docs/ARCHITECTURE.md) (design, estimates, trade-offs) | [API](docs/API.md) | [Operations](docs/OPERATIONS.md) |
+[Compliance](docs/COMPLIANCE.md) | [Framework research](docs/reports/Framework%20options%20and%20feature%20gaps.md)
 
-## Status & honest limits
+## Before real candidates
 
-* Heuristic detectors (`reading_pattern`, `static_image_suspected`, gaze thresholds) are validated on synthetic data and a
-  single portrait only. Calibrate on your own labelled data and run a bias evaluation across skin tones, lighting,
-  glasses and head coverings **before** relying on them. Signals are evidence for human review, not proof.
-* Overlay copilots (Cluely-style) and off-camera second devices cannot be detected from video; see
-  `docs/COMPETITIVE_ANALYSIS.md` §4.
-* The Gemini Live path was ported to the current SDK and unit-tested with a fake client; it has **not** been run against the
-  live API from this repo. Verify `GEMINI_MODEL` against Google's current Live model list.
-* Model weights licences need a legal review before commercial launch (`docs/COMPLIANCE.md`).
+* Attention and reading detectors are heuristics. Calibrate them on your own data and test for bias across skin tones, lighting, glasses
+  and head coverings. Observations are for review, never proof.
+* AI scoring of interviews is not validated against job performance. Keep the human decision, and get legal advice for your countries.
+* Use paid keys: free tiers may train on what candidates say. Have the model licences reviewed ([Compliance](docs/COMPLIANCE.md)).
+* Liquibase 5 is under the Functional Source License: free to use here, not open source in the OSI sense.

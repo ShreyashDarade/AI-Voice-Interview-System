@@ -9,7 +9,7 @@ from .extract import Line
 from .lexicons import (
     CA_PROVINCES, CITIES, COUNTRIES, INDIAN_STATES, LOCATION_WORDS, US_STATES, has_title_word,
 )
-from .models import Contact, Link, Phone
+from .models import Link, Phone
 
 # --------------------------------------------------------------------------- email
 
@@ -116,6 +116,12 @@ def find_phones(text: str, default_region: str = "US") -> List[Phone]:
             e164 = phonenumbers.format_number(num, PhoneNumberFormat.E164)
             if e164 not in out and phonenumbers.is_possible_number(num) and acceptable(raw):
                 add(num, raw, "")
+    if not out:
+        # a clearly written 3-3-4 number the numbering-plan metadata does not know yet
+        m = re.search(r"(?<![\w+.-])(?:\+?1[\s.-]?)?\(?(\d{3})\)?[\s.-](\d{3})[\s.-](\d{4})(?![\w.-])", text)
+        if m:
+            digits = "".join(m.groups())
+            out["+1" + digits] = Phone(e164="+1" + digits, raw=m.group(0).strip(), region="")
     return list(out.values())
 
 

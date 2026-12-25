@@ -1,0 +1,101 @@
+"""Background jobs: finishing and scoring interviews, invitation e-mails."""
+from __future__ import annotations
+
+import logging
+from datetime import timedelta
+
+from django.conf import settings
+from django.core.mail import EmailMessage
+from django.db import transaction
+from django.utils import timezone
+from procrastinate import RetryStrategy
+from procrastinate.contrib.django import app
+
+from api import metrics
+from core.models import CompetencyScore, Interview, Scorecard
+from llm import LLMUnavailable
+
+from . import services
+from .models import Invite
+
+logger = logging.getLogger(__name__)
+SCORING_ATTEMPTS = 4
+
+
+@app.task(name='interviews.finish', queue='default')
+def finish_interview(interview_id: str):
+    """Runs a few seconds after the end, once the socket has written the last turn."""
+    interview = Interview.objects.filter(pk=interview_id).first()
+    if interview is None:
+        return
+    Invite.objects.filter(interview=interview).update(status=Invite.Status.FINISHED)
+    if (interview.plan or {}).get('competencies'):
+        request_scoring(interview)
+
+
+def request_scoring(interview: Interview) -> None:
+    with transaction.atomic():
+        Scorecard.objects.update_or_create(interview=interview, defaults={'status': Scorecard.Status.PENDING, 'error': ''})
+        score_interview.defer(interview_id=str(interview.id))
+
+
+@app.task(name='interviews.score', queue='ai', pass_context=True,
+          retry=RetryStrategy(max_attempts=SCORING_ATTEMPTS, exponential_wait=5, retry_exceptions={LLMUnavailable}))
+def score_interview(context, interview_id: str):
+    from llm import transcript_scoring
+    from llm.model_factory import ModelFactory
+    interview = Interview.objects.select_related('tenant').filter(pk=interview_id).first()
+    if interview is None:
+        return
+    try:
+        result = transcript_scoring.score_interview(ModelFactory(interview.tenant), list(interview.turns.all()), interview.plan,
+                                         interview.get_experience_level_display(), interview.candidate_name,
+                                         list(interview.submissions.filter(final=True)))
+    except LLMUnavailable as exc:
+        if context.job.attempts < SCORING_ATTEMPTS:
+            raise
+        metrics.SCORING.labels('failed').inc()
+        Scorecard.objects.filter(interview=interview).update(status=Scorecard.Status.FAILED, error=str(exc)[:255], updated_at=timezone.now())
+        services.notify_scored(interview, 'failed', None)
+        return
+    with transaction.atomic():
+        status = Scorecard.Status.READY if result else Scorecard.Status.INSUFFICIENT
+        fields = {k: result[k] for k in ('overall', 'summary', 'strengths', 'concerns', 'model', 'prompt_version')} if result else {}
+        card, _ = Scorecard.objects.update_or_create(interview=interview, defaults={'status': status, 'error': '', **fields})
+        card.scores.all().delete()
+        CompetencyScore.objects.bulk_create([CompetencyScore(scorecard=card, position=i, **s)
+                                             for i, s in enumerate(result['scores'] if result else [])])
+        services.notify_scored(interview, status, card.overall)
+    metrics.SCORING.labels(status).inc()
+
+
+@app.task(name='invites.email', queue='default', retry=RetryStrategy(max_attempts=5, exponential_wait=6))
+def send_invite_email(invite_id: str, url: str):
+    inv = Invite.objects.select_related('job', 'tenant').filter(pk=invite_id).first()
+    if inv is None or inv.status == Invite.Status.REVOKED \
+            or services.hash_token(url.rsplit('/', 1)[-1]) != inv.token_hash:
+        return                                   # withdrawn, or replaced by a newer link
+    job, org = inv.job, inv.tenant.name
+    EmailMessage(
+        subject=f'{org}: your interview for {job.title}',
+        body=(f'Hi {inv.candidate_name},\n\n{org} invites you to a voice interview for the {job.title} role. An AI interviewer '
+              f'leads the conversation and a person at {org} reviews it.\n\n'
+              f'It takes about {job.duration_minutes} minutes. You need a computer with a camera and microphone, and a quiet room.\n\n'
+              f'Start here, any time before {inv.expires_at:%d %B %Y}:\n{url}\n\n'
+              f'If you need an adjustment, or prefer not to be interviewed by AI, reply to this e-mail before you start.\n'),
+        to=[inv.candidate_email]).send()
+    Invite.objects.filter(pk=inv.pk).update(emailed_at=timezone.now())
+
+
+@app.periodic(cron='0 * * * *')
+@app.task(name='invites.remind', queue='default', queueing_lock='invites.remind')
+def remind(timestamp: int):
+    """One reminder with a fresh link, a day before the invitation expires."""
+    if not settings.EMAIL_ENABLED:
+        return
+    now = timezone.now()
+    for inv in Invite.objects.filter(status__in=[Invite.Status.CREATED, Invite.Status.OPENED], interview=None, reminded_at=None,
+                                     emailed_at__lt=now - timedelta(days=1), expires_at__range=(now, now + timedelta(days=1))):
+        Invite.objects.filter(pk=inv.pk).update(reminded_at=now)
+        # the original link cannot be recovered from its hash, so the reminder carries a new one
+        services.renew_invite(inv, days=2)

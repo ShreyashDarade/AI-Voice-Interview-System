@@ -1,0 +1,257 @@
+"""Jobs and invites (recruiters), and the public invite endpoints (candidates)."""
+from __future__ import annotations
+
+from django.db.models import Count, Exists, OuterRef, Q
+from django.utils import timezone
+from drf_spectacular.utils import extend_schema
+from rest_framework import mixins, serializers, status, viewsets
+from rest_framework.decorators import action
+from rest_framework.permissions import AllowAny
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from accounts.services import audit
+from api.serializers import (DraftPlanSerializer, InviteCreateSerializer, InviteSerializer, JobSerializer, ResumeUploadSerializer)
+from api.throttling import WriteScopedThrottle
+from core import resume_ingestion
+from core.models import FairnessAnswer, HumanReview, Interview
+from llm import LLMUnavailable
+from llm.model_factory import ModelFactory
+from llm.providers import PROVIDERS
+from proctoring import services as proctor
+from resume import ResumeParseError
+
+from . import services
+from .models import Invite, Job
+
+
+class JobViewSet(viewsets.ModelViewSet):
+    throttle_scope = None
+    serializer_class = JobSerializer
+    queryset = Job.objects.none()
+
+    def get_queryset(self):
+        reviewed = HumanReview.objects.filter(interview=OuterRef('pk'))
+        waiting = Interview.objects.filter(job=OuterRef('pk'), status__in=Interview.ENDED).filter(~Exists(reviewed))
+        qs = Job.objects.filter(tenant=self.request.tenant).prefetch_related('competencies', 'questions').annotate(
+            n_invited=Count('invites', distinct=True),
+            n_finished=Count('interviews', filter=Q(interviews__status__in=Interview.ENDED), distinct=True),
+            n_to_review=_count(waiting))
+        wanted = self.request.query_params.get('status')
+        return qs.filter(status=wanted) if wanted in Job.Status.values else qs
+
+    def perform_create(self, serializer):
+        user = self.request.user if hasattr(self.request.user, 'email') else None
+        job = serializer.save(tenant=self.request.tenant, created_by=user)
+        audit(self.request, 'job.created', job, title=job.title)
+
+    def perform_update(self, serializer):
+        job = serializer.save()
+        audit(self.request, 'job.updated', job, fields=sorted(self.request.data))
+
+    def destroy(self, request, *args, **kwargs):
+        job = self.get_object()
+        if job.interviews.exists():
+            return Response({'error': 'has_interviews', 'detail': 'Close the job instead; it already has interviews.'}, status=409)
+        audit(request, 'job.deleted', job, title=job.title)
+        job.delete()
+        return Response(status=204)
+
+    @extend_schema(request=DraftPlanSerializer)
+    @action(detail=False, methods=['post'], throttle_classes=[WriteScopedThrottle], throttle_scope='ai')
+    def draft(self, request):
+        """Draft competencies and questions from a job description. Nothing is saved."""
+        from llm.rubric_drafting import draft_plan
+        services.require_ai(request.tenant)
+        ser = DraftPlanSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        d = ser.validated_data
+        try:
+            return Response(draft_plan(ModelFactory(request.tenant), title=d['title'], description=d['description'], level=d['experience_level'],
+                                       minutes=d['duration_minutes'], language=d['language']))
+        except LLMUnavailable as exc:
+            return Response({'error': 'ai_unavailable', 'detail': f'Drafting is not available right now: {exc}.'}, status=503)
+
+    @action(detail=False, methods=['post'], url_path='draft-exercise', throttle_classes=[WriteScopedThrottle], throttle_scope='ai')
+    def draft_exercise(self, request):
+        """Draft one coding exercise with tests. Nothing is saved."""
+        from llm.exercise_drafting import draft_exercise
+        services.require_ai(request.tenant)
+        ser = DraftExerciseSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        d = ser.validated_data
+        try:
+            return Response(draft_exercise(ModelFactory(request.tenant), title=d['title'], description=d['description'],
+                                           level=d['experience_level'], language=d['language']))
+        except LLMUnavailable as exc:
+            return Response({'error': 'ai_unavailable', 'detail': f'Drafting is not available right now: {exc}.'}, status=503)
+
+
+class DraftExerciseSerializer(serializers.Serializer):
+    title = serializers.CharField(max_length=160)
+    description = serializers.CharField(min_length=80, max_length=12000)
+    experience_level = serializers.CharField(max_length=20, default='mid')
+    language = serializers.CharField(max_length=12, default='en-US')
+
+
+def _voice_providers(tenant, interview) -> str:
+    """Everyone who may receive the candidate's voice: "Google Gemini, or OpenAI when that is not available"."""
+    try:
+        ids = (interview.plan or {}).get('voice_providers') if interview else [v.provider for v in ModelFactory(tenant).voices()]
+    except LLMUnavailable:
+        ids = []
+    first, *others = [PROVIDERS[i].label for i in dict.fromkeys(ids or []) if i in PROVIDERS] or ['']
+    return first + (f", or {' or '.join(others)} when that is not available" if others else '')
+
+
+def _count(qs):
+    from django.db.models import IntegerField, Subquery
+    from django.db.models.functions import Coalesce
+    return Coalesce(Subquery(qs.order_by().values('job').annotate(n=Count('pk')).values('n'), output_field=IntegerField()), 0)
+
+
+class InviteViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):
+    serializer_class = InviteSerializer
+    queryset = Invite.objects.none()
+    throttle_classes = [WriteScopedThrottle]
+    throttle_scope = 'invite'
+
+    def get_queryset(self):
+        qs = Invite.objects.filter(tenant=self.request.tenant).select_related('job')
+        if job := self.request.query_params.get('job'):
+            qs = qs.filter(job_id=serializers.UUIDField().run_validation(job))
+        if q := self.request.query_params.get('q', '').strip():
+            qs = qs.filter(Q(candidate_name__icontains=q) | Q(candidate_email__icontains=q))
+        return qs
+
+    @extend_schema(request=InviteCreateSerializer)
+    def create(self, request):
+        """Returns the invite and its link. The link is shown only once."""
+        ser = InviteCreateSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        d = ser.validated_data
+        job = Job.objects.filter(pk=d['job'], tenant=request.tenant).first()
+        if job is None:
+            return Response({'error': 'job_not_found'}, status=404)
+        user = request.user if hasattr(request.user, 'email') else None
+        inv, url = services.create_invite(
+            job, name=d['candidate_name'], email=d['candidate_email'], days=d['expires_in_days'], user=user, language=d['language'],
+            accommodations=d['accommodations'], external_ref=d['external_ref'], send_email=d['send_email'])
+        audit(request, 'invite.created', inv, email=inv.candidate_email)
+        return Response({**InviteSerializer(inv).data, 'url': url}, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'])
+    def renew(self, request, pk=None):
+        inv = self.get_object()
+        url = services.renew_invite(inv, days=7)
+        audit(request, 'invite.renewed', inv)
+        return Response({**InviteSerializer(inv).data, 'url': url})
+
+    @action(detail=True, methods=['post'])
+    def revoke(self, request, pk=None):
+        inv = self.get_object()
+        if inv.interview_id:
+            return Response({'error': 'already_started', 'detail': 'End the interview instead.'}, status=409)
+        inv.status = Invite.Status.REVOKED
+        inv.save(update_fields=['status'])
+        audit(request, 'invite.revoked', inv)
+        return Response(InviteSerializer(inv).data)
+
+
+# --------------------------------------------------------------------------- candidate
+class CandidateView(APIView):
+    """The secret link is the credential."""
+    authentication_classes: list = []
+    permission_classes = [AllowAny]
+
+
+class CandidateInviteView(CandidateView):
+    def get(self, request, token):
+        inv = services.find_invite(token)
+        if inv.opened_at is None:
+            inv.opened_at, inv.status = timezone.now(), Invite.Status.OPENED
+            inv.save(update_fields=['opened_at', 'status'])
+        job, interview = inv.job, inv.interview
+        session = interview.proctor_session if interview else None
+        policy = proctor.policy_for(session) if session else None
+        from django.conf import settings
+        from interview.interviewer_prompts import LANGUAGES
+        lang = inv.language or job.language
+        return Response({
+            'organisation': inv.tenant.name, 'job': {'title': job.title, 'department': job.department, 'location': job.location},
+            'candidate_name': inv.candidate_name, 'duration_minutes': job.duration_minutes, 'language': LANGUAGES.get(lang, lang),
+            'require_resume': job.require_resume, 'resume': inv.resume and {'filename': inv.resume.original_filename},
+            'require_screen_share': policy.require_screen_share if policy else job.require_screen_share,
+            'require_id': policy.require_id if policy else job.require_id,
+            'require_side_camera': policy.require_side_camera if policy else job.require_side_camera,
+            'expires_at': inv.expires_at, 'status': interview.status if interview else 'not_started',
+            'accommodations': inv.accommodations, 'recording': settings.RECORDING_ENABLED,
+            'retention': {'evidence_days': settings.PROCTOR['EVIDENCE_RETENTION_DAYS'],
+                          'interview_days': inv.tenant.evidence_retention_days or settings.PROCTOR['SESSION_RETENTION_DAYS']},
+            # the consent text names who receives the voice; the choice is fixed when the interview is created
+            'voice_provider': _voice_providers(inv.tenant, interview),
+            'consent_version': settings.PROCTOR['CONSENT_VERSION']})
+
+
+class CandidateResumeView(CandidateView):
+    throttle_classes = [WriteScopedThrottle]
+    throttle_scope = 'upload'
+
+    @extend_schema(request=ResumeUploadSerializer)
+    def post(self, request, token):
+        inv = services.find_invite(token)
+        if inv.interview_id:
+            return Response({'error': 'already_started'}, status=409)
+        ser = ResumeUploadSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        try:
+            resume = resume_ingestion.ingest(ser.validated_data['file'], inv.tenant)
+        except ResumeParseError as exc:
+            code, error = resume_ingestion.error_for(exc)
+            return Response({'error': error, 'detail': str(exc)[:300]}, status=code)
+        old, inv.resume = inv.resume, resume
+        inv.save(update_fields=['resume'])
+        if old is not None:
+            old.file.delete(save=False)
+            old.delete()
+        # integrity flags are for the hiring team, not shown to the candidate
+        return Response({'filename': resume.original_filename, 'skills': resume.skills[:12],
+                         'experience_years': resume.experience_years}, status=201)
+
+
+class CandidateBeginView(CandidateView):
+    """Create (or rejoin) the interview and return short-lived credentials for the browser."""
+
+    def post(self, request, token):
+        interview, session = services.begin(token)
+        Invite.objects.filter(interview=interview).update(status=Invite.Status.STARTED)
+        return Response({'interview_id': str(interview.id), 'session_id': str(session.id), 'state': session.state,
+                         'consented': session.consent_at is not None, 'voice_ws_path': f'/ws/interview/{interview.id}/',
+                         **proctor.issue_credentials(session)})
+
+
+class CandidateFeedbackView(CandidateView):
+    def post(self, request, token):
+        inv = services.find_invite(token)
+        if inv.interview is None or inv.interview.status not in Interview.ENDED:
+            return Response({'error': 'not_finished'}, status=409)
+        rating = serializers.IntegerField(min_value=1, max_value=5).run_validation(request.data.get('rating'))
+        text = serializers.CharField(max_length=2000, allow_blank=True).run_validation(request.data.get('feedback', ''))
+        Interview.objects.filter(pk=inv.interview_id).update(candidate_rating=rating, candidate_feedback=text)
+        return Response(status=204)
+
+
+class CandidateFairnessView(CandidateView):
+    """Voluntary answers for the adverse-impact report. Nobody can look them up for one person."""
+
+    def post(self, request, token):
+        inv = services.find_invite(token)
+        if inv.interview is None or inv.interview.status not in Interview.ENDED:
+            return Response({'error': 'not_finished'}, status=409)
+        values = {}
+        for name in ('sex', 'ethnicity', 'age_band'):
+            choices = FairnessAnswer._meta.get_field(name).choices
+            values[name] = serializers.ChoiceField(choices=choices, allow_blank=True).run_validation(request.data.get(name, ''))
+        if any(values.values()):
+            FairnessAnswer.objects.update_or_create(interview=inv.interview, defaults=values)
+        return Response(status=204)

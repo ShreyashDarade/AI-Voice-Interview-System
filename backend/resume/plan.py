@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from .dates import gaps, merge_intervals
 from .experience import valid_interval
 from .privacy import sanitize_for_prompt
-from .util import current_ym, norm_key, ym_str
+from .text_utils import current_ym, norm_key, ym_str
 
 REASON_CODES = (
     "claimed_expert_no_evidence", "recent_primary_skill", "gap_period", "career_switch", "short_tenure",

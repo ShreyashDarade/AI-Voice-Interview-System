@@ -1,0 +1,8 @@
+global: {scrape_interval: 15s, evaluation_interval: 15s}
+rule_files: [alerts.yml]
+scrape_configs:
+  - job_name: api
+    # every replica behind the service name. Put METRICS_TOKEN from backend/.env in ./deploy/metrics_token (git-ignored).
+    dns_sd_configs: [{names: [api], type: A, port: 8000}]
+    metrics_path: /metrics
+    authorization: {credentials_file: /etc/prometheus/metrics_token}

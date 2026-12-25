@@ -1,102 +1,90 @@
-# API reference
+# API guide
 
-Base path `/api/`. JSON unless noted. **Integrator** endpoints use `Authorization: Bearer px_<prefix>_<secret>`
-(create with `manage.py create_tenant`). **Candidate** endpoints use the short-lived `candidate_token` returned at
-session creation. In local `DEBUG` an API key can be made optional with `PROCTOR_REQUIRE_API_KEY=false`.
+The full reference is generated from the code: `/api/docs/` (browsable) and `/api/schema/` (OpenAPI). This page explains the flow.
 
-## Flow
+**Authentication.** `Authorization: Bearer px_...` with the key from Settings, or from `manage.py create_tenant "Name"` for API-only use.
+**Errors** always look like `{"error": "<code>", "detail": "<text>", "fields": {...}}`. **Lists** are paged with `page` and `page_size`.
 
-```
-integrator                         backend                                   candidate browser
-  POST /resume/upload/ ──────────►  parse (offline), integrity flags, probe plan
-  POST /interview/start/ ────────►  Interview(PENDING) + ProctorSession + credentials
-        (candidate_token, telemetry_key, ws paths) ───────────────────────────►
-                                                         POST …/consent/        (accepted: true)
-                                                         WS  /ws/proctor/<id>/  (frames → calibration, preflight status)
-                                                         POST …/preflight/      (optional single-frame check)
-                                                         POST …/start/          → interview IN_PROGRESS
-                                                         WS  /ws/interview/<interview_id>/  (voice + frames + telemetry)
-  ◄── webhooks: session.created/started/flagged/terminated/completed/expired
-  GET …/report/ · …/events/ · …/evidence/<id>/
-```
+## Add an AI key first
 
-## Integrator endpoints
+`POST /api/organisation/ai/keys/` `{provider, api_key}` (owner, signed in) tries every candidate model with the key for up to a minute and returns
+those that work. `GET /api/organisation/ai/` lists keys, usable models and the choice per task; `PATCH` it with `{voice, scoring, drafting}`
+as `provider:model`, or with `{provider}` to move everything to one provider. Until then, drafting, inviting and interviewing answer `412 ai_key_required`.
 
-| Method & path | Purpose |
+## Invite a candidate
+
+1. `POST /api/jobs/draft/` `{title, description, experience_level, duration_minutes, language}` returns a drafted rubric. Nothing is saved.
+   `POST /api/jobs/draft-exercise/` `{title, description, language}` drafts a coding exercise.
+2. `POST /api/jobs/` with the job, `competencies[]` and `questions[]` (a question may carry `exercise {prompt, function, starter, tests}`),
+   `require_resume`, `require_screen_share`, `require_id`, `require_side_camera`, `status: "open"`.
+3. `POST /api/invites/` `{job, candidate_name, candidate_email, external_ref?, accommodations?, expires_in_days?}` returns `url`, once.
+4. Webhook `interview.scored` arrives; `GET /api/interviews/<id>/` has transcript, scorecard, recordings and decisions.
+
+`GET /api/interviews/` filters by `status`, `job`, `decision` (`none`, `advance`, `hold`, `decline`), `verdict`, `q`; `order=score`.
+Decisions can only be recorded by a signed-in person.
+
+## Use your own candidate page
+
+`POST /api/interviews/` `{job?, resume?, candidate_name, language?, policy?, policy_overrides?, accommodations?}` returns `session_id`,
+`candidate_token` (4 hours), `telemetry_key`, `frame_rate_hz`, `max_frame_bytes`, `ws_path` and `voice_ws_path`.
+With the candidate token: `POST /api/proctor/sessions/<id>/consent/` `{accepted: true}`, optional `/preflight/` (multipart `frame`),
+with `require_id` also `/id-check/` (multipart JPEGs `document` and `face`),
+`/start/`, then the voice socket. `/side-camera/` returns the link to open on the phone. `frontend/src/candidate/connection.ts` is a complete client.
+
+### Sockets
+
+`/ws/proctor/<session_id>/` checks the camera (or proctors an interview held elsewhere). `/ws/interview/<interview_id>/` is the interview.
+Offer the subprotocols `proctor.v2` and the candidate token. The `Origin` header must be an allowed origin.
+
+| To the server | |
 |---|---|
-| `POST /resume/upload/` (multipart `file`) | Parse a resume (PDF/DOCX/TXT). Returns parsed fields, `integrity`, `probe_plan`. |
-| `POST /interview/start/` `{resume_id, experience_level, policy?, policy_overrides?, accommodations?, external_ref?}` | Create the interview **and** its proctoring session. Returns `proctor_session_id`, `candidate_token`, `telemetry_key`, `frame_rate_hz`, `ws_path`, `voice_ws_path`. |
-| `POST /proctor/sessions/` `{interview_id, policy?, policy_overrides?, accommodations?, external_ref?, reference_image?}` | Proctoring only (bring your own interview). `reference_image` (multipart) → face embedding for identity comparison; the photo is discarded. |
-| `GET /proctor/sessions/<id>/` | Live state: `state`, `verdict`, `risk_score`, `strikes`, `max_action`. |
-| `GET /proctor/sessions/<id>/report/` | Full explainable report (`proctor-report/1`): policy fingerprint, consent, category scores, top reasons, timeline, evidence list, **audit-chain verification**, coverage, limitations. |
-| `GET /proctor/sessions/<id>/events/?after=<seq>&limit=` | Paginated, hash-linked event log. |
-| `GET /proctor/sessions/<id>/evidence/<eid>/` | JPEG still (`X-Content-SHA256` header; `Cache-Control: private, no-store`). |
-| `POST /proctor/sessions/<id>/terminate/` `{reason}` | Manual termination → `terminated` / `fail`. |
-| `DELETE /proctor/sessions/<id>/` | Erase an ended session (events, evidence, biometrics). |
-| `GET /proctor/policies/` | Presets and accommodations, with every rule weight. |
-| `GET /proctor/capabilities/` | Which vision capabilities are loaded; detector → signal kinds. |
+| binary `0x01` + PCM16 mono 16 kHz | microphone, about 100 ms each, sent all the time (silence included) |
+| binary `0x02` + `!Id` (uint32 number, float64 seconds) + JPEG | camera frame at `frame_rate_hz` |
+| binary `0x03` + JPEG | screen still, every few seconds |
+| `{"type":"heartbeat"}` | every 5 s |
+| `{"type":"events","seq","payload","sig"}` | `payload` is a JSON array of `{kind, ts, data}` as a string; `sig` = base64url HMAC-SHA256 with `telemetry_key` over `<session_id>:<seq>:<payload>`; start at `next_telemetry_seq` from `ready` |
+| `{"type":"code","question","language","code","results":{"passed","total","output"},"final"}` | a run (`final: false`) or the submission of a coding exercise |
+| `{"type":"complete"}` | the candidate ends the interview |
 
-`policy_overrides` (sparse): `warn_at, flag_at, terminate_at, review_at, fail_at, max_strikes, strikes_terminate,
-grace_period_s, calibration_s, heartbeat_timeout_s, disconnect_grace_s, max_reconnects, frame_rate_hz, half_life_s,
-require_identity_reference, max_evidence_per_session, detector_config{detector:{…}}, disable_detectors[], rule_weights{kind:weight}`.
+Event kinds: `visibility{hidden}` `focus{focused}` `fullscreen{active}` `clipboard{action,length}` `contextmenu` `devtools{open}`
+`displays{count,extended}` `camera{event,label}` `shortcut{combo}` `env{webdriver,display_count}` `screen{state,surface}`.
 
-## Candidate endpoints (`Bearer <candidate_token>`)
+From the server: binary is 24 kHz PCM16 to play. JSON: `ready`, `status`, `voice`, `speech`, `transcript{speaker,text,final}`,
+`exercise{question,prompt,function,starter,tests}` (open the editor), `side_camera{on}`, `interrupted` (drop audio not played yet), `notice`, `completed`, `terminated`, `error`.
 
-`POST /proctor/sessions/<id>/consent/ {accepted:true, version?}` → `POST …/preflight/` (multipart `frame`: returns
-`{ready, issues[], instructions[], metrics}`) → `POST …/start/` → … → `POST …/complete/`.
-`start` returns 412 `consent_required` / `reference_required` when preconditions are unmet.
+| Close code | Meaning | Client should |
+|---|---|---|
+| 1000 | finished | stop |
+| 4001 | token invalid or expired | get new credentials |
+| 4002 | voice model unavailable | reconnect with backoff |
+| 4003 | ended by policy or the hiring team | stop |
+| 4004, 4010 | unknown or already ended | stop |
+| 4009 | opened somewhere else | stop |
+| 4012 | not started yet | call `/start/` first |
+| 4429 | server full | try again later |
+| other | connection lost | reconnect within 90 s |
 
-## WebSocket (candidate)
+## Read integrity results
 
-`/ws/proctor/<session_id>/` (proctoring only) or `/ws/interview/<interview_id>/` (voice + proctoring; requires an
-`active` session, else close code 4012). Authenticate with `Sec-WebSocket-Protocol: proctor.v1, <candidate_token>`.
+`GET /api/proctor/sessions/<id>/report/`: verdict, coverage, timeline, evidence and whether the event log is intact.
+`/events/?after=<seq>` pages through the log; `/evidence/<id>/` returns a still. Verdicts are `clear`, `review` and `fail` (ended by policy).
 
-Client → server
+Policies `lenient`, `standard` and `strict` can be adjusted per session with `policy_overrides`; `GET /api/proctor/policies/` shows every value.
 
-* **Frame** (binary): `struct.pack('!Id', seq, client_time_s) + jpeg`. On the voice socket prefix `b'PXF1'`.
-  Send at `frame_rate_hz`; anything faster or sent while the previous frame is still processing is dropped.
-* **Telemetry** (text): `{"type":"events","seq":n,"payload":"<JSON array>","sig":"<b64url HMAC>"}`.
-  `payload` items: `{"kind","ts","data"}`, `kind` ∈ `visibility{hidden}`, `focus{focused}`, `fullscreen{active}`,
-  `clipboard{action,length}`, `contextmenu`, `devtools{open}`, `displays{count,extended}`,
-  `camera{event:selected|changed|ended,label}`, `shortcut{combo}`, `env{webdriver,display_count,remote_indicators}`.
-  `sig = b64url(HMAC-SHA256(telemetry_key, "<session_id>:<seq>:" + payload))`; `seq` strictly increasing.
-* `{"type":"heartbeat"}` every ~10 s · `{"type":"complete"}` (alias `end_interview` on the voice socket).
+## Fairness and applicant tracking systems
 
-Server → client: `ready`, `status {faces, calibrated, …}`, `notice {level, message, strikes, max_strikes}`,
-`terminated {message}` (then close 4003), `error {code}`. Close codes: 4001 bad token, 4004 unknown session,
-4009 replaced by a newer connection, 4010 session ended, 4012 not started, 4429 capacity.
-
-Reconnects within `disconnect_grace_s` resume the same session (state, baseline and identity template are restored;
-the gap is recorded as a `disconnected` signal). Beyond it the watchdog expires the session to `review`.
+`GET /api/analytics/fairness/` gives selection rates and impact ratios per group; groups under 5 decided candidates are withheld.
+`/api/integrations/` connects Greenhouse, Lever and Ashby: `PUT` a connection, link jobs under `job-links/`, `preview/` and `import/` candidates,
+and `candidates/<id>/push/` the result.
 
 ## Webhooks
 
-`POST` to the tenant `webhook_url` (https only; private/loopback/link-local targets are refused), at-least-once with
-exponential backoff (max `PROCTOR_WEBHOOK_MAX_ATTEMPTS`). Headers: `X-Proctor-Event`, `X-Proctor-Delivery`,
-`X-Proctor-Signature: t=<unix>,v1=<hex>` where `v1 = HMAC-SHA256(webhook_secret, "<t>." + raw_body)`.
-Reject if `|now − t| > 5 min`. De-duplicate by `X-Proctor-Delivery`.
+Events: `session.created`, `session.started`, `session.flagged`, `session.completed`, `session.terminated`, `session.expired`,
+`interview.scored`, `ping`. Signed in the [Standard Webhooks](https://www.standardwebhooks.com) format; deduplicate by `webhook-id`.
 
 ```python
-import hmac, hashlib, time
-def verify(secret: str, header: str, body: bytes) -> bool:
-    parts = dict(p.split("=", 1) for p in header.split(","))
-    if abs(time.time() - int(parts["t"])) > 300: return False
-    mac = hmac.new(secret.encode(), parts["t"].encode() + b"." + body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(mac, parts["v1"])
+from standardwebhooks.webhooks import Webhook
+event = Webhook(signing_secret).verify(raw_body, request.headers)      # raises when forged or older than 5 minutes
 ```
-Events: `session.created|started|flagged|completed|expired|terminated`; `data` carries `session_id, interview_id,
-external_ref, state, verdict, risk_score, strikes, audit_chain_head` (anchor `audit_chain_head` in your own store for
-non-repudiation).
 
-## Signing telemetry in the browser
-
-```js
-async function sign(keyB64url, sessionId, seq, payload) {
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(keyB64url),
-                                            {name:"HMAC", hash:"SHA-256"}, false, ["sign"]);
-  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${sessionId}:${seq}:${payload}`));
-  return btoa(String.fromCharCode(...new Uint8Array(mac))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
-}
-```
-> The telemetry key lives in the candidate's browser; signing stops forgery/replay by third parties, **not** a candidate
-> who controls their own browser. Telemetry is therefore always corroboration, never sole proof.
+Targets must be public `https` addresses. Failed deliveries are retried 8 times over about a day.

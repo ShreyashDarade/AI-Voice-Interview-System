@@ -1,9 +1,9 @@
 """Objects in view: phones, reference material, extra people."""
 from __future__ import annotations
 
-from ..framework.detector import FrameContext, FrameDetector, register
-from ..framework.types import Category, Severity, Signal, Source
-from ..framework.util import SlidingHits, clamp01
+from ..framework.detector_base import FrameContext, FrameDetector, register
+from ..framework.signal_types import Category, Severity, Signal, Source
+from ..framework.detector_helpers import SlidingHits, clamp01
 
 
 @register
@@ -34,7 +34,8 @@ class ObjectsDetector(FrameDetector):
 
         phones = [o for o in objs if o.label == 'cell phone' and o.score >= self.PHONE_MIN_SCORE
                   and o.area >= self.PHONE_MIN_AREA]
-        refs = [o for o in objs if (o.label == 'book' and o.score >= 0.5)
+        # the model scores books low, so a less certain one counts only when it is big in the frame, not on a far shelf
+        refs = [o for o in objs if (o.label == 'book' and (o.score >= 0.5 or (o.score >= 0.35 and o.area >= 0.02)))
                 or (o.label in ('laptop', 'tv') and o.score >= 0.55)]
         persons = [o for o in objs if o.label == 'person' and o.score >= 0.5 and o.area >= 0.03]
 

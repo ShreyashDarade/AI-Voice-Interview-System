@@ -37,7 +37,15 @@ class Skill:
     first_seen_in: str = ""
     evidence_sources: List[str] = field(default_factory=list)
     experience_months: int = 0
+    months: int = 0                  # months of use in dated roles (overlaps counted once)
+    last_used: Optional[str] = None  # 'YYYY-MM' of the latest dated role using it
     implied: bool = False
+    confidence: float = 0.0          # by the best place it appears: skills list > job > ... > other prose
+
+
+# how much a mention in each section says about the candidate
+_SECTION_CONFIDENCE = {"skills": 1.0, "experience": 0.9, "certifications": 0.8, "summary": 0.6, "projects": 0.5}
+_PROSE_CONFIDENCE = 0.3
 
 
 @dataclass
@@ -299,7 +307,6 @@ def _fuzzy_hits(lines, line_sections, exact_lines, tax: Taxonomy) -> List[Hit]:
     for li, line in enumerate(lines):
         if li >= len(line_sections) or line_sections[li] != "skills":
             continue
-        pos = 0
         # strip a leading "Label:" prefix
         label = re.match(r"^[A-Za-z &/]{2,30}:\s*", line)
         base = label.end() if label else 0
@@ -355,6 +362,7 @@ def aggregate(hits: List[Hit], line_sections: Sequence[str], tax: Optional[Taxon
             agg[h.skill] = sk
             order.append(h.skill)
         sk.mentions += 1
+        sk.confidence = max(sk.confidence, _SECTION_CONFIDENCE.get(sec, _PROSE_CONFIDENCE))
         if ev not in sk.evidence_sources:
             sk.evidence_sources.append(ev)
         al = h.surface
@@ -380,14 +388,15 @@ def aggregate(hits: List[Hit], line_sections: Sequence[str], tax: Optional[Taxon
                 continue
             d = tax.skills[t]
             ns = Skill(name=d["name"], category=d["category"], implied=True, first_seen_in=src.first_seen_in,
-                       evidence_sources=list(src.evidence_sources))
+                       evidence_sources=list(src.evidence_sources), confidence=round(0.6 * src.confidence, 2))
             agg[t] = ns
             order.append(t)
     for sk in agg.values():
         srcs = sk.evidence_sources or ["other"]
         sk.evidence = min(srcs, key=lambda e: EVIDENCE_PRIORITY.index(e) if e in EVIDENCE_PRIORITY else 99)
     tech, soft = [], []
-    for idx in order:
+    # strongest first (stable: document order within equal confidence)
+    for idx in sorted(order, key=lambda i: -agg[i].confidence):
         (soft if agg[idx].category == "soft_skill" else tech).append(agg[idx])
     return SkillResult(tech, soft, hits, agg)
 
@@ -404,11 +413,3 @@ def closure(indices: Iterable[int], tax: Optional[Taxonomy] = None) -> Set[int]:
         out.add(t)
         stack.extend(tax.implies.get(t, []))
     return out
-
-
-def find_skills_in_text(text: str, section: str = "experience") -> List[str]:
-    """Convenience: canonical names of skills mentioned in ``text`` (single section)."""
-    lines = [l for l in text.splitlines() if l.strip()]
-    hits = match_lines(lines, [section] * len(lines), fuzzy=(section == "skills"))
-    res = aggregate(hits, [section] * len(lines))
-    return [s.name for s in res.skills + res.soft_skills]

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import dataclasses
-import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -140,6 +139,9 @@ class ParsedResume:
     total_experience_months: int = 0
     total_experience_years: float = 0.0
     seniority_estimate: str = "fresher"
+    average_tenure_months: int = 0        # mean time per employer, internships excluded
+    longest_gap_months: int = 0           # longest stretch without a role, including since the last one
+    management_months: int = 0            # months in managerial titles, overlaps counted once
     field_confidence: Dict[str, float] = field(default_factory=dict)
     overall_confidence: float = 0.0
     warnings: List[str] = field(default_factory=list)

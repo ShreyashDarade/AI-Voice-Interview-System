@@ -1,32 +1,49 @@
-# AI Interview + Proctoring backend -- runtime dependencies.
-# Requires Python >= 3.12 (Django 6.1, NumPy 2.5). Tested on 3.13.
-# Versions in the comments are what the test-suite last ran against (2026-10).
+# AI Interview + Proctoring backend -- runtime dependencies (Python 3.12 / 3.13).
 
 # --- web / realtime ------------------------------------------------------------
-Django>=6.1,<6.2                  # 6.1.1
-djangorestframework>=3.18,<4      # 3.18.1
-django-cors-headers>=4.9,<5       # 4.9.0
-channels>=4.3,<5                  # 4.3.2
-channels-redis>=4.3,<5            # 4.3.0   (REDIS_URL; required for >1 worker)
-daphne>=4.2,<5                    # 4.2.3   (ASGI server)
-whitenoise>=6.12,<7               # 6.12.0
-python-dotenv>=1.2,<2             # 1.2.4
-dj-database-url>=3.1,<4           # 3.1.2   (DATABASE_URL)
-psycopg[binary]>=3.3,<4           # 3.3.x   (PostgreSQL)
-httpx>=0.28,<1                    # 0.28.1  (webhooks)
+Django>=6.1.4,<6.2
+djangorestframework>=3.18.3,<4
+drf-spectacular>=0.30,<1           # OpenAPI schema and docs
+django-cors-headers>=4.9,<5
+django-allauth[headless]>=65.23,<66 # recruiter sign-up / login / password reset
+channels>=4.3,<5
+channels-redis>=4.3,<5             # used when REDIS_URL is set
+daphne>=4.2,<5
+whitenoise>=6.12,<7
+python-dotenv>=1.2,<2
+dj-database-url>=3.1,<4
+psycopg[binary,pool]>=3.3.4,<4
+httpx>=0.28,<1
+cryptography>=46                    # encrypts organisations' provider keys
+django-storages[s3]>=1.14.6,<2     # active only when S3_BUCKET is set
+
+# --- background jobs, webhooks, observability ---------------------------------
+procrastinate[django]>=3.12,<4     # PostgreSQL job queue + cron (webhooks, scoring, watchdog, retention)
+standardwebhooks>=1.4,<2           # webhook signatures (standardwebhooks.com)
+prometheus-client>=0.27,<1
+structlog>=26.1,<27
+django-structlog>=12,<13
+sentry-sdk>=3.1,<4                 # active only when SENTRY_DSN is set
 
 # --- vision (on-device; no LLM, no cloud calls) -------------------------------
-numpy>=2.5,<3                     # 2.5.3
-opencv-python-headless>=5.0,<6    # 5.0.0   (cv2.FaceRecognizerSF identity embeddings)
-mediapipe>=1.0,<2                 # 1.0.1   (Tasks API: FaceLandmarker, ObjectDetector; legacy mp.solutions is gone)
-Pillow>=12.3,<13                  # 12.3.0  (DRF ImageField)
+numpy>=2.5,<3
+opencv-python-headless>=5.0,<6
+mediapipe>=1.5,<2
+onnxruntime>=1.32,<2
+
+# --- audio ----------------------------------------------------------------------
+soundfile>=0.13,<1                 # Ogg Opus recordings
+soxr>=1,<2                         # streaming resampler
+Pillow>=12.3,<13
 
 # --- resume engine (offline, rule based) --------------------------------------
-PyMuPDF>=1.28,<2                  # 1.28.2
-python-docx>=1.2,<2               # 1.2.0
-rapidfuzz>=3.14,<4                # 3.14.6
-phonenumbers>=9,<10               # 9.0.x
-email-validator>=2.3,<3           # 2.3.0
+pypdfium2>=5.16,<6
+python-docx>=1.2,<2
+rapidfuzz>=3.14,<5
+pytesseract>=0.3,<1               # OCR for scanned resumes; needs the tesseract binary
+phonenumbers>=9,<10
+email-validator>=2.3,<3
 
-# --- voice (Gemini Live) -------------------------------------------------------
-google-genai>=2.28,<3             # 2.28.0  (replaces deprecated google-generativeai; pins websockets<17)
+# --- AI: voice (Gemini Live) and typed text generation ------------------------
+google-genai>=3.12,<4
+pydantic-ai-slim[google,openai,anthropic]>=2.84,<3   # typed LLM output across providers

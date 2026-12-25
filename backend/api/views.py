@@ -1,251 +1,268 @@
-"""
-Production-ready API views with rate limiting, validation, and error handling.
-"""
-import logging
+"""Health, resumes, interviews, reviews and analytics."""
+from __future__ import annotations
+
+import re
+
 from django.conf import settings
-from django.db import transaction
+from django.db import connection
+from django.db.models import Avg, Count, Exists, F, OuterRef, Q, Subquery
+from django.db.models.functions import TruncDate
+from django.http import FileResponse, Http404, HttpResponse
 from django.utils import timezone
-from rest_framework import status
-from rest_framework.views import APIView
+from drf_spectacular.utils import extend_schema
+from rest_framework import mixins, serializers, viewsets
+from rest_framework.decorators import action
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
-from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
+from rest_framework.views import APIView
 
-from core.models import Resume, Interview
-from proctoring import services as proctor_services
-from proctoring.auth import ApiKeyAuthentication, IsIntegrator
-from proctoring.models import Tenant
-from .serializers import (
-    ResumeUploadSerializer, ResumeDetailSerializer, ResumeSerializer,
-    InterviewCreateSerializer, InterviewSerializer, HealthSerializer
-)
-from interview.resume_parser import ResumeParser
+from accounts.auth import API, HasTenant
+from accounts.models import Role
+from accounts.services import actor, audit
+from core import fairness_report, resume_ingestion
+from core.models import CompetencyScore, HumanReview, Interview, Recording, Resume, Scorecard
+from hiring import services as hiring
+from hiring.models import Invite, Job
+from proctoring import session_runtime
+from proctoring import services as proctor
+from resume import ResumeParseError
 
-logger = logging.getLogger(__name__)
-
-# Error message constants
-ERROR_MESSAGES = {
-    'interview_not_found': 'Interview not found',
-    'resume_not_found': 'Resume not found',
-}
+from .serializers import (CreateInterviewSerializer, InterviewDetailSerializer, InterviewListSerializer, ResumeSerializer,
+                          ResumeUploadSerializer, ReviewSerializer)
+from .throttling import WriteScopedThrottle
 
 
-class UploadRateThrottle(AnonRateThrottle):
-    rate = '10/hour'
+class HealthView(APIView):
+    authentication_classes: list = []
+    permission_classes = [AllowAny]
+    throttle_classes: list = []
 
 
-class InterviewRateThrottle(AnonRateThrottle):
-    rate = '20/hour'
-
-
-class HealthCheckView(APIView):
-    """Liveness/readiness. Public, unauthenticated, reveals no secrets."""
-    authentication_classes = []
-    permission_classes = []
-    throttle_classes = []
+class LiveView(HealthView):
+    """The process is up. Restart it when this fails."""
 
     def get(self, request):
-        from proctoring import runtime as proctor_runtime
-        health = {'status': 'healthy', 'version': settings.APP_VERSION, 'environment': settings.ENVIRONMENT,
-                  'timestamp': timezone.now().isoformat(), 'checks': {}}
+        return Response({'status': 'ok', 'version': settings.APP_VERSION})
+
+
+class ReadyView(HealthView):
+    """This replica can run a proctored voice interview. Stop sending it traffic when this fails."""
+
+    def get(self, request):
+        checks = {'vision': session_runtime.is_warm()}
         try:
-            from django.db import connection
-            with connection.cursor() as cursor:
-                cursor.execute("SELECT 1")
-            health['checks']['database'] = 'ok'
-        except Exception:
-            logger.exception("Database health check failed")
-            health['checks']['database'] = 'error'
-            health['status'] = 'degraded'
-        caps = proctor_runtime.capabilities()
-        health['checks']['vision'] = 'ok' if caps['video'] else 'unavailable'      # degraded mode: telemetry-only proctoring
-        health['checks']['vision_identity'] = 'ok' if caps['identity'] else 'unavailable'
-        health['checks']['gemini_key'] = 'configured' if settings.GEMINI_API_KEY else 'missing'
-        health['checks']['file_system'] = 'ok' if settings.MEDIA_ROOT.exists() else 'error'
-        if health['checks']['file_system'] == 'error':
-            health['status'] = 'degraded'
-        code = status.HTTP_200_OK if health['status'] == 'healthy' else status.HTTP_503_SERVICE_UNAVAILABLE
-        return Response(HealthSerializer(health).data | {'checks': health['checks']}, status=code)
+            with connection.cursor() as c:
+                c.execute("SELECT max(orderexecuted), (SELECT count(*) FROM procrastinate_jobs WHERE status='todo' "
+                          "AND coalesce(scheduled_at, now()) < now() - interval '5 minutes') FROM databasechangelog")
+                applied, late = c.fetchone()
+            checks |= {'database': True, 'schema': bool(applied)}
+            jobs_late = late
+        except Exception:                 # noqa: BLE001
+            checks |= {'database': False, 'schema': False}
+            jobs_late = None
+        ok = all(checks.values())
+        return Response({'status': 'ok' if ok else 'unavailable', 'checks': checks, 'jobs_late': jobs_late}, status=200 if ok else 503)
 
 
-class ResumeUploadView(APIView):
-    """Upload + parse a resume (offline engine). Unsafe or unreadable files are rejected, never stored."""
-    authentication_classes = [ApiKeyAuthentication]
-    permission_classes = [IsIntegrator]
-    throttle_classes = [UploadRateThrottle]
+class ResumeViewSet(mixins.RetrieveModelMixin, viewsets.GenericViewSet):
+    serializer_class = ResumeSerializer
+    queryset = Resume.objects.none()
+    throttle_classes = [WriteScopedThrottle]
+    throttle_scope = 'upload'
 
-    def post(self, request):
-        from resume import ResumeParseError
-        from . import resume_service
-        serializer = ResumeUploadSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        uploaded = serializer.validated_data['file']
-        tenant = request.auth if isinstance(request.auth, Tenant) else None
-        resume = Resume.objects.create(file=uploaded, original_filename=uploaded.name[:255],
-                                       owner_id=tenant.id if tenant else None)
+    def get_queryset(self):
+        return Resume.objects.filter(tenant=self.request.tenant)
+
+    @extend_schema(request=ResumeUploadSerializer)
+    def create(self, request):
+        ser = ResumeUploadSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
         try:
-            duplicates = resume_service.ingest(resume)
+            r = resume_ingestion.ingest(ser.validated_data['file'], request.tenant)
         except ResumeParseError as exc:
-            code_status, code = resume_service.error_for(exc)
-            logger.warning("Resume rejected (%s): %s", code, type(exc).__name__)
+            code, error = resume_ingestion.error_for(exc)
+            return Response({'error': error, 'detail': str(exc)[:300]}, status=code)
+        return Response({**ResumeSerializer(r).data, 'duplicates': resume_ingestion.find_duplicates(r)}, status=201)
+
+    @action(detail=True, methods=['get'])
+    def file(self, request, pk=None):
+        r = self.get_object()
+        return FileResponse(r.file.open('rb'), as_attachment=True, filename=r.original_filename)
+
+
+class InterviewViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):
+    write_roles = HasTenant.default_write        # actions below narrow or widen this
+    throttle_scope = None
+    queryset = Interview.objects.none()
+    serializer_class = InterviewListSerializer
+
+    def get_queryset(self):
+        latest = HumanReview.objects.filter(interview=OuterRef('pk')).order_by('-created_at').values('decision')[:1]
+        qs = Interview.objects.filter(tenant=self.request.tenant).select_related('proctor_session', 'scorecard').annotate(
+            latest_decision=Subquery(latest))
+        if self.action != 'list':
+            return qs.select_related('resume').prefetch_related('turns', 'recordings', 'submissions', 'reviews', 'scorecard__scores')
+        p = self.request.query_params
+        if p.get('status') in Interview.Status.values:
+            qs = qs.filter(status=p['status'])
+        if p.get('job'):
+            qs = qs.filter(job_id=serializers.UUIDField().run_validation(p['job']))
+        if p.get('decision') == 'none':
+            qs = qs.filter(latest_decision=None, status__in=Interview.ENDED)
+        elif p.get('decision') in HumanReview.Decision.values:
+            qs = qs.filter(latest_decision=p['decision'])
+        if p.get('verdict') in ('clear', 'review', 'fail'):
+            qs = qs.filter(proctor_session__verdict=p['verdict'])
+        if q := p.get('q', '').strip():
+            qs = qs.filter(Q(candidate_name__icontains=q) | Q(candidate_email__icontains=q))
+        if p.get('order') == 'score':
+            qs = qs.order_by(F('scorecard__overall').desc(nulls_last=True), '-created_at')
+        return qs
+
+    def get_serializer_class(self):
+        return InterviewDetailSerializer if self.action == 'retrieve' else InterviewListSerializer
+
+    @extend_schema(request=CreateInterviewSerializer)
+    def create(self, request):
+        """Create an interview without an invite and return the candidate's credentials."""
+        ser = CreateInterviewSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        d, t = ser.validated_data, request.tenant
+        job = Job.objects.filter(pk=d['job'], tenant=t).first() if d['job'] else None
+        resume = Resume.objects.filter(pk=d['resume'], tenant=t).first() if d['resume'] else None
+        if (d['job'] and job is None) or (d['resume'] and resume is None):
+            return Response({'error': 'not_found', 'detail': 'Unknown job or resume.'}, status=404)
+        interview, session = hiring.create_interview(
+            tenant=t, job=job, resume=resume, name=d['candidate_name'], email=d['candidate_email'],
+            language=d['language'] or (job.language if job else 'en-US'), level=d['experience_level'], minutes=d['duration_minutes'],
+            policy=d['policy'], overrides=d['policy_overrides'], accommodations=d['accommodations'], external_ref=d['external_ref'])
+        audit(request, 'interview.created', interview)
+        return Response({'interview_id': str(interview.id), 'session_id': str(session.id), 'status': interview.status,
+                         'voice_ws_path': f'/ws/interview/{interview.id}/', **proctor.issue_credentials(session)}, status=201)
+
+    @action(detail=True, methods=['post'])
+    def end(self, request, pk=None):
+        """End a running interview now."""
+        i = self.get_object()
+        s = proctor.terminate_session(i.proctor_session.id, str(request.data.get('reason') or 'ended by the hiring team')[:200],
+                                      by=actor(request)[1])
+        audit(request, 'interview.ended', i)
+        return Response({'state': s.state, 'verdict': s.verdict})
+
+    @extend_schema(request=ReviewSerializer)
+    @action(detail=True, methods=['post'], write_roles=(Role.OWNER, Role.RECRUITER, Role.REVIEWER))
+    def review(self, request, pk=None):
+        """Record a person's decision. API keys cannot decide."""
+        i = self.get_object()
+        if i.status not in Interview.ENDED:
+            return Response({'error': 'not_finished', 'detail': 'Wait until the interview has ended.'}, status=409)
+        names = [c['name'] for c in (i.plan or {}).get('competencies', [])]
+        ser = ReviewSerializer(data=request.data, context={'competencies': names})
+        ser.is_valid(raise_exception=True)
+        user, label = actor(request)
+        r = ser.save(interview=i, reviewer=user, reviewer_label=label)
+        audit(request, 'interview.reviewed', i, decision=r.decision)
+        from integrations.result_push_services import queue_result_push
+        queue_result_push(i)
+        return Response(ReviewSerializer(r).data, status=201)
+
+    @action(detail=True, methods=['post'], throttle_classes=[WriteScopedThrottle], throttle_scope='ai')
+    def rescore(self, request, pk=None):
+        i = self.get_object()
+        if i.status not in Interview.ENDED or not (i.plan or {}).get('competencies'):
+            return Response({'error': 'cannot_score', 'detail': 'Only finished interviews with a rubric can be scored.'}, status=409)
+        from hiring.tasks import request_scoring
+        request_scoring(i)
+        audit(request, 'interview.rescored', i)
+        return Response({'status': Scorecard.Status.PENDING}, status=202)
+
+    @action(detail=True, methods=['delete'], write_roles=(Role.OWNER, API))
+    def erase(self, request, pk=None):
+        """Permanently delete the interview and everything it produced, including the resume."""
+        i = self.get_object()
+        if not i.proctor_session.is_terminal and i.status != Interview.Status.PENDING:
+            return Response({'error': 'interview_active', 'detail': 'End the interview first.'}, status=409)
+        resume = i.resume
+        audit(request, 'interview.erased', i)
+        Invite.objects.filter(interview=i).delete()
+        proctor.delete_session_data(i.proctor_session)
+        if resume is not None and not resume.interviews.exists():
             resume.file.delete(save=False)
             resume.delete()
-            return Response({'error': code, 'detail': str(exc)[:300]}, status=code_status)
-        except Exception:
-            logger.exception("Resume ingestion crashed")
-            resume.file.delete(save=False)
-            resume.delete()
-            return Response({'error': 'ingestion_failed'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-        logger.info("Resume %s parsed (confidence %.2f)", resume.id, resume.parse_confidence)
-        return Response({**ResumeDetailSerializer(resume).data, 'duplicates': duplicates},
-                        status=status.HTTP_201_CREATED)
+        return Response(status=204)
 
 
-class ResumeDetailView(APIView):
-    authentication_classes = [ApiKeyAuthentication]
-    permission_classes = [IsIntegrator]
+class RecordingView(APIView):
+    """Audio with byte ranges, so players can seek."""
 
-    def get(self, request, resume_id):
-        qs = Resume.objects.filter(id=resume_id)
-        if isinstance(request.auth, Tenant):
-            qs = qs.filter(owner_id=request.auth.id)
-        resume = qs.first()
-        if resume is None:
-            return Response({'error': ERROR_MESSAGES['resume_not_found']}, status=status.HTTP_404_NOT_FOUND)
-        return Response(ResumeDetailSerializer(resume).data)
-
-
-class InterviewStartView(APIView):
-    """
-    Create an interview *and its proctoring session*.
-
-    The interview stays PENDING until the candidate has given consent and
-    started the proctoring session (`/api/proctor/sessions/<id>/start/`); only
-    then does it become IN_PROGRESS and the voice socket accepts connections.
-    Response carries the short-lived candidate credentials.
-    """
-    authentication_classes = [ApiKeyAuthentication]
-    permission_classes = [IsIntegrator]
-    throttle_classes = [InterviewRateThrottle]
-
-    @transaction.atomic
-    def post(self, request):
-        serializer = InterviewCreateSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        resume = Resume.objects.filter(id=serializer.validated_data['resume_id']).first()
-        if isinstance(request.auth, Tenant) and resume is not None and resume.owner_id != request.auth.id:
-            resume = None                                           # another tenant's resume: indistinguishable from absent
-        if resume is None:
-            return Response({'error': ERROR_MESSAGES['resume_not_found']}, status=status.HTTP_404_NOT_FOUND)
-        if Interview.objects.filter(resume=resume, status__in=[Interview.Status.PENDING,
-                                                               Interview.Status.IN_PROGRESS]).exists():
-            return Response({'error': 'An interview is already open for this resume'}, status=status.HTTP_409_CONFLICT)
-
-        interview = Interview.objects.create(
-            resume=resume, experience_level=serializer.validated_data['experience_level'],
-            status=Interview.Status.PENDING)
-        tenant = request.auth if isinstance(request.auth, Tenant) else None
-        try:
-            session = proctor_services.create_session(
-                interview=interview, tenant=tenant,
-                policy_name=serializer.validated_data.get('policy'),
-                overrides=serializer.validated_data.get('policy_overrides'),
-                accommodations=serializer.validated_data.get('accommodations', []),
-                external_ref=serializer.validated_data.get('external_ref', ''))
-        except proctor_services.ProctorError as exc:
-            transaction.set_rollback(True)
-            return Response({'error': exc.code, 'detail': str(exc)}, status=exc.http_status)
-        logger.info('Interview %s created with proctor session %s', interview.id, session.id)
-        body = InterviewSerializer(interview).data
-        return Response({**body, 'proctor_session_id': str(session.id),
-                         **proctor_services.issue_credentials(session),
-                         'voice_ws_path': f'/ws/interview/{interview.id}/'}, status=status.HTTP_201_CREATED)
+    def get(self, request, recording_id):
+        r = Recording.objects.filter(pk=recording_id, interview__tenant=request.tenant).first()
+        if r is None:
+            raise Http404
+        size, m = r.file.size, re.fullmatch(r'bytes=(\d*)-(\d*)', request.headers.get('Range', ''))
+        headers = {'Accept-Ranges': 'bytes', 'Cache-Control': 'private, no-store'}
+        if not m or not any(m.groups()):
+            return FileResponse(r.file.open('rb'), content_type='audio/ogg', headers=headers)
+        first, last = m.groups()
+        start = int(first) if first else max(0, size - int(last))
+        end = min(int(last), size - 1) if first and last else size - 1
+        if start > end:
+            return HttpResponse(status=416, headers={'Content-Range': f'bytes */{size}'})
+        end = min(end, start + 2 * 1024 * 1024 - 1)
+        with r.file.open('rb') as f:
+            f.seek(start)
+            body = f.read(end - start + 1)
+        return HttpResponse(body, status=206, content_type='audio/ogg', headers={**headers, 'Content-Range': f'bytes {start}-{end}/{size}'})
 
 
-class InterviewStatusView(APIView):
-    """Get interview status."""
-    
-    def get(self, request, interview_id):
-        """Retrieve interview status."""
-        try:
-            interview = Interview.objects.select_related('resume').get(id=interview_id)
-            serializer = InterviewSerializer(interview)
-            return Response(serializer.data)
-        except Interview.DoesNotExist:
-            logger.warning(f"Interview not found: {interview_id}")
-            return Response(
-                {'error': ERROR_MESSAGES['interview_not_found']},
-                status=status.HTTP_404_NOT_FOUND
-            )
-        except Exception as e:
-            logger.error(f"Error retrieving interview: {e}", exc_info=True)
-            return Response(
-                {'error': 'Failed to retrieve interview'},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
+class AnalyticsView(APIView):
+    """Aggregates for the last ``days`` (default 30), optionally for one job."""
+
+    def get(self, request):
+        days = serializers.IntegerField(min_value=1, max_value=365).run_validation(request.query_params.get('days', 30))
+        since = timezone.now() - timezone.timedelta(days=days)
+        inv, itv = (m.objects.filter(tenant=request.tenant, created_at__gte=since) for m in (Invite, Interview))
+        if job := request.query_params.get('job'):
+            job = serializers.UUIDField().run_validation(job)
+            inv, itv = inv.filter(job_id=job), itv.filter(job_id=job)
+        ended = itv.filter(status__in=Interview.ENDED)
+        latest = HumanReview.objects.filter(interview=OuterRef('pk')).order_by('-created_at')
+        decided = ended.annotate(d=Subquery(latest.values('decision')[:1]))
+        cards = Scorecard.objects.filter(interview__in=ended, status=Scorecard.Status.READY)
+        timed = ended.exclude(start_time=None).aggregate(s=Avg(F('end_time') - F('start_time')))['s']
+        return Response({
+            'days': days,
+            'funnel': {'invited': inv.count(), 'opened': inv.exclude(opened_at=None).count(),
+                       'started': itv.exclude(start_time=None).count(), 'completed': itv.filter(status=Interview.Status.COMPLETED).count(),
+                       'reviewed': ended.filter(Exists(latest)).count()},
+            'waiting_for_review': decided.filter(d=None).count(),
+            'decisions': {r['d']: r['n'] for r in decided.exclude(d=None).values('d').annotate(n=Count('pk')).order_by()},
+            'integrity': {r['proctor_session__verdict']: r['n'] for r in
+                          ended.values('proctor_session__verdict').annotate(n=Count('pk')).order_by()},
+            'average_minutes': round(timed.total_seconds() / 60, 1) if timed else None,
+            'candidate_rating': ended.aggregate(v=Avg('candidate_rating'), n=Count('candidate_rating')),
+            'per_day': [{'date': r['d'], 'interviews': r['n']} for r in
+                        ended.annotate(d=TruncDate('end_time')).values('d').annotate(n=Count('pk')).order_by('d')],
+            'scores': _histogram(cards),
+            'competencies': [{'name': r['competency'], 'average': round(r['a'], 2), 'n': r['n']} for r in
+                             CompetencyScore.objects.filter(scorecard__in=cards).exclude(score=None).values('competency')
+                             .annotate(a=Avg('score'), n=Count('pk')).order_by('-n', 'competency')[:12]],
+        })
 
 
-class InterviewEndView(APIView):
-    """End an interview."""
-    
-    @transaction.atomic
-    def post(self, request, interview_id):
-        """End an interview session."""
-        try:
-            interview = Interview.objects.select_for_update().get(id=interview_id)
-            
-            if interview.status != Interview.Status.IN_PROGRESS:
-                logger.warning(f"Cannot end interview with status: {interview.status}")
-                return Response(
-                    {'error': 'Interview is not in progress'},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-            
-            session = getattr(interview, 'proctor_session', None)
-            if session is not None:
-                proctor_services.complete_session(session.id)
-                interview.refresh_from_db()
-            else:
-                interview.end()
-            logger.info(f"Interview ended: {interview_id}")
-            
-            serializer = InterviewSerializer(interview)
-            return Response(serializer.data)
-            
-        except Interview.DoesNotExist:
-            logger.warning(f"Interview not found: {interview_id}")
-            return Response(
-                {'error': ERROR_MESSAGES['interview_not_found']},
-                status=status.HTTP_404_NOT_FOUND
-            )
-        except Exception as e:
-            logger.error(f"Failed to end interview: {e}", exc_info=True)
-            return Response(
-                {'error': 'Failed to end interview', 'detail': str(e)},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
+class FairnessView(APIView):
+    """Selection rates and impact ratios from candidates' voluntary answers."""
+    read_roles = (Role.OWNER, API)
+
+    def get(self, request):
+        days = serializers.IntegerField(min_value=30, max_value=1095).run_validation(request.query_params.get('days', 365))
+        job = request.query_params.get('job')
+        return Response({'days': days, **fairness_report.build(
+            request.tenant, timezone.now() - timezone.timedelta(days=days), serializers.UUIDField().run_validation(job) if job else None)})
 
 
-class InterviewEvaluateView(APIView):
-    """
-    Decision-support summary of the interview transcript (optional LLM, deterministic fallback).
-    Never a hire/reject verdict, and integrity data is not part of the input.
-    """
-    authentication_classes = [ApiKeyAuthentication]
-    permission_classes = [IsIntegrator]
-
-    def post(self, request, interview_id):
-        from llm import evaluation
-        interview = Interview.objects.select_related('resume', 'proctor_session').filter(id=interview_id).first()
-        session = getattr(interview, 'proctor_session', None) if interview else None
-        if interview is None or (isinstance(request.auth, Tenant) and (session is None or session.tenant_id != request.auth.id)):
-            return Response({'error': ERROR_MESSAGES['interview_not_found']}, status=status.HTTP_404_NOT_FOUND)
-        if interview.status == Interview.Status.PENDING:
-            return Response({'error': 'interview_not_started'}, status=status.HTTP_409_CONFLICT)
-        topics = [t.get('topic') for t in (interview.resume.probe_plan or {}).get('topics', []) if t.get('topic')] \
-            or list(interview.resume.skills or [])[:8]
-        result = evaluation.evaluate((interview.session_data or {}).get('transcript', []), topics, interview.experience_level)
-        interview.evaluation = result
-        interview.save(update_fields=['evaluation', 'updated_at'])
-        return Response(result)
+def _histogram(cards) -> list[dict]:
+    bins = [0] * 4                       # 1-2, 2-3, 3-4, 4-5
+    for v in cards.exclude(overall=None).values_list('overall', flat=True):
+        bins[min(3, int(v) - 1)] += 1
+    return [{'range': f'{i + 1}-{i + 2}', 'n': n} for i, n in enumerate(bins)]

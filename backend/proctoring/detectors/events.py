@@ -6,9 +6,9 @@ from collections import deque
 
 import numpy as np
 
-from ..framework.detector import Event, EventDetector, FrameContext, FrameDetector, register
-from ..framework.types import Category, Severity, Signal, Source
-from ..framework.util import clamp01
+from ..framework.detector_base import Event, EventDetector, FrameContext, FrameDetector, register
+from ..framework.signal_types import Category, Severity, Signal, Source
+from ..framework.detector_helpers import clamp01
 
 # Strong: software cameras whose only purpose is to inject video.
 VIRTUAL_CAM_STRONG = re.compile(
@@ -174,6 +174,64 @@ class ClientIntegrityDetector(EventDetector):
             self._silent_reported = True
             return [_sig('client_silent', Category.TAMPERING, Severity.MEDIUM, 0.7, now,
                          {'silent_s': round(now - self._last_seen, 1)}, source=Source.SYSTEM)]
+        return []
+
+
+@register
+class VideoPresenceDetector(EventDetector):
+    """The browser is alive but no usable camera frames arrive (camera off, frames withheld, analysis failing)."""
+    name = 'video_presence'
+    emits = ('video_missing',)
+    handles = frozenset({'__none__'})
+
+    def __init__(self, config=None):
+        super().__init__(config)
+        self.max_gap_s = self.config.get('max_gap_s', 12.0)
+        self._last: float | None = None
+
+    def reset(self):
+        self._last = None
+
+    def on_activity(self, ts, kind, origin):
+        if kind == 'frame':
+            self._last = ts
+
+    def process(self, e: Event):
+        return []
+
+    def tick(self, now):
+        if self._last is None:
+            self._last = now                    # the first tick starts the clock
+        gap = now - self._last
+        if gap < self.max_gap_s:
+            return []
+        return [_sig('video_missing', Category.TAMPERING, Severity.HIGH, 0.7 + 0.25 * min(1.0, gap / 60), now,
+                     {'gap_s': round(gap, 1)}, source=Source.SYSTEM)]
+
+
+@register
+class ScreenShareDetector(EventDetector):
+    """Screen sharing stopped, or only a window or tab is shared. Active when the policy requires sharing."""
+    name = 'screen_share'
+    emits = ('screen_share_stopped', 'screen_share_partial')
+    handles = frozenset({'screen'})
+
+    def __init__(self, config=None):
+        super().__init__(config)
+        self._sharing: bool | None = None       # None until the client reports for the first time
+
+    def process(self, e: Event):
+        state, surface = e.data.get('state'), str(e.data.get('surface', ''))[:20]
+        was, self._sharing = self._sharing, state == 'sharing'
+        if state == 'stopped' and was:
+            return [_sig('screen_share_stopped', Category.DEVICE, Severity.HIGH, 0.9, e.ts, {}, True)]
+        if state == 'sharing' and surface and surface != 'monitor':
+            return [_sig('screen_share_partial', Category.DEVICE, Severity.MEDIUM, 0.8, e.ts, {'surface': surface}, True)]
+        return []
+
+    def tick(self, now):
+        if self.config.get('required') and self._sharing is False:
+            return [_sig('screen_share_stopped', Category.DEVICE, Severity.HIGH, 0.9, now, {'ongoing': True})]
         return []
 
 

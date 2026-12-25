@@ -13,10 +13,10 @@ import json
 from dataclasses import dataclass, field, replace
 from typing import Any, Mapping
 
-from .types import Action, Category, Severity
+from .signal_types import Action, Category, Severity
 
 
-POLICY_VERSION = '2026.10.1'
+POLICY_VERSION = '2026.12.2'
 
 
 @dataclass(frozen=True)
@@ -39,6 +39,8 @@ _H_ATTENTION = 'Please keep your attention on the interview screen.'
 _H_ENV = 'Please remove other devices and reference materials from view.'
 _H_DEVICE = 'Please stay in the interview window and avoid switching applications.'
 _H_FEED = 'We could not verify your camera feed. Please use a standard, unmodified camera.'
+_H_SCREEN = 'Please share your entire screen for the whole interview.'
+_H_SIDE = 'Please check that your phone is still filming your desk.'
 _H_VIDEO = 'Please improve your lighting and camera position.'
 
 
@@ -80,7 +82,10 @@ BASE_RULES: dict[str, Rule] = {
     'virtual_camera':      _r(C.TAMPERING, S.HIGH, 35, cooldown_s=300, min_confidence=0.6,
                               strike=True, action=A.FLAG, hint=_H_FEED),
     'camera_changed':      _r(C.TAMPERING, S.MEDIUM, 12, cooldown_s=60, hint=_H_FEED),
+    # a weak classifier: low weight, seldom counted again, a person decides
+    'spoof_suspected':     _r(C.TAMPERING, S.HIGH, 20, cooldown_s=600, min_confidence=0.6, action=A.FLAG, hint=_H_FEED),
     'client_integrity':    _r(C.TAMPERING, S.HIGH, 25, cooldown_s=60, min_confidence=0.6, action=A.FLAG),
+    'video_missing':       _r(C.TAMPERING, S.HIGH, 22, cooldown_s=30, strike=True, hint=_H_FEED),
     'client_silent':       _r(C.TAMPERING, S.MEDIUM, 12, cooldown_s=60, hint=_H_DEVICE),
     # ---- device / browser telemetry --------------------------------------
     'tab_hidden':          _r(C.DEVICE, S.MEDIUM, 14, cooldown_s=10, strike=True, hint=_H_DEVICE),
@@ -94,11 +99,15 @@ BASE_RULES: dict[str, Rule] = {
     'remote_access_suspected': _r(C.DEVICE, S.HIGH, 24, cooldown_s=300, min_confidence=0.6,
                                   action=A.FLAG, hint=_H_DEVICE),
     'blocked_shortcut':    _r(C.DEVICE, S.LOW, 4, cooldown_s=10, hint=_H_DEVICE),
+    'screen_share_stopped': _r(C.DEVICE, S.HIGH, 20, cooldown_s=30, strike=True, hint=_H_SCREEN),
+    'screen_share_partial': _r(C.DEVICE, S.MEDIUM, 10, cooldown_s=60, hint=_H_SCREEN),
+    'side_camera_missing': _r(C.DEVICE, S.MEDIUM, 8, cooldown_s=60, hint=_H_SIDE),
     'device_changed':      _r(C.DEVICE, S.MEDIUM, 15, cooldown_s=300, hint=_H_DEVICE),
     'concurrent_session':  _r(C.DEVICE, S.HIGH, 30, cooldown_s=120, action=A.FLAG),
     # ---- behaviour --------------------------------------------------------
     'av_desync':           _r(C.BEHAVIOR, S.HIGH, 24, cooldown_s=60, min_confidence=0.65,
                               action=A.FLAG, hint=_H_FEED),
+    'second_voice':        _r(C.BEHAVIOR, S.HIGH, 18, cooldown_s=180, min_confidence=0.6, action=A.FLAG, hint=_H_PRESENCE),
     'latency_signature':   _r(C.BEHAVIOR, S.MEDIUM, 14, cooldown_s=180, min_confidence=0.6),
     # ---- connectivity -----------------------------------------------------
     'disconnected':        _r(C.CONNECTIVITY, S.LOW, 4, cooldown_s=30, min_confidence=0.0),
@@ -113,9 +122,10 @@ DEFAULT_CATEGORY_CAPS: dict[str, float] = {
 
 FRAME_DETECTORS = (
     'video_quality', 'face_presence', 'gaze', 'head_pose', 'reading_pattern', 'periodic_glance',
-    'objects', 'identity', 'feed_integrity',
+    'objects', 'identity', 'liveness', 'feed_integrity',
 )
-EVENT_DETECTORS = ('browser_telemetry', 'client_integrity', 'av_sync', 'response_latency', 'connectivity')
+EVENT_DETECTORS = ('browser_telemetry', 'video_presence', 'screen_share', 'client_integrity', 'av_sync', 'second_voice',
+                   'response_latency', 'connectivity')
 
 #: accommodation -> detectors / rule kinds it switches off
 ACCOMMODATIONS: dict[str, dict[str, tuple[str, ...]]] = {
@@ -133,7 +143,7 @@ ACCOMMODATIONS: dict[str, dict[str, tuple[str, ...]]] = {
                                   'reference_material')},
     # bathroom breaks, caregivers in the room
     'shared_space': {'detectors': (),
-                     'kinds': ('additional_person', 'face_missing', 'face_out_of_frame')},
+                     'kinds': ('additional_person', 'face_missing', 'face_out_of_frame', 'second_voice')},
 }
 
 
@@ -162,11 +172,20 @@ class Policy:
     evidence_min_interval_s: float = 10.0
     frame_rate_hz: float = 2.0            # target analysis rate (client is told this)
     require_identity_reference: bool = False
+    require_screen_share: bool = False
+    require_id: bool = False
+    require_side_camera: bool = False
+    min_video_coverage: float = 0.6       # below this a clean session is routed to a person
+    allow_degraded_video: bool = False    # start even if this server cannot analyse video
     detectors: tuple[str, ...] = FRAME_DETECTORS + EVENT_DETECTORS
     detector_config: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     accommodations: tuple[str, ...] = ()
 
     # -- helpers -----------------------------------------------------------
+    @property
+    def wants_video(self) -> bool:
+        return 'face_presence' in self.detectors
+
     def rule(self, kind: str) -> Rule | None:
         return self.rules.get(kind)
 
@@ -177,7 +196,8 @@ class Policy:
         allowed = {'warn_at', 'flag_at', 'terminate_at', 'review_at', 'fail_at', 'max_strikes',
                    'strikes_terminate', 'grace_period_s', 'calibration_s', 'heartbeat_timeout_s',
                    'disconnect_grace_s', 'max_reconnects', 'frame_rate_hz', 'half_life_s',
-                   'require_identity_reference', 'max_evidence_per_session'}
+                   'require_identity_reference', 'require_screen_share', 'require_id', 'require_side_camera', 'min_video_coverage',
+                   'allow_degraded_video', 'max_evidence_per_session'}
         kwargs = {k: v for k, v in overrides.items() if k in allowed}
         pol = replace(self, **kwargs)
         if 'detector_config' in overrides:
@@ -221,6 +241,9 @@ class Policy:
             'heartbeat_timeout_s': self.heartbeat_timeout_s, 'disconnect_grace_s': self.disconnect_grace_s,
             'max_reconnects': self.max_reconnects, 'frame_rate_hz': self.frame_rate_hz,
             'require_identity_reference': self.require_identity_reference,
+            'require_screen_share': self.require_screen_share, 'require_id': self.require_id,
+            'require_side_camera': self.require_side_camera, 'min_video_coverage': self.min_video_coverage,
+            'allow_degraded_video': self.allow_degraded_video,
             'detectors': list(self.detectors),
             'detector_config': {k: dict(v) for k, v in self.detector_config.items()},
             'accommodations': list(self.accommodations),

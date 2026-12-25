@@ -1,11 +1,12 @@
 """
-Optional LLM layer (text only).
+Typed text generation (Pydantic AI): rubric drafting, transcript scoring, resume gap filling.
 
-* Off unless a provider is configured: ``ANTHROPIC_API_KEY`` | ``OPENAI_API_KEY`` | ``OLLAMA_MODEL``/``OLLAMA_HOST``
-  (or an explicit ``LLM_PROVIDER``). ``LLM_ENABLED=false`` is a kill switch.
-* **Never part of proctoring.** Video, audio-visual and integrity decisions are made by deterministic classical
-  code; ``proctoring`` must not import this package (enforced by a test).
-* Everything sent is redacted of direct identifiers, wrapped as data, and every response is parsed, validated and
-  clipped. Callers always have a deterministic fallback.
+* **Never part of proctoring.** Video and integrity decisions are made by deterministic code, and no integrity data is
+  ever sent to a model.
+* Candidate text is redacted of direct identifiers and wrapped as data. Output is validated against a schema.
+* There is no stand-in output: when the model is unavailable the feature reports that.
 """
-from .client import LLMClient, LLMError, LLMUnavailable, get_client  # noqa: F401
+
+
+class LLMUnavailable(RuntimeError):
+    """No usable model is configured, or it could not produce a valid answer."""
