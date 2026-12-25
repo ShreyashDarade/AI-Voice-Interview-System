@@ -42,6 +42,7 @@ export function Room({ token, cred, devices, info, onEnd }: Props) {
     const c = new Connection(cred, devices.stream, {
       connection: (s) => setState(s === 'open' ? 'live' : 'reconnecting'),
       ended: (how, message) => end.current(how, message),
+      sound: (mic, speaker) => setLevels({ mic, speaker }),
       message: (m) => {
         if (m.type === 'ready' && m.started_at && m.server_time) {
           setClock({ startedAt: Date.parse(m.started_at), minutes: m.duration_minutes ?? 30, skew: Date.parse(m.server_time) - Date.now() })
@@ -62,8 +63,7 @@ export function Room({ token, cred, devices, info, onEnd }: Props) {
     link.current = c
     let gone = false
     void c.openInterview(devices.ctx).then(() => {
-      if (gone || !c.microphone || !c.speaker) return
-      setLevels({ mic: c.microphone.level, speaker: c.speaker.level })
+      if (gone) return
       if (devices.screen) c.shareScreen(devices.screen)
     })
     const warn = (e: BeforeUnloadEvent) => e.preventDefault()

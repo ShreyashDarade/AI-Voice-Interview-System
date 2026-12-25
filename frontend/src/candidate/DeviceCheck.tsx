@@ -51,11 +51,18 @@ export function DeviceCheck({ token, cred, needScreen, needPhone, startsAt, serv
     link.current = c
     c.openCheck()
 
-    const ctx = new AudioContext()
-    void ctx.resume()
-    const a = ctx.createAnalyser()
-    a.fftSize = 512
-    ctx.createMediaStreamSource(stream).connect(a)
+    let ctx: AudioContext, a: AnalyserNode
+    const hear = () => {
+      ctx = new AudioContext()
+      // the sound device can fail for a moment, for example when headphones are connected; without this the page would never hear anything again
+      ctx.addEventListener('error', () => { void ctx.close().catch(() => undefined); again = setTimeout(hear, 400) })
+      void ctx.resume()
+      a = ctx.createAnalyser()
+      a.fftSize = 512
+      ctx.createMediaStreamSource(stream).connect(a)
+    }
+    let again: ReturnType<typeof setTimeout> | undefined
+    hear()
     const scratch = new Float32Array(512)
     let loud = 0
     const id = setInterval(() => {
@@ -66,7 +73,8 @@ export function DeviceCheck({ token, cred, needScreen, needPhone, startsAt, serv
     }, 60)
     return () => {
       clearInterval(id)
-      void ctx.close()
+      clearTimeout(again)
+      void ctx.close().catch(() => undefined)
       void c.close()
       if (!kept.current) stream.getTracks().forEach((t) => t.stop())
     }

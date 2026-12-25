@@ -35,6 +35,8 @@ export interface Handlers {
   message: (m: Message) => void
   connection: (state: 'open' | 'reconnecting') => void
   ended: (how: Ending, message?: string) => void
+  /** The sound is ready, or ready again after the sound device had failed. */
+  sound?: (mic: AnalyserNode, speaker: AnalyserNode) => void
 }
 
 const TAG_AUDIO = 1, TAG_CAMERA = 2, TAG_SCREEN = 3
@@ -70,12 +72,8 @@ export class Connection {
   async openInterview(ctx: AudioContext) {
     const sign = await signer(this.cred.telemetry_key)
     if (this.closed) return                     // left before the browser was ready
-    this.speaker = new Speaker(ctx)
-    this.microphone = new Microphone(ctx, this.camera)
-    this.cleanups.push(() => { this.speaker?.close(); this.microphone?.stop() })
-    await this.speaker.start()
-    const echo = new EchoGate(this.speaker)
-    await this.microphone.start((pcm) => this.sendBinary(TAG_AUDIO, echo.isEcho(pcm) ? new ArrayBuffer(pcm.byteLength) : pcm))
+    this.cleanups.push(() => this.silence())
+    await this.openSound(ctx)
     if (this.closed) return
     this.connect(this.cred.voice_ws_path)
     this.startFrames()
@@ -87,6 +85,31 @@ export class Connection {
     }
     this.cleanups.push(watchBrowser((kind, data) => this.report(kind, data)))
     this.every(1000, () => void this.flush(sign))
+  }
+
+  private async openSound(ctx: AudioContext) {
+    const speaker = new Speaker(ctx), microphone = new Microphone(ctx, this.camera), echo = new EchoGate(speaker)
+    this.speaker = speaker
+    this.microphone = microphone
+    // The sound device can fail for a moment, for example when headphones are connected. Then both start again on a new one.
+    ctx.addEventListener('error', () => {
+      if (this.closed || this.speaker !== speaker) return
+      this.silence()
+      setTimeout(() => { if (!this.closed) void this.openSound(new AudioContext()).catch(() => undefined) }, 400)
+    })
+    void ctx.resume()
+    await speaker.start()
+    await microphone.start((pcm) => this.sendBinary(TAG_AUDIO, echo.isEcho(pcm) ? new ArrayBuffer(pcm.byteLength) : pcm))
+    if (this.closed) return this.silence()
+    this.on.sound?.(microphone.level, speaker.level)
+  }
+
+  private silence() {
+    this.speaker?.close()
+    this.microphone?.stop()
+    const ctx = this.speaker?.level.context as AudioContext | undefined
+    if (ctx && ctx.state !== 'closed') void ctx.close().catch(() => undefined)
+    this.speaker = this.microphone = null
   }
 
   shareScreen(stream: MediaStream) {
