@@ -43,3 +43,10 @@ def idempotent(view):
             row.save(update_fields=['status', 'body'])
             return response
     return answer
+
+
+def forget(tenant_id, *ids) -> None:
+    """Answers about something that was erased: sending the request again must not bring back a name or a link."""
+    for row in IdempotentRequest.objects.filter(tenant=tenant_id).iterator():
+        if row.body and any(str(i) in decrypt(row.body, tenant_id, PURPOSE) for i in ids):
+            row.delete()

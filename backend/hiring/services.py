@@ -13,7 +13,7 @@ from django.utils import timezone
 
 from accounts import usage_services
 from accounts.encryption import encrypt
-from accounts.models import IdempotentRequest
+from api.idempotency import forget
 from core.models import Interview, Resume
 from llm.model_factory import ModelFactory
 from proctoring import services as proctor
@@ -352,7 +352,7 @@ def erase_interview(interview: Interview) -> None:
         raise HiringError('interview_active', 'End the interview first.')
     practice = (interview.plan or {}).get('practice')
     _remember_erasure(Invite.objects.filter(interview=interview))
-    IdempotentRequest.objects.filter(tenant=interview.tenant_id).delete()          # a repeated request must not bring back a name or a link
+    forget(interview.tenant_id, interview.pk, *Invite.objects.filter(interview=interview).values_list('pk', flat=True))
     Invite.objects.filter(interview=interview).delete()
     proctor.delete_session_data(session)
     drop_resume(resume)
@@ -367,7 +367,7 @@ def erase_invite(inv: Invite) -> None:
         raise HiringError('already_started', 'This candidate has an interview. Erase that instead.')
     resume = inv.resume
     _remember_erasure([inv.pk])
-    IdempotentRequest.objects.filter(tenant=inv.tenant_id).delete()
+    forget(inv.tenant_id, inv.pk)
     inv.delete()
     drop_resume(resume)
 

@@ -109,10 +109,14 @@ def run_candidate_import(link_id: str) -> dict | None:
                 skip(person, 'no usable e-mail address')
                 continue
             try:
-                invite, _ = hiring.create_invite(
-                    link.job, name=hiring.one_line(person.name) or person.email.split('@')[0][:80], email=person.email, days=link.invite_days,
-                    user=link.imported_by, external_ref=f'{link.connection.provider}:{person.application_id}'[:128],
-                    send_email=link.send_email)
+                with transaction.atomic():
+                    invite, _ = hiring.create_invite(
+                        link.job, name=hiring.one_line(person.name) or person.email.split('@')[0][:80], email=person.email, days=link.invite_days,
+                        user=link.imported_by, external_ref=f'{link.connection.provider}:{person.application_id}'[:128],
+                        send_email=link.send_email)
+                    if summary['emails_queued'] and invite.email_status != 'queued':
+                        # nobody sees the link here, so without a letter this person would count as invited and never hear of it
+                        raise hiring.HiringError('too_many_letters', 'no more letters can be sent today; import again tomorrow')
             except hiring.HiringError as exc:
                 skip(person, str(exc))
                 continue
