@@ -1,11 +1,23 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
-/** On the blue band the pointer writes: a pen stroke follows it and dries out behind. */
+/** On the blue band the pointer writes: a pen stroke follows it and dries out behind. Nothing is mounted until it does. */
 export function InkTrail() {
+  const mark = useRef<HTMLSpanElement>(null)
+  const [on, setOn] = useState(false)
+  useEffect(() => {
+    const host = mark.current?.parentElement
+    if (!host || !matchMedia('(hover: hover)').matches || matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    const start = () => setOn(true)
+    host.addEventListener('pointerenter', start, { once: true })
+    return () => host.removeEventListener('pointerenter', start)
+  }, [])
+  return on ? <Pen /> : <span ref={mark} hidden />
+}
+
+function Pen() {
   const ref = useRef<HTMLCanvasElement>(null)
   useEffect(() => {
     const canvas = ref.current!, host = canvas.parentElement!
-    if (!matchMedia('(hover: hover)').matches || matchMedia('(prefers-reduced-motion: reduce)').matches) return
     const c = canvas.getContext('2d')!
     let points: { x: number; y: number; t: number; w: number }[] = []
     let raf = 0

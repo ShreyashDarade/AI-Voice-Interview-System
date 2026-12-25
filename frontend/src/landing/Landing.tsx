@@ -4,13 +4,14 @@ import { Link } from 'react-router'
 import type { Competency, CompetencyScore, Recording, Turn } from '../lib/types'
 import '../pages/app.css'
 import { PlayerBar, ScoreRows, Transcript, usePlayer } from '../pages/ReviewSheet'
-import { btn, Mark, Score, Tag, useTitle } from '../ui'
+import { btn, Button, Mark, Score, Tag, useTitle } from '../ui'
 import { Conversation } from './Conversation'
 import { InkTrail } from './InkTrail'
 import './landing.css'
 
 /** One interview held with this product, exported with `manage.py export_interview`. */
 interface Recorded { job: string; summary: string; scores: CompetencyScore[]; turns: Turn[]; recordings: Recording[]; peaks: [number, number][]; competencies: Competency[] }
+const FIRST_TURNS = 4
 const NO_TURNS: Turn[] = []
 const NO_RECORDINGS: Recording[] = []
 const source = (r: Recording) => `/interview/${r.id}.ogg`
@@ -20,6 +21,7 @@ const CHECKS: [string, string][] = [
   ['Attention', 'Long looks away, measured against how that person normally sits.'],
   ['Surroundings', 'Phones, books and other screens in the picture.'],
   ['Picture', 'Frozen, looped or virtual cameras, and voices without lip movement.'],
+  ['Voice', 'A second person answering in place of the candidate.'],
   ['Browser', 'Switched tabs, pasted text and second displays.'],
 ]
 
@@ -30,9 +32,11 @@ export default function Landing() {
   const [focus, setFocus] = useState<number | null>(null)
   const [lit, setLit] = useState<number | null>(null)
   const [mine, setMine] = useState<Record<string, number>>({})
+  const [all, setAll] = useState(false)
   const turns = data?.turns ?? NO_TURNS
   const hear = (seq: number) => {
     const t = turns.find((x) => x.seq === seq)
+    setAll(true)
     setFocus(seq)
     if (t) player.seek(t.offset_ms)
   }
@@ -66,13 +70,14 @@ export default function Landing() {
         <section id="listen" className="wrap listen">
           <div className="split-head"><h2>A recorded interview, word by word</h2><p className="muted">This conversation was held with the product for the job “{data?.job}”. The interviewer is the real one. The candidate is a synthesized voice.</p></div>
           <PlayerBar player={player} turns={turns} lit={lit} onLight={setLit} />
-          <Transcript turns={turns} player={player} focus={focus} lit={lit} onLight={setLit} />
+          <Transcript turns={all || player.playing ? turns : turns.slice(0, FIRST_TURNS)} player={player} focus={focus} lit={lit} onLight={setLit} />
+          {!all && !player.playing && turns.length > FIRST_TURNS && <div><Button onClick={() => setAll(true)}>Show the whole conversation</Button></div>}
         </section>
 
         <section id="scores" className="ink-band"><InkTrail />
           <div className="wrap ink-grid">
             <div className="stack">
-              <h2>The AI drafts scores in pencil. You write in ink.</h2>
+              <h2>Scorecards drafted in pencil, decided in ink</h2>
               <p>Every drafted score quotes the candidate, and every quote is looked up in the transcript before you see it. Press a quote to hear it. Set your own score and it replaces the draft.</p>
               <div className="overall"><Score value={overall} large inked={decided} /><p>{decided ? 'Your scores are in. The overall mark is yours now.' : 'Still a draft. Try setting a score yourself.'}</p></div>
             </div>
@@ -91,8 +96,9 @@ export default function Landing() {
         <section id="setup" className="wrap setup">
           <h2>Runs on your server, with the models you choose</h2>
           <div className="setup-grid">
-            <div><h3>Bring your own keys</h3><p>Paste a Google, OpenAI or Anthropic key and pick from the models it can use, for scoring and for drafting.</p></div>
-            <div><h3>Connect your hiring system</h3><p>A documented API creates interviews and returns results. Signed webhooks tell you when one is finished or scored.</p></div>
+            <div><h3>Bring your own keys</h3><p>Google, OpenAI, Anthropic and five more. Your key is tried on every model, only the ones that work are listed, and one switch moves everything to another provider.</p></div>
+            <div><h3>Watch candidates write code</h3><p>The interviewer opens a Python or JavaScript exercise, stays quiet while they work, and then asks about the solution.</p></div>
+            <div><h3>Connect your hiring system</h3><p>Import candidates from Greenhouse, Lever or Ashby and send the result back. Anything else connects through the API and signed webhooks.</p></div>
             <div><h3>Delete on schedule</h3><p>Pictures go after 30 days and interviews after 90, or on the days you set. One button erases a candidate at once.</p></div>
           </div>
           <div className="close"><p>Write one job description and invite your first candidate today.</p><Link className={btn('ink', 'l')} to="/signup">Create an account</Link></div>
