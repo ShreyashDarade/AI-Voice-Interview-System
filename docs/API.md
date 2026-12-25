@@ -29,7 +29,7 @@ key with a different request is answered with 422 `key_reused`.
 `PATCH /api/jobs/<id>/` may carry the `updated_at` you have read. When somebody else saved in between, the answer is 409 `changed_meanwhile`.
 
 An invite's `begun` is false until the interview really starts. Until then it can be renewed, moved and revoked, also after the candidate agreed.
-`email_status` is `queued`, `sent`, `failed`, or empty when no letter was asked for.
+`email_status` is `queued`, `sent`, `failed`, or empty when no letter goes out (none was asked for, or enough were sent already).
 
 `DELETE /api/interviews/<id>/erase/`, `DELETE /api/invites/<id>/` (never started), `DELETE /api/resumes/<id>/` (never used) and `DELETE /api/candidates/profile/?email=` (one person, everywhere) erase for good.
 Ending an interview (`POST /api/interviews/<id>/end/`) keeps the verdict that was reached until then; it never becomes `fail` because you ended it.

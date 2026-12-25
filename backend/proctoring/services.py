@@ -323,11 +323,15 @@ def _resume(s: ProctorSession) -> float:
     if s.state != ProctorSession.State.PAUSED or not s.disconnected_at:
         return 0.0
     gap = (timezone.now() - s.disconnected_at).total_seconds()
+    # Only what was our fault is forgiven. Somebody who left by themselves, and then found no place, is still counted for the time before that.
+    own = min(gap, max(0.0, (s.hold_since - s.disconnected_at).total_seconds())) if s.hold_since else gap
+    if s.hold_since and own <= 10:
+        own = 0.0                                  # the connection broke and the next one was turned away: one event, and ours
     ours = _release_hold(s)
-    s.reconnect_count += not ours
+    s.reconnect_count += bool(own) or not ours
     s.state, s.disconnected_at, s.grace_until = ProctorSession.State.ACTIVE, None, None
     append_event(s, kind='connection_restored', details={'gap_s': round(gap, 1), 'reconnects': s.reconnect_count, **({'platform_fault_s': ours} if ours else {})})
-    return 0.0 if ours else gap                     # what was our fault is not held against anybody
+    return own
 
 
 def _release_hold(s: ProctorSession) -> int:
@@ -339,10 +343,14 @@ def _release_hold(s: ProctorSession) -> int:
 
 
 @transaction.atomic
-def hold(session_id) -> None:
-    """The interview cannot go on because of us: every place is taken, or the interviewer does not answer. It waits, and the time is given back."""
+def hold(session_id, *, turned_away: bool = False) -> None:
+    """The interview cannot go on because of us: every place is taken, or the interviewer does not answer. It waits, and the time is given back.
+
+    ``turned_away``: a connection was refused. While another one is running the interview, nothing is being lost."""
     s = _lock(session_id)
     if s.is_terminal or not s.started_at or s.held_s >= MAX_HOLD_S:
+        return
+    if turned_away and s.owner_conn and s.state == ProctorSession.State.ACTIVE:
         return
     now = timezone.now()
     s.hold_since = s.hold_since or now
@@ -389,6 +397,8 @@ def heartbeat(session_id, conn_id: str, *, ip: str | None, user_agent: str = '')
     if ip:
         s.last_ip = ip
     _resume(s)
+    if s.hold_since and (timezone.now() - s.hold_since).total_seconds() > 20:
+        s.hold_since = s.grace_until = None        # the interview is running, so nothing was lost and nothing is given back
     s.last_heartbeat = timezone.now()
     s.save()
     return SocketStatus('ok', s, issues)
@@ -496,10 +506,11 @@ def terminate_session(session_id, reason: str, *, by: str = 'integrator') -> Pro
 def expire_stale(now: datetime | None = None) -> dict:
     """Pause sessions whose browser went silent, then expire the ones that never came back."""
     now = now or timezone.now()
-    stats = {'paused': 0, 'expired': 0}
+    stats = {'paused': 0, 'expired': 0, 'overdue': 0}
     State, waited = ProctorSession.State, now - timedelta(seconds=5)
     for what, step, rows in (('paused', _pause_if_silent, ProctorSession.objects.filter(state=State.ACTIVE, last_heartbeat__lt=waited)),
-                             ('expired', _expire_if_gone, ProctorSession.objects.filter(state=State.PAUSED, disconnected_at__lt=waited))):
+                             ('expired', _expire_if_gone, ProctorSession.objects.filter(state=State.PAUSED, disconnected_at__lt=waited)),
+                             ('overdue', _end_if_overdue, ProctorSession.objects.filter(state=State.ACTIVE, started_at__lt=now - timedelta(minutes=30)))):
         for sid in rows.values_list('id', flat=True):
             try:
                 with transaction.atomic():
@@ -507,6 +518,17 @@ def expire_stale(now: datetime | None = None) -> dict:
             except Exception:                      # noqa: BLE001 - one broken session must not keep all the others open
                 logger.exception('session %s could not be checked', sid)
     return stats
+
+
+def _end_if_overdue(s: ProctorSession, now: datetime) -> bool:
+    """The interview's own connection keeps the time. This is for a session that is kept open in any other way: it would hold a place, and minutes of the daily limit."""
+    if s.state != ProctorSession.State.ACTIVE or not s.started_at:
+        return False
+    limit = timedelta(minutes=s.interview.duration_minutes + settings.INTERVIEW_HARD_LIMIT_EXTRA_MINUTES + 15, seconds=s.held_s)
+    if now - s.started_at <= limit:
+        return False
+    complete_session(s.pk, 'time_limit')
+    return True
 
 
 def _pause_if_silent(s: ProctorSession, now: datetime) -> bool:

@@ -20,3 +20,5 @@ databaseChangeLog:
   - include: {file: 017-seen-seconds.sql, relativeToChangelogFile: true}
   - include: {file: 018-security-review.sql, relativeToChangelogFile: true}
   - include: {file: 019-second-review.sql, relativeToChangelogFile: true}
+  - include: {file: 020-defaults-for-old-code.sql, relativeToChangelogFile: true}
+  - include: {file: 021-letter-counters.sql, relativeToChangelogFile: true}

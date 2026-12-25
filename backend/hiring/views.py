@@ -185,9 +185,9 @@ class InviteViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Des
         ser = InviteTimeSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         d = ser.validated_data
-        inv = services.reschedule(self.get_object(), starts_at=d['starts_at'], late_minutes=d['late_minutes'], timezone_name=d['timezone'], days=d['expires_in_days'])
+        inv, told = services.reschedule(self.get_object(), starts_at=d['starts_at'], late_minutes=d['late_minutes'], timezone_name=d['timezone'], days=d['expires_in_days'])
         audit(request, 'invite.rescheduled', inv, starts_at=inv.starts_at and inv.starts_at.isoformat())
-        return Response(InviteSerializer(inv).data)
+        return Response({**InviteSerializer(inv).data, 'candidate_told': told})
 
     @action(detail=True, methods=['post'])
     def revoke(self, request, pk=None):

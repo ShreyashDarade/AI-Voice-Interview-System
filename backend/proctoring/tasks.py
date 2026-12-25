@@ -30,7 +30,7 @@ def sweep_sessions(timestamp: int):
     """Pause silent sessions and expire abandoned ones."""
     stats = services.expire_stale()
     if any(stats.values()):
-        logger.info('sweep paused=%(paused)s expired=%(expired)s', stats)
+        logger.info('sweep paused=%(paused)s expired=%(expired)s overdue=%(overdue)s', stats)
 
 
 @app.periodic(cron='* * * * *')
@@ -56,5 +56,6 @@ def purge(timestamp: int):
         # yesterday's answers to repeated requests, counters that have run out, and jobs that have ended (their arguments can name people)
         c.execute("DELETE FROM accounts_idempotentrequest WHERE created_at < now() - interval '1 day'")
         c.execute('DELETE FROM django_cache WHERE expires < now()')
+        c.execute("DELETE FROM hiring_lettercount WHERE day < current_date - 2")
         c.execute("DELETE FROM procrastinate_jobs WHERE status IN ('succeeded', 'failed', 'cancelled', 'aborted') AND coalesce(scheduled_at, now() - interval '8 days') < now() "
                   "AND id IN (SELECT job_id FROM procrastinate_events GROUP BY job_id HAVING max(at) < now() - interval '7 days')")

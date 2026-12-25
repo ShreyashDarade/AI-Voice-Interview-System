@@ -13,6 +13,7 @@ from django.utils import timezone
 
 from accounts import usage_services
 from accounts.encryption import encrypt
+from accounts.models import IdempotentRequest
 from core.models import Interview, Resume
 from llm.model_factory import ModelFactory
 from proctoring import services as proctor
@@ -90,7 +91,7 @@ def create_invite(job: Job, *, name: str, email: str, days: int, user=None, lang
                                 token_hash=hash_token(token), starts_at=starts_at, late_minutes=late_minutes, timezone=timezone_name,
                                 expires_at=schedule.closes(starts_at, late_minutes) if starts_at else timezone.now() + timedelta(days=days))
     if send_email:
-        _email(inv, token)
+        _try_email(inv, token)
     return inv, invite_url(token)
 
 
@@ -111,17 +112,13 @@ def renew_invite(inv: Invite, days: int | None, send_email: bool = True) -> str:
     inv.status = Invite.Status.CREATED
     inv.save(update_fields=['token_hash', 'resume_uploads', 'expires_at', 'status'])
     if send_email:
-        try:
-            _email(inv, token)
-        except HiringError:                        # enough letters: the link itself is still handed out, to be sent by hand
-            inv.email_status = ''
-            inv.save(update_fields=['email_status'])
+        _try_email(inv, token)
     return invite_url(token)
 
 
 @transaction.atomic
-def reschedule(inv: Invite, *, starts_at, late_minutes: int, timezone_name: str, days: int) -> Invite:
-    """Another time, or none (``starts_at`` empty). The candidate's link stays the same."""
+def reschedule(inv: Invite, *, starts_at, late_minutes: int, timezone_name: str, days: int) -> tuple[Invite, bool]:
+    """Another time, or none (``starts_at`` empty). The candidate's link stays the same. Returns whether a letter tells them."""
     inv = Invite.objects.select_for_update().get(pk=inv.pk)
     _take_back(inv)
     if inv.status == Invite.Status.REVOKED:
@@ -130,10 +127,14 @@ def reschedule(inv: Invite, *, starts_at, late_minutes: int, timezone_name: str,
     inv.expires_at = schedule.closes(starts_at, late_minutes) if starts_at else timezone.now() + timedelta(days=days)
     inv.save()
     if settings.EMAIL_ENABLED and inv.emailed_at:
-        _count_letter(inv)
+        try:
+            _count_letter(inv)
+        except HiringError:                        # enough letters: the new time counts all the same
+            return inv, False
         from .tasks import send_time_changed_email
         send_time_changed_email.defer(invite_id=str(inv.id))
-    return inv
+        return inv, True
+    return inv, False
 
 
 @transaction.atomic
@@ -158,6 +159,30 @@ def _take_back(inv: Invite) -> None:
     proctor.delete_session_data(session)
 
 
+def _try_email(inv: Invite, token: str) -> None:
+    try:
+        _email(inv, token)
+    except HiringError:                            # enough letters for today: the link itself is still handed out, to be sent by hand
+        inv.email_status = ''
+        inv.save(update_fields=['email_status'])
+
+
+def remind(inv: Invite) -> bool:
+    """A reminder with a fresh link; the original cannot be recovered from its hash. When no letter may go out, the old link stays as it is."""
+    with transaction.atomic():
+        inv = Invite.objects.select_for_update().select_related('tenant').get(pk=inv.pk)
+        if inv.interview_id or inv.status not in (Invite.Status.CREATED, Invite.Status.OPENED) or inv.expires_at < timezone.now():
+            return False
+        token = secrets.token_urlsafe(24)
+        try:
+            _email(inv, token)                     # counts first, and refuses before anything has changed
+        except HiringError:
+            return False
+        inv.token_hash, inv.reminded_at = hash_token(token), timezone.now()
+        inv.save(update_fields=['token_hash', 'reminded_at'])
+        return True
+
+
 def _email(inv: Invite, token: str) -> None:
     if settings.EMAIL_ENABLED:
         _count_letter(inv)
@@ -174,9 +199,13 @@ def _count_letter(inv: Invite) -> None:
     if inv.letter_at and now - inv.letter_at < timedelta(seconds=30) or inv.letters >= LETTERS_A_PERSON:
         raise HiringError('too_many_letters', 'This person was just written to.' if inv.letters < LETTERS_A_PERSON
                           else f'This person has already had {LETTERS_A_PERSON} letters about this interview. Send them the link yourself.', 429)
-    row, _ = LetterCount.objects.get_or_create(tenant=inv.tenant, day=now.date())
-    if not LetterCount.objects.filter(pk=row.pk, sent__lt=LETTERS_A_DAY).update(sent=F('sent') + 1):
+    people = [inv.created_by_id] if inv.created_by_id else inv.tenant.memberships.filter(role='owner').values_list('user_id', flat=True)
+    counters = sorted([f'tenant:{inv.tenant_id}', *(f'user:{p}' for p in people)])            # always in the same order, so that two never wait for each other
+    for who in counters:
+        LetterCount.objects.get_or_create(who=who, day=now.date())
+    if any(c.sent >= LETTERS_A_DAY for c in LetterCount.objects.select_for_update().filter(who__in=counters, day=now.date()).order_by('who')):
         raise HiringError('too_many_letters', f'At most {LETTERS_A_DAY} letters are sent a day. Go on tomorrow, or send the links yourself.', 429)
+    LetterCount.objects.filter(who__in=counters, day=now.date()).update(sent=F('sent') + 1)
     inv.letters, inv.letter_at = inv.letters + 1, now
     inv.save(update_fields=['letters', 'letter_at'])
 
@@ -323,6 +352,7 @@ def erase_interview(interview: Interview) -> None:
         raise HiringError('interview_active', 'End the interview first.')
     practice = (interview.plan or {}).get('practice')
     _remember_erasure(Invite.objects.filter(interview=interview))
+    IdempotentRequest.objects.filter(tenant=interview.tenant_id).delete()          # a repeated request must not bring back a name or a link
     Invite.objects.filter(interview=interview).delete()
     proctor.delete_session_data(session)
     drop_resume(resume)
@@ -337,6 +367,7 @@ def erase_invite(inv: Invite) -> None:
         raise HiringError('already_started', 'This candidate has an interview. Erase that instead.')
     resume = inv.resume
     _remember_erasure([inv.pk])
+    IdempotentRequest.objects.filter(tenant=inv.tenant_id).delete()
     inv.delete()
     drop_resume(resume)
 

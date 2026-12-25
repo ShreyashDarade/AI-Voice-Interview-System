@@ -160,7 +160,7 @@ class ProctorMixin:
             return await self.refuse(CLOSE_UNKNOWN)
         if self.full_for(s.tenant_id):
             metrics.SOCKETS_REFUSED.inc()
-            await db(services.hold)(sid)               # the page tries again by itself; the time is given back
+            await db(services.hold)(sid, turned_away=True)               # the page tries again by itself; the time is given back
             return await self.refuse(CLOSE_FULL)
         self.conn_id = str(uuid.uuid4())
         self._ip = scope_ip(self.scope)

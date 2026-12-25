@@ -179,7 +179,7 @@ export function Join() {
       {me.isPending ? <Loading /> : me.data?.user ? (
         <div className="actions">
           <Button kind="ink" busy={busy} onClick={() => void run(() => api.post<{ name: string }>(`/api/join/${token}/`)).then((r) => r && navigate('/app'))}>Join</Button>
-          <Button kind="plain" onClick={() => void signOut()}>Use another account</Button>
+          <Button kind="plain" onClick={() => void signOut(`/login?next=${next}`)}>Use another account</Button>
         </div>
       ) : <div className="actions"><Link className={btn('ink')} to={`/signup?next=${next}`}>Create an account</Link><Link className={btn()} to={`/login?next=${next}`}>Sign in</Link></div>}
       {error && <Note tone="bad">{error.message}</Note>}

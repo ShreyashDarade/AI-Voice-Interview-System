@@ -56,6 +56,7 @@ export class Connection {
   private wait = 500
   private voiceFailed = false
   private noPlace = false
+  private settled: ReturnType<typeof setTimeout> | undefined
   private leaving = false
   private screen: MediaStreamTrack | null = null
   private endMessage: string | undefined
@@ -176,15 +177,16 @@ export class Connection {
       }
       // An interview is only back when the interviewer is: "ready" comes before the voice model is asked.
       if (path === this.cred.voice_ws_path ? m.type === 'voice' && m.status === 'connected' : m.type === 'ready') {
-        this.firstDrop = 0
-        this.wait = 500
-        this.voiceFailed = this.noPlace = false
+        // only a connection that lasts ends the waiting: one that breaks at once would start it again and again
+        clearTimeout(this.settled)
+        this.settled = setTimeout(() => { this.firstDrop = 0; this.wait = 500; this.voiceFailed = this.noPlace = false }, 10_000)
       }
       if (m.type === 'interrupted') this.speaker?.stop()
       if (m.type === 'terminated') this.endMessage = m.message
       this.on.message(m)
     }
     ws.onclose = (e) => {
+      clearTimeout(this.settled)
       if (this.closed) return
       const final = FINAL[e.code]
       if (final) return this.end(final)

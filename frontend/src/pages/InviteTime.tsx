@@ -39,11 +39,14 @@ export function WhenFields({ w, error }: { w: ReturnType<typeof useWhen>; error?
 export function Reschedule({ invite, mail, onClose }: { invite: Invite; mail?: boolean; onClose: () => void }) {
   const w = useWhen(invite)
   const { run, busy, error, field } = useAction(['invites'])
+  const [untold, setUntold] = useState(false)
+  const writes = mail && invite.emailed_at && invite.email_status !== 'failed'
+  if (untold) return <Dialog open onClose={onClose} title="The new time is saved" description={`${invite.candidate_name} has had enough letters from us for now, so please tell them the new time yourself. Their link stays the same.`}><div className="actions"><Button kind="ink" onClick={onClose}>Done</Button></div></Dialog>
   return (
     <Dialog open onClose={onClose} title={`Change the time for ${invite.candidate_name}`} description={invite.starts_at ? `Now: ${dateTimeLong(invite.starts_at)}` : 'Now: any time while the link is valid'}>
-      <form className="stack" onSubmit={(e) => { e.preventDefault(); void run(() => api.post(`/api/invites/${invite.id}/reschedule/`, w.value), 'Time changed').then((r) => r && onClose()) }}>
+      <form className="stack" onSubmit={(e) => { e.preventDefault(); void run(() => api.post<{ candidate_told: boolean }>(`/api/invites/${invite.id}/reschedule/`, w.value), 'Time changed').then((r) => { if (r && writes && !r.candidate_told) setUntold(true); else if (r) onClose() }) }}>
         <WhenFields w={w} error={field('starts_at')} />
-        <p className="hint">The link stays the same.{mail && invite.emailed_at && invite.email_status !== 'failed' ? ' We e-mail the new time to the candidate.' : ' Tell the candidate about the new time yourself.'}</p>
+        <p className="hint">The link stays the same.{writes ? ' We e-mail the new time to the candidate.' : ' Tell the candidate about the new time yourself.'}</p>
         {error && !field('starts_at') && <Note tone="bad">{error.message}</Note>}
         <div className="actions"><Button type="submit" kind="ink" busy={busy}>Save the time</Button><Button kind="plain" onClick={onClose}>Cancel</Button></div>
       </form>

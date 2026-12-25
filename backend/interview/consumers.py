@@ -55,7 +55,7 @@ CLOSE_VOICE_UNAVAILABLE = 4002
 
 
 _speakers: OrderedDict[str, tuple[float, SpeakerCheck]] = OrderedDict()
-_sound: OrderedDict[str, tuple[float, float]] = OrderedDict()         # sound a session may still send, and since when
+_sound: OrderedDict[str, list[float]] = OrderedDict()                # [seconds of sound a session may still send, since when], shared by its connections
 _closing: set[asyncio.Task] = set()
 
 
@@ -100,7 +100,10 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
         self._coding = False                         # an exercise is open: silence is expected
         self._exercise_seen = False                  # opened, or the interviewer was reminded of it
         self._last_speech, self._check_ins = time.time(), 0
-        self._sound_left, self._sound_at = _sound.pop(str(s.id), (SOUND_BURST_S, time.monotonic()))         # a new connection brings no new allowance
+        self._sound = _sound.setdefault(str(s.id), [SOUND_BURST_S, time.monotonic()])         # a new connection brings no new allowance
+        _sound.move_to_end(str(s.id))
+        while len(_sound) > 500:
+            _sound.popitem(last=False)
         self._voiced, self._words = 0.0, 0           # seconds of candidate speech, and words made of it, since the last question
         self._speech_ended: float | None = None
         self._play_until = 0.0
@@ -166,10 +169,6 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
 
     async def _close_down(self):
         # the place of this interview first; then each step on its own, so that one that fails does not keep the others from running
-        if self.session_id is not None and hasattr(self, '_sound_left'):
-            _sound[self.session_id] = (self._sound_left, self._sound_at)
-            while len(_sound) > 500:
-                _sound.popitem(last=False)
         for step in (self._keep_last_turn, self.proctor_disconnect, self._count_voice, self._keep_recording):
             try:
                 await step()
@@ -218,6 +217,8 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
         """No interviewer. That is not the candidate's fault: the session waits half an hour, and the time is given back."""
         if self.session_id is not None:
             await db(proctor_services.hold)(self.session_id)
+            # nor does this connection count: trying again while the interviewer is away must not use up the returns
+            await db(Interview.objects.filter(pk=self.interview.pk, voice_opens__gt=0).update)(voice_opens=F('voice_opens') - 1)
         await self.close(code=CLOSE_VOICE_UNAVAILABLE)
 
     # -- inbound ------------------------------------------------------------------
@@ -243,10 +244,10 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
             return
         # sound arrives as fast as it is spoken; more than that is not a microphone, and would run on the team's AI bill
         now = time.monotonic()
-        self._sound_left = min(SOUND_BURST_S, self._sound_left + (now - self._sound_at) * 1.1) - len(pcm16) / 32_000
-        self._sound_at = now
-        if self._sound_left < 0:
-            self._sound_left += len(pcm16) / 32_000
+        self._sound[0] = min(SOUND_BURST_S, self._sound[0] + (now - self._sound[1]) * 1.1) - len(pcm16) / 32_000
+        self._sound[1] = now
+        if self._sound[0] < 0:
+            self._sound[0] += len(pcm16) / 32_000
             return
         if self._recorder is not None:
             self._recorder.candidate(pcm16)

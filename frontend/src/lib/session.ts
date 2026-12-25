@@ -5,9 +5,9 @@ export const useMe = () => useQuery({ queryKey: ['me'], queryFn: auth.me, staleT
 
 export function useSignOut() {
   const client = useQueryClient()
-  return async () => {
+  return async (to = '/') => {
     await auth.logout()
     client.clear()
-    location.assign('/')
+    location.assign(to)
   }
 }

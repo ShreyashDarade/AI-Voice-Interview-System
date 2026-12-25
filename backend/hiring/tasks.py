@@ -177,9 +177,4 @@ def remind(timestamp: int):
     now = timezone.now()
     for inv in Invite.objects.filter(status__in=[Invite.Status.CREATED, Invite.Status.OPENED], interview=None, reminded_at=None, job__status=Job.Status.OPEN,
                                      emailed_at__lt=now - timedelta(days=1), expires_at__range=(now, now + timedelta(days=1))):
-        Invite.objects.filter(pk=inv.pk).update(reminded_at=now)
-        # the original link cannot be recovered from its hash, so the reminder carries a new one
-        try:
-            services.renew_invite(inv, days=None)
-        except services.HiringError:
-            continue                               # started or withdrawn a moment ago
+        services.remind(inv)

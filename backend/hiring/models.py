@@ -112,10 +112,10 @@ class Invite(models.Model):
 
 
 class LetterCount(models.Model):
-    """Letters a team has sent on one day."""
-    tenant = models.ForeignKey('proctoring.Tenant', on_delete=models.CASCADE, related_name='+', db_index=False)
+    """Letters sent on one day, by a team ("tenant:<id>") and by a person ("user:<id>"). Belongs to neither, so deleting them changes nothing."""
+    who = models.CharField(max_length=64)
     day = models.DateField()
     sent = models.PositiveIntegerField(default=0)
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=['tenant', 'day'], name='lettercount_tenant_day_uniq')]
+        constraints = [models.UniqueConstraint(fields=['who', 'day'], name='lettercount_who_day_uniq')]

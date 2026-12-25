@@ -5,7 +5,7 @@ import { api } from '../lib/api'
 import { useMe, useSignOut } from '../lib/session'
 import type { Space } from '../lib/types'
 import { Choice } from '../ui/Choice'
-import { AskButton, Button, Dialog, Input, Loading, Mark, Note, onSubmit, useAction, useTitle } from '../ui'
+import { AskButton, Button, Dialog, Failed, Input, Loading, Mark, Note, onSubmit, useAction, useTitle } from '../ui'
 import './app.css'
 import './practice.css'
 
@@ -23,6 +23,7 @@ export default function Start() {
   const [params] = useSearchParams()
   const [opening, setOpening] = useState<Space | null>(params.get('for') === 'practice' ? 'practice' : null)
   if (me.isPending) return <div style={{ padding: 40 }}><Loading /></div>
+  if (me.error) return <div style={{ padding: 40 }}><Failed error={me.error} /></div>
   if (!me.data?.user) return <Navigate to={`/login?${params}`} replace />
   const { spaces, user } = me.data
   if (opening && spaces[opening]) { location.replace(HOME[opening]); return <div style={{ padding: 40 }}><Loading /></div> }
