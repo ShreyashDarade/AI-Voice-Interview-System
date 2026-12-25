@@ -14,6 +14,9 @@ urlpatterns = [
     path('organisation/webhooks/', v.WebhookView.as_view()),
     path('organisation/members/', v.MembersView.as_view()),
     path('organisation/members/<int:pk>/', v.MemberView.as_view()),
+    path('organisation/members/invites/<uuid:pk>/', v.MemberInviteView.as_view()),
+    path('organisation/leave/', v.LeaveView.as_view()),
+    path('account/', v.AccountView.as_view()),
     path('organisation/audit-log/', v.AuditLogView.as_view()),
     path('join/<str:token>/', v.JoinView.as_view()),
 ]

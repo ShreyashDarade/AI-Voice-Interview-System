@@ -4,7 +4,7 @@ import { Link, Navigate, useSearchParams } from 'react-router'
 import { api } from '../lib/api'
 import { useMe, useSignOut } from '../lib/session'
 import type { Space } from '../lib/types'
-import { Button, Dialog, Input, Loading, Mark, Note, onSubmit, useAction, useTitle } from '../ui'
+import { AskButton, Button, Dialog, Input, Loading, Mark, Note, onSubmit, useAction, useTitle } from '../ui'
 import './app.css'
 import './practice.css'
 
@@ -41,10 +41,17 @@ export default function Start() {
           ))}
         </div>
         <p className="muted">Signed in as {user.email}. <button type="button" className="linkish" onClick={() => void signOut()}>Sign out</button></p>
+        {!spaces.company && !spaces.practice && <DeleteAccount />}
       </main>
       <Open kind={opening} onClose={() => setOpening(null)} />
     </div>
   )
+}
+
+/** Only offered when no space is left, so that nobody deletes a team's interviews with their sign-in. */
+function DeleteAccount() {
+  const { run, busy, error } = useAction()
+  return <>{error && <Note tone="bad">{error.message}</Note>}<p><AskButton kind="plain" size="s" busy={busy} title="Delete your account?" text="Your sign-in is deleted for good. You can create a new one with the same address later." yes="Delete my account" no="Keep it" onYes={() => run(async () => { await api.delete('/api/account/'); location.assign('/') })}>Delete my account</AskButton></p></>
 }
 
 function Open({ kind, onClose }: { kind: Space | null; onClose: () => void }) {

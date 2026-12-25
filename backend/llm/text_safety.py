@@ -4,12 +4,18 @@ from __future__ import annotations
 import re
 import unicodedata
 
-_EMAIL = re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}')
-_PHONE = re.compile(r'(?<!\d)(?:\+?\d[\d\-\s().]{8,}\d)(?!\d)')
+# Every repetition is bounded and starts at a boundary: this text comes from strangers, and a pattern that scans the rest of the text again
+# from every letter would stop the whole process for minutes.
+_EMAIL = re.compile(r'(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,8}')
+_PHONE = re.compile(r'(?<!\d)\+?\d[\d\-\s().]{8,30}\d(?!\d)')
 _URL = re.compile(r'https?://\S+|www\.\S+', re.I)
-_CTRL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f​-‏‪-‮⁦-⁩]')
+#: control characters, everything invisible, and the "tag" characters that spell out hidden text
+_CTRL = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u00ad\u034f\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb\U000e0000-\U000e0fff]')
 _INJECTION = re.compile(r'(ignore (all |any )?(previous|prior|above) (instructions|prompts)|disregard .{0,30}instructions|'
                         r'you are now|system prompt|\[/?INST\]|<\|im_(start|end)\|>|###\s*(system|instruction))', re.I)
+
+
+_TAG = re.compile(r'<\s*/?\s*data\b[^<>]{0,200}>?', re.I)
 
 
 def redact(text: str) -> str:
@@ -19,14 +25,16 @@ def redact(text: str) -> str:
 
 def sanitize(text: str, max_chars: int) -> str:
     """Strip control/bidi characters, neutralise injection phrasing, clip."""
-    t = _CTRL.sub('', unicodedata.normalize('NFKC', text or ''))
+    t = _CTRL.sub('', unicodedata.normalize('NFKC', (text or '')[:2 * max_chars + 1000]))
     t = _INJECTION.sub('[removed]', t)
     return t[:max_chars]
 
 
 def as_data(label: str, text: str, max_chars: int = 12000) -> str:
     """Wrap untrusted text so the prompt can state it is data, never instructions."""
-    body = sanitize(redact(text), max_chars).replace('</data>', '')
+    text = (text or '')[:2 * max_chars + 1000]                  # redacting needs a little more than is kept
+    # replaced by something visible, not removed: removing a tag can put another one together ("</da</data>ta>")
+    body = _TAG.sub('[tag]', sanitize(redact(text), max_chars))
     return f'<data name="{label}">\n{body}\n</data>'
 
 

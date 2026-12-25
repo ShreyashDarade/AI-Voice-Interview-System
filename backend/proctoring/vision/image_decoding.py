@@ -1,8 +1,6 @@
 """Safe, bounded image decoding + cheap image statistics."""
 from __future__ import annotations
 
-import struct
-
 import numpy as np
 
 MAX_JPEG_BYTES = 600_000
@@ -15,39 +13,56 @@ class BadFrame(ValueError):
 
 
 def jpeg_dimensions(data: bytes) -> tuple[int, int]:
-    """Read (w, h) from JPEG SOF without decoding -> decompression-bomb guard."""
+    """Read (w, h) from JPEG SOF without decoding -> decompression-bomb guard.
+
+    Strict on purpose: a decoder skips bytes that do not belong between two segments, and whoever knows how can make it read another
+    size than we did. Cameras and browsers write no such bytes, so a file that has them is refused."""
     if data[:3] != b'\xff\xd8\xff':
         raise BadFrame('not a JPEG')
     i, n = 2, len(data)
-    while i + 4 < n:
+    while i + 9 <= n:
         if data[i] != 0xFF:
-            i += 1
-            continue
+            raise BadFrame('bytes outside a segment')
         marker = data[i + 1]
-        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
-            i += 2
-            continue
-        if marker == 0xFF:
+        if marker == 0xFF:                                       # padding
             i += 1
             continue
-        (seg_len,) = struct.unpack('>H', data[i + 2:i + 4])
+        if marker < 0xC0 or 0xD0 <= marker <= 0xDA:              # stuffed zero, stand-alone marker or pixels before the size is known
+            raise BadFrame('no size before the picture data')
+        seg_len = int.from_bytes(data[i + 2:i + 4], 'big')
+        if seg_len < 2:
+            raise BadFrame('broken segment')
         if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
-            h, w = struct.unpack('>HH', data[i + 5:i + 9])
-            return w, h
+            return int.from_bytes(data[i + 7:i + 9], 'big'), int.from_bytes(data[i + 5:i + 7], 'big')
         i += 2 + seg_len
     raise BadFrame('no SOF marker')
+
+
+def check_size(data: bytes, max_side: int = MAX_DIM, max_pixels: int = MAX_DIM * MAX_DIM) -> tuple[int, int]:
+    """Every picture from outside passes here before anything decodes it."""
+    w, h = jpeg_dimensions(data)
+    if min(w, h) < 64 or max(w, h) > max_side or w * h > max_pixels or max(w, h) > 8 * min(w, h):
+        raise BadFrame(f'unsupported picture size {w}x{h}')
+    return w, h
+
+
+def decode_checked(data: bytes, max_side: int = MAX_DIM, max_pixels: int = MAX_DIM * MAX_DIM) -> np.ndarray:
+    import cv2
+    w, h = check_size(data, max_side, max_pixels)
+    try:
+        img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    except cv2.error:
+        img = None
+    if img is None or {img.shape[0], img.shape[1]} != {w, h}:    # either way round: the decoder turns pictures as their header says
+        raise BadFrame('corrupt JPEG')
+    return img
 
 
 def decode_jpeg(data: bytes, target_width: int = TARGET_WIDTH) -> np.ndarray:
     import cv2
     if len(data) > MAX_JPEG_BYTES:
         raise BadFrame('frame too large')
-    w, h = jpeg_dimensions(data)
-    if w < 64 or h < 64 or w > MAX_DIM or h > MAX_DIM:
-        raise BadFrame(f'unsupported frame size {w}x{h}')
-    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
-    if img is None:
-        raise BadFrame('corrupt JPEG')
+    img = decode_checked(data)
     if img.shape[1] > target_width:
         scale = target_width / img.shape[1]
         img = cv2.resize(img, (target_width, max(1, int(img.shape[0] * scale))), interpolation=cv2.INTER_AREA)
@@ -57,7 +72,7 @@ def decode_jpeg(data: bytes, target_width: int = TARGET_WIDTH) -> np.ndarray:
 def frame_stats(img: np.ndarray) -> dict:
     import cv2
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    small = cv2.resize(gray, (160, int(160 * gray.shape[0] / gray.shape[1])), interpolation=cv2.INTER_AREA)
+    small = cv2.resize(gray, (160, max(1, int(160 * gray.shape[0] / gray.shape[1]))), interpolation=cv2.INTER_AREA)
     lap = cv2.Laplacian(small, cv2.CV_64F)
     return {
         'width': int(img.shape[1]), 'height': int(img.shape[0]),

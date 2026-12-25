@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import time
+from collections import Counter, OrderedDict
 from datetime import timedelta
 
 from channels.generic.websocket import AsyncWebsocketConsumer
@@ -41,10 +42,29 @@ from .voice_bridge import END_TOOL, EXERCISE_TOOL, OUTPUT_RATE, VoiceBridge, Voi
 
 logger = logging.getLogger(__name__)
 
-MAX_CODE_CHARS, MAX_CODE_RUNS = 20_000, 200
+MAX_CODE_CHARS, MAX_CODE_RUNS, MAX_SUBMISSIONS = 20_000, 200, 5
 SILENCE_S, MAX_CHECK_INS = 30, 2      # ask a silent candidate whether they need time; at most twice in a row
+OPENING_LIMIT_S = 60                 # after this long the candidate is heard, whether the interviewer has finished its opening or not
+PLAYER_RESERVE_S = 0.28              # the page collects this much before the first word (public/speaker-worklet.js)
+SOUND_BURST_S = 6.0                  # a slow connection delivers late sound at once
+MAX_RETURNS = 60
 MAX_AUDIO_BYTES = 64_000             # 2 s of PCM16 at 16 kHz
 CLOSE_VOICE_UNAVAILABLE = 4002
+
+
+_speakers: OrderedDict[str, tuple[float, SpeakerCheck]] = OrderedDict()
+
+
+def speaker_for(session: str) -> SpeakerCheck:
+    """Coming back within a quarter of an hour goes on with the voice learned before, so reconnecting does not introduce somebody new.
+    In memory only: a voice is never written down."""
+    now = time.monotonic()
+    for old in [k for k, (at, _) in _speakers.items() if now - at > 900 and k != session] + list(_speakers)[:-200]:
+        _speakers.pop(old, None)
+    check = _speakers[session][1] if session in _speakers else SpeakerCheck()
+    _speakers[session] = (now, check)
+    _speakers.move_to_end(session)
+    return check
 
 
 class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
@@ -64,27 +84,38 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
             await self.close(code=CLOSE_NOT_STARTED)
             return
         self.interview = await db(Interview.objects.select_related('resume', 'tenant').get)(pk=s.interview_id)
+        # A new connection opens a paid voice session, so the time limit and the number of returns are checked before, not only while it runs.
+        limit = timedelta(minutes=self.interview.duration_minutes + settings.INTERVIEW_HARD_LIMIT_EXTRA_MINUTES)
+        if s.reconnect_count > MAX_RETURNS or self.interview.start_time and timezone.now() - self.interview.start_time > limit:
+            return await self.complete('time_limit' if s.reconnect_count <= MAX_RETURNS else 'too_many_reconnects')
         self._turn: dict | None = None
         self._wrapped_up = self._ending = False
-        self._code_runs = 0
+        self._code_runs, self._code_finals = await db(self._code_so_far)()              # a reconnect does not start the count again
         self._coding = False                         # an exercise is open: silence is expected
         self._exercise_seen = False                  # opened, or the interviewer was reminded of it
         self._last_speech, self._check_ins = time.time(), 0
+        self._sound_left, self._sound_at = SOUND_BURST_S, time.monotonic()
         self._voiced, self._words = 0.0, 0           # seconds of candidate speech, and words made of it, since the last question
         self._speech_ended: float | None = None
         self._play_until = 0.0
+        # The first words of the interviewer cannot be interrupted. Until they have been heard the model gets silence: a noise, a "hello" or the
+        # interviewer's own voice from the loudspeaker would count as an answer, and it would greet the candidate again.
+        self._opening, self._opening_ends = True, time.time() + OPENING_LIMIT_S
         # When the current turn became audible. Transcripts arrive later, often only when the speaker has finished.
         self._began: dict[str, int | None] = {'candidate': None, 'interviewer': None}
         self._model_quiet = asyncio.Event()          # set between the interviewer's turns
         self._vad = await asyncio.to_thread(SpeechDetector)
         self._voice_chunks: asyncio.Queue[tuple[bytes, bool]] = asyncio.Queue(maxsize=300)
-        self._speaker_task = asyncio.create_task(self._compare_voices())
+        self._speaker_task = asyncio.create_task(self._compare_voices(str(s.id)))
         if settings.RECORDING_ENABLED:
             self._recorder = Recorder()
             self._recording_offset = self._offset_ms()
         past = await db(self._past_turns)()
+        self._opening = not past
         await self.proctor_ready(s, started_at=self.interview.start_time, duration_minutes=self.interview.duration_minutes,
                                  server_time=timezone.now(), turns=past)
+        if (index := (self.interview.plan or {}).get('open_exercise')) in self._exercises():
+            await self._show_exercise(index)                 # the page was reloaded in the middle of it
         try:
             plan = self.interview.plan or {}
             self._voices = await db(lambda: ModelFactory(self.interview.tenant).voices(plan.get('voice_model', ''), plan.get('voice_providers')))()
@@ -114,17 +145,25 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
                                    unheard_ms=lambda: max(0, int((self._play_until - time.time()) * 1000))))
 
     async def disconnect(self, code):
-        if self._speaker_task:
-            self._speaker_task.cancel()
-        if self._voice_task:
-            self._voice_task.cancel()
-            await self._count_voice()
+        self._left = True
+        for task in (self._speaker_task, self._voice_task):
+            if task:
+                task.cancel()
+        # each step on its own: one that fails must not keep the others, or the place of this interview, from being released
+        for step in (self._count_voice, self._keep_last_turn, self._keep_recording, self.proctor_disconnect):
+            try:
+                await step()
+            except Exception:                      # noqa: BLE001
+                logger.exception('%s failed while an interview socket closed', step.__name__)
+
+    async def _keep_last_turn(self):
         if self.interview is not None and hasattr(self, '_turn'):
             await self._flush_turn()
+
+    async def _keep_recording(self):
         if self._recorder is not None:
             recorder, self._recorder = self._recorder, None
             await db(self._store_recording)(recorder)
-        await self.proctor_disconnect()
 
     async def _run_voice(self):
         try:
@@ -153,7 +192,7 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
             await self.close(code=CLOSE_VOICE_UNAVAILABLE)
 
     # -- inbound ------------------------------------------------------------------
-    async def receive(self, text_data=None, bytes_data=None):
+    async def on_message(self, text_data, bytes_data):
         if self.session_id is None or self._voice_task is None:
             return
         if bytes_data:
@@ -173,9 +212,18 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
     async def _on_microphone(self, pcm16: bytes):
         if not pcm16 or len(pcm16) > MAX_AUDIO_BYTES or len(pcm16) % 2:
             return
+        # sound arrives as fast as it is spoken; more than that is not a microphone, and would run on the team's AI bill
+        now = time.monotonic()
+        self._sound_left = min(SOUND_BURST_S, self._sound_left + (now - self._sound_at) * 1.1) - len(pcm16) / 32_000
+        self._sound_at = now
+        if self._sound_left < 0:
+            self._sound_left += len(pcm16) / 32_000
+            return
         if self._recorder is not None:
             self._recorder.candidate(pcm16)
-        await self._bridge.send_audio(pcm16)
+        if self._opening and time.time() >= self._opening_ends:
+            await self._open_floor()
+        await self._bridge.send_audio(bytes(len(pcm16)) if self._opening else pcm16)
         change = self._vad.feed(pcm16)
         if self._vad.speaking and time.time() >= self._play_until:
             self._voiced += len(pcm16) / 32_000
@@ -193,10 +241,15 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
             else:
                 self._speech_ended = time.monotonic()
 
-    async def _compare_voices(self):
+    async def _open_floor(self):
+        self._opening, self._voiced, self._words = False, 0.0, 0
+        self._began['candidate'] = None
+        await self.send_json({'type': 'floor'})
+
+    async def _compare_voices(self, session: str):
         """Report a voice unlike the candidate's. In a task of its own, so that the model never delays the microphone."""
         try:
-            check = await asyncio.to_thread(SpeakerCheck)
+            check = await asyncio.to_thread(speaker_for, session)
         except FileNotFoundError as exc:
             logger.error('second-voice check is off: %s', exc)
             return
@@ -216,7 +269,7 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
             self._speech_ended = None
         if self._recorder is not None:
             self._recorder.interviewer(pcm16)
-        starts = max(time.time(), self._play_until)
+        starts = max(time.time() + PLAYER_RESERVE_S, self._play_until)
         if self._began['interviewer'] is None:
             self._began['interviewer'] = self._offset_ms() + int((starts - time.time()) * 1000)
         self._play_until = starts + len(pcm16) / 2 / OUTPUT_RATE
@@ -244,7 +297,7 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
     async def _judge_sound(self):
         """Called when the interviewer starts to reply: was there an answer, or only sound?"""
         voiced, words, self._voiced, self._words = self._voiced, self._words, 0.0, 0
-        if voiced >= 2.0 and words < voiced * 0.6:
+        if voiced >= 2.0 and words < voiced * 0.6 and not self._opening:
             logger.info('unclear reply: %.1f s of sound, %d words', voiced, words)
             await self.send_json({'type': 'unclear'})
             await self._bridge.say(interviewer_prompts.UNCLEAR.format(seconds=round(voiced)))
@@ -252,6 +305,8 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
     async def _on_turn_complete(self):
         await self._flush_turn()
         self._model_quiet.set()
+        if self._opening and self._play_until:
+            self._opening_ends = min(self._opening_ends, self._play_until + 0.3)
         # the candidate hears the end later than the model finishes sending it
         self.feed('turn', {'phase': 'ai_end'}, ts=max(time.time(), self._play_until))
 
@@ -266,18 +321,34 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
                 self._goodbye = asyncio.create_task(self._finish_after_goodbye())
             return 'ok', False
         if name == EXERCISE_TOOL:
-            index = int(args.get('question') or 0) - 1
+            number = str(args.get('question') or '')
+            index = int(number) - 1 if number.isdecimal() and len(number) < 4 else -1
             exercise = self._exercises().get(index)
             if exercise is None:
                 return f'There is no exercise with that number. Exercises: {[i + 1 for i in self._exercises()]}', True
-            self._coding = self._exercise_seen = True
-            await self.send_json({'type': 'exercise', 'question': index, **exercise})
+            await db(self._note_exercise)(index)
+            await self._show_exercise(index)
             return 'The exercise is on the screen. Stay silent and let the candidate work.', False
         return 'unknown tool', True
 
     # -- coding exercises -----------------------------------------------------------------
     def _exercises(self) -> dict[int, dict]:
         return {i: q['exercise'] for i, q in enumerate((self.interview.plan or {}).get('questions') or []) if q.get('exercise')}
+
+    def _code_so_far(self) -> tuple[int, dict[int, int]]:
+        rows = CodeSubmission.objects.filter(interview_id=self.interview.pk).values_list('question', 'final')
+        return len(rows), Counter(q for q, final in rows if final)
+
+    async def _show_exercise(self, index: int) -> None:
+        self._coding = self._exercise_seen = True
+        await self.send_json({'type': 'exercise', 'question': index, **self._exercises()[index]})
+
+    def _note_exercise(self, index: int | None) -> None:
+        """Which exercise is open, so that a reload shows it again."""
+        with transaction.atomic():
+            i = Interview.objects.select_for_update().only('id', 'plan').get(pk=self.interview.pk)
+            i.plan = {**(i.plan or {}), 'open_exercise': index}
+            i.save(update_fields=['plan'])
 
     async def _on_code(self, data: dict) -> bool:
         """``{"type":"code","question","language","code","results":{"passed","total","output"},"final"}``"""
@@ -289,13 +360,18 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
         total = len(exercise['tests'])
         results = {'passed': max(0, min(total, int(raw.get('passed') or 0))), 'total': total, 'output': str(raw.get('output') or '')[:2000]}
         final = data.get('final') is True
-        if self._code_runs >= MAX_CODE_RUNS and not final:
+        if self._code_runs >= MAX_CODE_RUNS or final and self._code_finals.get(index, 0) >= MAX_SUBMISSIONS:
             return True
         self._code_runs += 1
+        if final:
+            self._code_finals[index] = self._code_finals.get(index, 0) + 1
+        code, results['output'] = code.replace('\x00', ''), results['output'].replace('\x00', '')        # PostgreSQL cannot store it
         await db(CodeSubmission.objects.create)(interview_id=self.interview.pk, question=index, language=language, code=code,
                                                 results=results, final=final, offset_ms=self._offset_ms())
         if final:
             self._coding = False
+            await db(self._note_exercise)(None)
+        if final and not self._ending:
             await self._bridge.say(interviewer_prompts.code_submitted(index + 1, language, code, results), answer=True)
         return True
 
@@ -306,7 +382,8 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
             await asyncio.wait_for(self._model_quiet.wait(), 12)
         except TimeoutError:
             pass
-        while (left := self._play_until - time.time()) > 0:
+        until = time.time() + 60                   # a goodbye is short; whatever else is said now does not prolong the interview
+        while (left := min(self._play_until, until) - time.time()) > 0:
             await asyncio.sleep(left)
         await asyncio.sleep(1.0)
         if self.session_id is not None:
@@ -314,13 +391,15 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
             await self.complete('interviewer_finished')
 
     async def on_tick(self, s: ProctorSession, now: float) -> None:
-        if self.interview is None or self._ending or not self.interview.start_time:
+        if self.interview is None or not self.interview.start_time:
             return
         minutes = (now - self.interview.start_time.timestamp()) / 60
         if minutes >= self.interview.duration_minutes + settings.INTERVIEW_HARD_LIMIT_EXTRA_MINUTES:
             self._ending = True
             await self._flush_turn()
             await self.complete('time_limit')
+        elif self._ending:
+            return
         elif not self._wrapped_up and minutes >= self.interview.duration_minutes - 1:
             self._wrapped_up = True
             await self._bridge.say(interviewer_prompts.WRAP_UP)
@@ -386,7 +465,7 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
                 return
             rec = Recording(interview_id=self.interview.pk, offset_ms=self._recording_offset, duration_ms=info['duration_ms'],
                             size=info['size'], sha256=info['sha256'],
-                            expires_at=timezone.now() + timedelta(days=settings.PROCTOR['SESSION_RETENTION_DAYS']))
+                            expires_at=timezone.now() + timedelta(days=self.interview.tenant.evidence_retention_days or settings.PROCTOR['SESSION_RETENTION_DAYS']))
             with open(info['path'], 'rb') as f:
                 rec.file.save(f"{self._recording_offset:09d}.ogg", File(f), save=False)
             rec.save()

@@ -1,6 +1,7 @@
 """An organisation's ATS connections, and which of our jobs and invites correspond to which of theirs."""
 from __future__ import annotations
 
+import hashlib
 import uuid
 
 from django.conf import settings
@@ -56,6 +57,7 @@ class AtsJobLink(models.Model):
     auto_import = models.BooleanField(default=False)
     import_status = models.CharField(max_length=8, choices=ImportStatus.choices, default=ImportStatus.IDLE)
     import_summary = models.JSONField(default=dict, blank=True)
+    erased = models.JSONField(default=list, blank=True)            # hashes of applications whose data was erased: never invited again by itself
     imported_at = models.DateTimeField(null=True, blank=True)
     imported_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     created_at = models.DateTimeField(auto_now_add=True)
@@ -63,6 +65,10 @@ class AtsJobLink(models.Model):
     class Meta:
         ordering = ['-created_at']
         constraints = [models.UniqueConstraint(fields=['connection', 'external_job_id'], name='ats_job_link_external_uniq')]
+
+
+def erased_mark(link: AtsJobLink, application_id: str) -> str:
+    return hashlib.sha256(f'{link.pk}:{application_id}'.encode()).hexdigest()[:32]
 
 
 class AtsCandidateLink(models.Model):

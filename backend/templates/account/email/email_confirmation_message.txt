@@ -1,0 +1,6 @@
+{% extends "account/email/base_message.txt" %}
+{% block content %}{% autoescape off %}please confirm that this is your address. Open this link:
+
+{{ activate_url }}
+
+If you did not create an account, ignore this message. Nothing happens then.{% endautoescape %}{% endblock content %}

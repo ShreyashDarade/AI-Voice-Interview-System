@@ -17,6 +17,7 @@ import soxr
 
 RATE = 24_000
 MIC_RATE = 16_000
+MAX_AHEAD_S = 180
 
 
 class Recorder:
@@ -35,6 +36,8 @@ class Recorder:
         return self._ai.size / RATE
 
     def interviewer(self, pcm16: bytes) -> None:
+        if self._ai.size > MAX_AHEAD_S * RATE:
+            return                                 # nobody listens to minutes of speech in advance; without a microphone it would only grow
         self._ai = np.concatenate([self._ai, np.frombuffer(pcm16, np.int16).astype(np.float32) / 32768.0])
 
     def interrupt(self) -> None:
@@ -44,8 +47,10 @@ class Recorder:
         mic = self._up.resample_chunk(np.frombuffer(pcm16, np.int16).astype(np.float32) / 32768.0)
         # a stalled microphone (network, suspended tab) becomes silence, so both channels keep their place in time
         behind = int((time.monotonic() - self._t0) * RATE) - self.frames - mic.size
-        if behind > RATE:
-            self._write(np.zeros(behind, np.float32))
+        while behind > RATE:                       # in pieces: somebody may have been silent for an hour
+            piece = min(behind, 10 * RATE)
+            self._write(np.zeros(piece, np.float32))
+            behind -= piece
         self._write(mic)
 
     def _write(self, mic: np.ndarray) -> None:

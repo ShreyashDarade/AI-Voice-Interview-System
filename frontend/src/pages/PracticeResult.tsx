@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { ArrowLeft, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
-import { api } from '../lib/api'
+import { api, part } from '../lib/api'
 import { dateTime, minutes, signal } from '../lib/format'
 import type { InterviewDetail, Recording, Report } from '../lib/types'
 import { btn, Button, Dialog, Failed, Loading, Note, Score, Tag, useAction, useTitle } from '../ui'
@@ -16,7 +16,7 @@ const NONE: Recording[] = []
 const gaps = (t: string) => t.split(/(\[[^\]]+\])/).map((x, i) => (i % 2 ? <mark key={i}>{x.slice(1, -1)}</mark> : x))
 
 export default function PracticeResult() {
-  const { id = '' } = useParams()
+  const id = part(useParams().id ?? '')
   const q = useQuery({
     queryKey: ['interview', id], queryFn: () => api.get<InterviewDetail>(`/api/interviews/${id}/`),
     refetchInterval: (s) => { const i = s.state.data, c = i?.scorecard; return i && (i.status === 'in_progress' || !c || c.status === 'pending' || (c.status === 'ready' && !c.coaching)) ? 3000 : false },
@@ -26,7 +26,7 @@ export default function PracticeResult() {
   const [focus, setFocus] = useState<number | null>(null)
   const [lit, setLit] = useState<number | null>(null)
   if (q.isPending) return <Loading />
-  if (q.error) return <Failed error={q.error} />
+  if (q.error) return <Failed error={q.error} back={<Link to="/practice" className="back"><ArrowLeft size={18} aria-hidden />Practise</Link>} />
   const i = q.data, card = i.scorecard, advice = card?.coaching
   const hear = (seq: number) => { const t = i.turns.find((x) => x.seq === seq); setFocus(seq); if (t && player.ready) player.seek(t.offset_ms) }
   return (

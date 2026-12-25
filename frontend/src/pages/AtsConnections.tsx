@@ -4,7 +4,7 @@ import { useState } from 'react'
 import { Link } from 'react-router'
 import { api, request } from '../lib/api'
 import { dateTime } from '../lib/format'
-import { Button, CopyField, Dialog, Failed, Input, Loading, Note, onSubmit, Tag, useAction } from '../ui'
+import { AskButton, Button, CopyField, Dialog, Failed, Input, Loading, Note, onSubmit, Tag, useAction } from '../ui'
 
 interface Provider {
   provider: string; name: string; connected: boolean; status: 'connected' | 'error' | 'disconnected'; last_sync_at: string | null; last_error: string
@@ -31,7 +31,7 @@ export function AtsConnections() {
             {p.connected && p.webhook_url && <CopyField label={`Webhook address for ${p.name}`} value={p.webhook_url} />}
             <div className="actions">
               <Button size="s" onClick={() => setOpen(p)}><Link2 size={16} aria-hidden />{p.connected ? 'Change access' : 'Connect'}</Button>
-              {p.connected && <Button size="s" kind="plain" busy={busy} onClick={() => void run(() => api.delete(`/api/integrations/${p.provider}/`), `${p.name} disconnected`)}><Unplug size={16} aria-hidden />Disconnect</Button>}
+              {p.connected && <AskButton size="s" kind="plain" busy={busy} title={`Disconnect ${p.name}?`} text="The saved access is deleted. New candidates are not imported any more, and results are not sent there. Jobs and interviews stay here." yes="Disconnect" onYes={() => run(() => api.delete(`/api/integrations/${p.provider}/`), `${p.name} disconnected`)}><Unplug size={16} aria-hidden />Disconnect</AskButton>}
             </div>
           </li>
         ))}
@@ -44,6 +44,24 @@ export function AtsConnections() {
         </form>}
       </Dialog>
     </div>
+  )
+}
+
+interface Pushed { id: string; provider: string; push_status: 'none' | 'pending' | 'sent' | 'failed'; push_error: string; pushed_at: string | null }
+const PUSH = { none: 'The result is sent when there is a score or a decision', pending: 'The result is on its way', sent: 'Result sent', failed: 'The result could not be sent' }
+
+/** Interview page: did the score and decision arrive in the system the candidate came from? */
+export function ResultSent({ interview }: { interview: string }) {
+  const q = useQuery({ queryKey: ['ats', 'pushed', interview], queryFn: () => api.get<{ results: Pushed[] }>(`/api/integrations/candidates/?interview=${interview}`), refetchInterval: (s) => (s.state.data?.results[0]?.push_status === 'pending' ? 4000 : false) })
+  const { run, busy, error } = useAction(['ats'])
+  const p = q.data?.results[0]
+  if (!p) return null
+  return (
+    <section className="stack-s"><h2 style={{ textTransform: 'capitalize' }}>{p.provider}</h2>
+      <Note tone={p.push_status === 'failed' ? 'bad' : p.push_status === 'sent' ? 'good' : 'plain'}>{PUSH[p.push_status]}{p.pushed_at && p.push_status === 'sent' && `, ${dateTime(p.pushed_at)}`}{p.push_error && `: ${p.push_error}`}.{' '}
+        {(p.push_status === 'failed' || p.push_status === 'sent') && <Button size="s" busy={busy} onClick={() => void run(() => api.post(`/api/integrations/candidates/${p.id}/push/`), 'Sending again')}>Send again</Button>}</Note>
+      {error && <Note tone="bad">{error.message}</Note>}
+    </section>
   )
 }
 
@@ -73,7 +91,7 @@ export function ImportJob() {
 interface JobLink {
   id: string; provider: string; external_job_title: string; stage_name: string; import_status: 'idle' | 'queued' | 'running' | 'done' | 'failed'
   import_summary: { found?: number; invited?: number; already_invited?: number; skipped?: number; skipped_people?: { name: string; reason: string }[]; emails_queued?: boolean; error?: string }
-  auto_import: boolean
+  auto_import: boolean; stage_id: string
 }
 
 /** Job page: invite everyone who is at a chosen stage in the connected system. */
@@ -81,8 +99,10 @@ export function ImportCandidates({ job }: { job: string }) {
   const links = useQuery({ queryKey: ['ats', 'links', job], queryFn: () => api.get<{ results: JobLink[] }>(`/api/integrations/job-links/?job=${job}`), refetchInterval: (q) => (q.state.data?.results.some((l) => ['queued', 'running'].includes(l.import_status)) ? 2000 : false) })
   const link = links.data?.results[0]
   const [open, setOpen] = useState(false)
-  const [stage, setStage] = useState('')
-  const [auto, setAuto] = useState(false)
+  // until somebody chooses, the dialog shows what is saved
+  const [picked, setStage] = useState<string | null>(null)
+  const [wanted, setAuto] = useState<boolean | null>(null)
+  const stage = picked ?? link?.stage_id ?? '', auto = wanted ?? link?.auto_import ?? false
   const stages = useQuery({ queryKey: ['ats', 'stages', link?.id], queryFn: () => api.get<{ results: { id: string; name: string }[] }>(`/api/integrations/job-links/${link!.id}/stages/`), enabled: open && Boolean(link) })
   const people = useQuery({ queryKey: ['ats', 'preview', link?.id, stage], queryFn: () => api.get<{ results: { application_id: string; name: string; email: string; already_invited: boolean }[] }>(`/api/integrations/job-links/${link!.id}/preview/?stage_id=${encodeURIComponent(stage)}`), enabled: open && Boolean(stage) })
   const { run, busy, error } = useAction(['ats', 'invites', 'jobs'])
@@ -102,7 +122,7 @@ export function ImportCandidates({ job }: { job: string }) {
           {people.error ? <Failed error={people.error} /> : people.data && <ul className="pick">{people.data.results.map((p) => <li key={p.application_id}><span>{p.name}<br /><small className="muted">{p.email}</small></span>{p.already_invited && <Tag>Invited</Tag>}</li>)}</ul>}
           <label className="check"><input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} /><span>Also invite people who reach this stage later</span></label>
           {error && <Note tone="bad">{error.message}</Note>}
-          <Button kind="ink" busy={busy} disabled={!stage || (!fresh && !auto)} onClick={() => void run(() => api.post(`/api/integrations/job-links/${link.id}/import/`, { stage_id: stage, auto_import: auto })).then((r) => r && setOpen(false))}>{fresh ? `Invite ${fresh}` : 'Save'}</Button>
+          <Button kind="ink" busy={busy} disabled={!stage || (!fresh && auto === link.auto_import && stage === link.stage_id)} onClick={() => void run(() => api.post(`/api/integrations/job-links/${link.id}/import/`, { stage_id: stage, auto_import: auto })).then((r) => { if (r) { setOpen(false); setStage(null); setAuto(null) } })}>{fresh ? `Invite ${fresh}` : 'Save'}</Button>
         </div>
       </Dialog>
     </div>

@@ -16,3 +16,6 @@ databaseChangeLog:
   - include: {file: 013-spaces-keys-schedule.sql, relativeToChangelogFile: true}
   - include: {file: 014-answers.sql, relativeToChangelogFile: true}
   - include: {file: 015-resume-always-needed.sql, relativeToChangelogFile: true}
+  - include: {file: 016-no-admin-site.sql, relativeToChangelogFile: true}
+  - include: {file: 017-seen-seconds.sql, relativeToChangelogFile: true}
+  - include: {file: 018-security-review.sql, relativeToChangelogFile: true}

@@ -8,7 +8,7 @@ import { cameraProblem, Stills } from './media'
 /** Opened on the candidate's phone from a QR code. Sends a picture every 1.5 s; nothing is recorded on the phone. */
 export default function SideCamera() {
   useTitle('Second camera')
-  const { session = '' } = useParams()
+  const session = encodeURIComponent(useParams().session ?? '')
   const token = useRef(location.hash.slice(1))
   const video = useRef<HTMLVideoElement>(null)
   const [state, setState] = useState<'idle' | 'on' | 'reconnecting' | 'over' | 'invalid'>('idle')

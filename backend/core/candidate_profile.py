@@ -16,7 +16,10 @@ def people(tenant, q: str = '') -> list[dict]:
     if q:
         qs = qs.filter(candidate_name__icontains=q) | qs.filter(candidate_email__icontains=q)
     rows = qs.values('candidate_email').annotate(n=Count('id', distinct=True), last=Max('created_at')).order_by('-last')[:200]
-    newest = {i.candidate_email: i for i in Interview.objects.filter(tenant=tenant, candidate_email__in=[r['candidate_email'] for r in rows]).order_by('created_at').select_related('job', 'scorecard')}
+    # one row per person, and only the columns the list shows: descriptions and plans are long
+    newest = {i.candidate_email: i for i in Interview.objects.filter(tenant=tenant, candidate_email__in=[r['candidate_email'] for r in rows])
+              .order_by('candidate_email', '-created_at').distinct('candidate_email').select_related('job', 'scorecard')
+              .only('candidate_email', 'candidate_name', 'job__title', 'scorecard__overall')}
     return [{'email': r['candidate_email'], 'name': newest[r['candidate_email']].candidate_name, 'interviews': r['n'], 'last': r['last'],
              'job': newest[r['candidate_email']].job.title if newest[r['candidate_email']].job else '',
              'overall': getattr(getattr(newest[r['candidate_email']], 'scorecard', None), 'overall', None)} for r in rows]

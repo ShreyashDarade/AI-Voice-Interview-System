@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from django.utils import timezone
 
 from accounts import encryption
+from core.db_release import hand_back_connection
 
 from .ashby_connector import AshbyAdapter
 from .ats_adapter import AtsAdapter
@@ -74,6 +75,7 @@ def using(conn: AtsConnection):
     """The adapter for a stored connection. The outcome is recorded on the connection."""
     try:
         with adapter_class(conn.provider)(credentials_of(conn)) as adapter:
+            hand_back_connection()                       # the vendor may take many seconds to answer
             yield adapter
     except AtsError as exc:
         fields = {'last_error': str(exc)[:300]}

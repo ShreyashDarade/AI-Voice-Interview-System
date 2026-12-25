@@ -30,7 +30,9 @@ _MAX_DEPTH = 200
 class _State:
     bold: bool = False
     size: float = 12.0
-    hidden: bool = False
+    marked: bool = False           # \\v, white and tiny text are three ways to hide; ending one does not end the others
+    white: bool = False
+    tiny: bool = False
     skip: bool = False
     uc: int = 1
     table: str = ""             # "colortbl" | "fldinst" | "listtext" | "header" | "footer"
@@ -80,7 +82,7 @@ def extract_rtf(data: bytes, deadline: Deadline) -> ExtractedDoc:
             field += t
         elif st.table == "listtext" or st.skip:
             return
-        elif st.hidden:
+        elif st.marked or st.white or st.tiny:
             b.hide(t, "hidden_run")
         else:
             parts.append((t, st.size, st.bold))
@@ -175,15 +177,14 @@ def extract_rtf(data: bytes, deadline: Deadline) -> ExtractedDoc:
             elif word == "b":
                 st.bold = value != 0
             elif word == "v":
-                st.hidden = value != 0
+                st.marked = value != 0
             elif word == "fs" and value:
                 st.size = value / 2
-                if st.size < 3:
-                    st.hidden = True
+                st.tiny = st.size < 3
             elif word == "cf":
-                st.hidden = value in white
+                st.white = value in white
             elif word == "plain":
-                st.bold, st.hidden, st.size = False, False, 12.0
+                st.bold, st.marked, st.white, st.tiny, st.size = False, False, False, False, 12.0
             elif word == "ls":
                 bullet = True
     flush()

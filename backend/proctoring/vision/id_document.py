@@ -15,7 +15,7 @@ import unicodedata
 import numpy as np
 
 from . import model_assets
-from .image_decoding import jpeg_dimensions
+from .image_decoding import BadFrame, decode_checked
 
 logger = logging.getLogger(__name__)
 
@@ -44,13 +44,10 @@ def _decode(data: bytes) -> np.ndarray | None:
     if not data or len(data) > MAX_BYTES:
         return None
     try:
-        w, h = jpeg_dimensions(data)
-    except Exception:       # noqa: BLE001 - BadFrame, or a truncated header: unusable either way
+        img = decode_checked(data, max_side=9000, max_pixels=40_000_000)
+    except BadFrame:
         return None
-    if min(w, h) < 64 or w * h > 40_000_000:
-        return None
-    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
-    if img is not None and max(img.shape[:2]) > MAX_SIDE:
+    if max(img.shape[:2]) > MAX_SIDE:
         s = MAX_SIDE / max(img.shape[:2])
         img = cv2.resize(img, (int(img.shape[1] * s), int(img.shape[0] * s)), interpolation=cv2.INTER_AREA)
     return img
@@ -118,14 +115,16 @@ def name_score(expected: str, words: list[str]) -> int:
     if not parts or not words:
         return 0
     found = {w for w in words if len(w) > 1}
-    total = 0.0
+    total, missing = 0.0, False
     for p in parts:
         if p in found:
             best = 100.0
         else:               # short names must be exact: "lee" is one letter from half the dictionary
             best = max((fuzz.ratio(p, w) for w in found), default=0.0) if len(p) > 3 else 0.0
         total += best * len(p)
-    return int(round(total / sum(len(p) for p in parts)))
+        missing |= best < 70
+    score = int(round(total / sum(len(p) for p in parts)))
+    return min(score, NAME_OK - 1) if missing else score          # "Christopher Smith" is not "Christopher Ng": a person decides
 
 
 def check_id_document(document_jpeg: bytes, face_jpeg: bytes, expected_name: str, *, model_dir=None) -> dict:
@@ -169,6 +168,7 @@ def check_id_document(document_jpeg: bytes, face_jpeg: bytes, expected_name: str
                 from .feature_extractor import VisionExtractor
                 live_emb = VisionExtractor._embed(worker.recognizer, live_img, live[0])
             if live_emb is not None:
+                out['live_embedding'] = [round(float(v), 6) for v in live_emb]
                 s = float(np.dot(doc_emb, live_emb))
                 out['similarity'] = round(s, 3)
                 out['face_match'] = True if s >= MATCH else False if s < MISMATCH else None

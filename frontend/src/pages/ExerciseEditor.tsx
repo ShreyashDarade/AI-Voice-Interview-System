@@ -7,6 +7,7 @@ import { Button, Input, Loading, Note, TextArea } from '../ui'
 const CodeEditor = lazy(() => import('../ui/CodeEditor'))
 const NAMES: Record<Language, string> = { python: 'Python', javascript: 'JavaScript' }
 const text = (t: Exercise['tests'][number]) => ({ args: JSON.stringify(t.args), expected: JSON.stringify(t.expected) })
+const blocked = (why?: string) => (el: HTMLInputElement | null) => el?.setCustomValidity(why ?? '')
 const parse = (s: string): unknown => { try { return JSON.parse(s) } catch { return undefined } }
 
 /** The task, its tests and a place to try a solution, because a wrong test would fail every candidate. */
@@ -22,7 +23,9 @@ export function ExerciseEditor({ value, onChange }: { value: Exercise; onChange:
   const save = (next: typeof rows) => {
     setRows(next)
     const tests = next.map((r) => ({ args: parse(r.args), expected: parse(r.expected) }))
-    if (tests.every((t) => Array.isArray(t.args) && t.expected !== undefined)) onChange({ ...value, tests: tests as Exercise['tests'] })
+    // a row that cannot be read keeps the form from being saved (see "blocked" below) instead of being dropped without a word
+    const ok = tests.every((t) => Array.isArray(t.args) && t.expected !== undefined)
+    onChange(ok ? { ...value, tests: tests as Exercise['tests'] } : { ...value })
   }
   const attempt = async () => {
     runner.current ??= new CodeRunner()
@@ -39,13 +42,13 @@ export function ExerciseEditor({ value, onChange }: { value: Exercise; onChange:
           const bad = { args: !Array.isArray(parse(r.args)), expected: parse(r.expected) === undefined }
           return (
             <div key={i} className="ex-test" data-ok={result?.cases[i]?.ok}>
-              <Input label="Arguments (a JSON list)" value={r.args} error={bad.args ? 'Write a JSON list, for example [[1, 2]]' : undefined} onChange={(e) => save(rows.map((x, k) => (k === i ? { ...x, args: e.target.value } : x)))} />
-              <Input label="Must return" value={r.expected} error={bad.expected ? 'Write a JSON value' : result?.cases[i] && !result.cases[i].ok ? result.cases[i].error ?? `Returned ${result.cases[i].got}` : undefined} onChange={(e) => save(rows.map((x, k) => (k === i ? { ...x, expected: e.target.value } : x)))} />
+              <Input label="Arguments (a JSON list)" ref={blocked(bad.args ? 'Write a JSON list, for example [[1, 2]]' : undefined)} value={r.args} error={bad.args ? 'Write a JSON list, for example [[1, 2]]' : undefined} onChange={(e) => save(rows.map((x, k) => (k === i ? { ...x, args: e.target.value } : x)))} />
+              <Input label="Must return" ref={blocked(bad.expected ? 'Write a JSON value, for example 3 or "text"' : undefined)} value={r.expected} error={bad.expected ? 'Write a JSON value' : result?.cases[i] && !result.cases[i].ok ? result.cases[i].error ?? `Returned ${result.cases[i].got}` : undefined} onChange={(e) => save(rows.map((x, k) => (k === i ? { ...x, expected: e.target.value } : x)))} />
               <Button kind="plain" size="icon" aria-label={`Remove test ${i + 1}`} disabled={rows.length === 1} onClick={() => save(rows.filter((_, k) => k !== i))}><Trash2 size={18} aria-hidden /></Button>
             </div>
           )
         })}
-        <div><Button size="s" disabled={rows.length >= 20} onClick={() => setRows([...rows, { args: '[]', expected: '' }])}><Plus size={16} aria-hidden />Add a test</Button></div>
+        <div><Button size="s" disabled={rows.length >= 20} onClick={() => save([...rows, { args: '[]', expected: '' }])}><Plus size={16} aria-hidden />Add a test</Button></div>
       </div>
       <details>
         <summary>Try the exercise yourself</summary>

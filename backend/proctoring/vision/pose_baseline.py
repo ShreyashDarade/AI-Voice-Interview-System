@@ -19,6 +19,8 @@ KEYS = ('yaw', 'pitch', 'gaze_h', 'gaze_v', 'area')
 
 
 class Baseline:
+    GIVE_UP_S = 25.0
+
     def __init__(self, duration_s: float = 6.0, min_samples: int = 6, max_yaw: float = 18.0, max_pitch: float = 22.0):
         self.duration_s = duration_s
         self.min_samples = min_samples
@@ -26,6 +28,7 @@ class Baseline:
         self._samples: dict[str, list[float]] = {k: [] for k in KEYS}
         self._start: float | None = None
         self._last: float | None = None
+        self._waited, self._previous = 0.0, None                 # seconds with a face in view and no usable pose
         self.values: dict[str, float] = {}
         self.spread: dict[str, float] = {}
         self.ready = False
@@ -38,6 +41,12 @@ class Baseline:
         face = features.get('primary')
         if features.get('n_faces') != 1 or face is None:
             return False
+        self._waited = min(self._waited + min(2.0, ts - self._previous if self._previous is not None else 0.0), 1e6)
+        self._previous = ts
+        if self._waited > self.GIVE_UP_S:
+            # never looking at the screen must not switch the attention checks off: an ordinary, straight pose is assumed
+            self.values, self.spread, self.ready = {k: 0.0 for k in KEYS}, {k: 0.0 for k in KEYS}, True
+            return True
         # somebody who looks around during calibration must not teach us that looking around is normal
         if abs(face.yaw) > self.max_yaw or abs(face.pitch) > self.max_pitch or abs(face.gaze_h) > 0.45 or face.gaze_v < -0.45 or face.blink > 0.5:
             return False

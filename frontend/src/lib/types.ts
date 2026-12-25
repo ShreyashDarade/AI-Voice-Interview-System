@@ -12,6 +12,8 @@ export interface Me {
   features: { email: boolean; test_mail: boolean; face_match: boolean }
   /** Purposes (voice, scoring, drafting) that no saved key can serve. Empty means interviews can run. */
   ai_missing: string[]
+  /** Results exist, so the app stays open even without a key. */
+  has_interviews: boolean
   languages: Record<string, string>
   policies: string[]
   accommodations: string[]
@@ -31,7 +33,7 @@ export interface Competency { name: string; description: string; weight: number;
 export interface Exercise { prompt: string; function: string; starter: { python?: string; javascript?: string }; tests: { args: unknown[]; expected: unknown }[] }
 export interface Question { text: string; competency: string; drafted_by_ai?: boolean; exercise?: Exercise | null }
 export interface CodeSubmission { question: number; language: 'python' | 'javascript'; code: string; results: { passed: number; total: number; output: string }; final: boolean; offset_ms: number }
-export interface Fairness { days: number; min_group: number; answers: number; dimensions: { key: string; label: string; withheld: number; groups: { group: string; decided: number; advanced: number; selection_rate: number; impact_ratio: number | null; average_score: number | null }[] }[] }
+export interface Fairness { min_group: number; step: number; answers: number; released_at: string | null; dimensions: { key: string; label: string; withheld: number; groups: { group: string; decided: number; advanced: number; selection_rate: number; impact_ratio: number | null; average_score: number | null }[] }[] }
 
 export interface Job {
   id: string; title: string; department: string; location: string; description: string

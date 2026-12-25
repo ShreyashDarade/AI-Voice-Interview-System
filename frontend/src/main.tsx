@@ -1,9 +1,9 @@
 import '@fontsource-variable/funnel-display'
 import '@fontsource-variable/funnel-sans'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { lazy, StrictMode, Suspense } from 'react'
+import { lazy, StrictMode, Suspense, useEffect, useRef } from 'react'
 import { createRoot } from 'react-dom/client'
-import { createBrowserRouter, Navigate, Outlet, RouterProvider, ScrollRestoration } from 'react-router'
+import { createBrowserRouter, Navigate, Outlet, RouterProvider, ScrollRestoration, useLocation } from 'react-router'
 import { ApiError } from './lib/api'
 import { followPointer } from './lib/ink'
 import './styles.css'
@@ -36,9 +36,20 @@ const [Login, Signup, Forgot, Reset, Verify, Join] = [page('Login'), page('Signu
 const Start = lazy(() => import('./pages/Start'))
 const HowItWorks = lazy(() => import('./pages/HowItWorks'))
 const Developers = lazy(() => import('./pages/Developers'))
+const PracticeAccount = lazy(() => import('./pages/Account'))
 const Plans = lazy(() => import('./pages/Plans'))
 
 function Root() {
+  const { pathname } = useLocation()
+  const first = useRef(true)
+  // A new page starts at its content for people who use a keyboard or a screen reader, unless a field there already took the focus.
+  useEffect(() => {
+    if (first.current) { first.current = false; return }
+    const main = document.getElementById('main')
+    if (!main || main.contains(document.activeElement)) return
+    main.tabIndex = -1
+    main.focus({ preventScroll: true })
+  }, [pathname])
   return (
     <>
       <a className="skip" href="#main">Skip to content</a>
@@ -97,6 +108,7 @@ const router = createBrowserRouter([{
         { index: true, element: <Practice /> },
         { path: 'key', element: <Setup practice /> },
         { path: 'plans', element: <Plans space="practice" /> },
+        { path: 'account', element: <PracticeAccount /> },
         { path: ':id', element: <PracticeResult /> },
       ],
     },

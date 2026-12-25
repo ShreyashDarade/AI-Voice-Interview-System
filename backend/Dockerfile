@@ -13,13 +13,13 @@ COPY backend/requirements.txt ./
 RUN pip install -r requirements.txt
 
 COPY backend/ ./
-RUN mkdir -p models media staticfiles && chown -R app:app /app
+RUN mkdir -p models media && chown -R app:app /app
 USER app
 
 # Values that only satisfy settings.py while building; nothing connects.
 ENV SECRET_KEY=build STORED_SECRETS_KEY=only-while-building-the-image-0000 DATABASE_URL=postgres://build:build@127.0.0.1/build
 # the models are part of the repository; this verifies their checksums
-RUN python manage.py fetch_models && python manage.py collectstatic --noinput
+RUN python manage.py fetch_models
 ENV SECRET_KEY= STORED_SECRETS_KEY= DATABASE_URL=
 
 EXPOSE 8000

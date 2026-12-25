@@ -28,9 +28,11 @@ import logging
 import struct
 import time
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
+from autobahn.exception import Disconnected
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
 from django.conf import settings
@@ -58,6 +60,10 @@ MAX_PAYLOAD_BYTES = 32_768
 MAX_EVENT_DATA_BYTES = 2_048
 STATE_SAVE_INTERVAL_S = 15
 TICK_INTERVAL_S = 4
+MAX_BAD_MESSAGES = 50
+CHECK_LIMIT_S = 30 * 60
+CLOSE_SILENT = 4008
+CLIENT_SHARE = 300                       # of the 500 places in the queue of events
 HEARTBEAT_DB_INTERVAL_S = 8
 SIDE_CAMERA_TIMEOUT_S = 15
 
@@ -96,9 +102,48 @@ class ProctorMixin:
     session_id: str | None = None
     _noted: dict
     runtime: rt.SessionRuntime | None = None
-    active_sockets = 0
+    active_sockets = 0                       # of this process, all kinds of interview sockets
+    by_tenant: Counter = Counter()
+    _left = False
+    _bad = 0
+    _alive_at = _screen_at = 0.0
+    _frame_task = None
+    _tasks: tuple = ()
 
     # -- lifecycle ----------------------------------------------------------------
+    async def __call__(self, scope, receive, send):
+        """Whatever ends this consumer, its place is given back. Channels does not call ``disconnect`` after an exception."""
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if not self._left:
+                await self.disconnect(1011)
+
+    async def receive(self, text_data=None, bytes_data=None):
+        """Messages come from the candidate's side. A message nobody can handle is an answer, not the end of the process."""
+        try:
+            now = time.time()
+            if self.session_id is not None and now - self._alive_at >= 5:
+                # Whatever arrives shows that the page is there. If only its own "heartbeat" counted, leaving that one message out would
+                # pause the checks while the interview went on.
+                self._alive_at = now
+                self.feed('__heartbeat__', {}, 'client')
+            await self.on_message(text_data, bytes_data)
+        except Exception as exc:                   # noqa: BLE001
+            self._bad += 1
+            if self._bad <= 3:
+                logger.warning('message refused (%s)', type(exc).__name__)
+            if self._bad > MAX_BAD_MESSAGES:
+                return await self.close(code=CLOSE_BAD_TOKEN)
+            await self.send_json({'type': 'error', 'code': 'bad_message'})
+
+    @classmethod
+    def full_for(cls, tenant_id) -> bool:
+        """No team may take every place: beyond half of them, one has to stay free for somebody else."""
+        places = settings.MAX_CONCURRENT_INTERVIEWS
+        free, mine = places - cls.active_sockets, cls.by_tenant[tenant_id]
+        return free <= 0 or (places > 1 and mine >= (places + 1) // 2 and free <= max(1, places // 4))
+
     async def refuse(self, code: int) -> None:
         await self.close(code=code)
 
@@ -113,7 +158,7 @@ class ProctorMixin:
         url = self.scope['url_route']['kwargs']
         if s is None or str(url.get('session_id') or url.get('interview_id')) not in (str(s.id), str(s.interview_id)):
             return await self.refuse(CLOSE_UNKNOWN)
-        if ProctorMixin.active_sockets >= settings.MAX_CONCURRENT_INTERVIEWS:
+        if self.full_for(s.tenant_id):
             metrics.SOCKETS_REFUSED.inc()
             return await self.refuse(CLOSE_FULL)
         self.conn_id = str(uuid.uuid4())
@@ -124,8 +169,9 @@ class ProctorMixin:
         except services.ProctorError:
             return await self.refuse(CLOSE_ENDED)
 
-        self.session_id, self._noted = sid, {}
+        self.session_id, self._noted, self._tenant_id, self._opened = sid, {}, s.tenant_id, time.time()
         ProctorMixin.active_sockets += 1
+        ProctorMixin.by_tenant[self._tenant_id] += 1
         metrics.SOCKETS.inc()
         await self._subscribe('group_add', sid)
         self.runtime = RUNTIMES.get(sid) or await db(rt.build_runtime)(s)
@@ -153,14 +199,18 @@ class ProctorMixin:
             return
         sid, self.session_id = self.session_id, None
         ProctorMixin.active_sockets -= 1
+        ProctorMixin.by_tenant[self._tenant_id] -= 1
+        if ProctorMixin.by_tenant[self._tenant_id] <= 0:
+            del ProctorMixin.by_tenant[self._tenant_id]
         metrics.SOCKETS.dec()
         for t in (*self._tasks, *([self._frame_task] if self._frame_task else [])):
             t.cancel()
         await self._subscribe('group_discard', sid)
-        self.runtime.users -= 1
-        if self.runtime.users <= 0:
-            RUNTIMES.pop(sid, None)
-        await db(services.save_runtime_state)(sid, *self.runtime.take_state())
+        if self.runtime is not None:
+            self.runtime.users -= 1
+            if self.runtime.users <= 0:
+                RUNTIMES.pop(sid, None)
+            await db(services.save_runtime_state)(sid, *self.runtime.take_state())
         await db(services.connection_lost)(sid, self.conn_id)
 
     async def _subscribe(self, action: str, sid: str) -> None:
@@ -168,6 +218,12 @@ class ProctorMixin:
             await getattr(self.channel_layer, action)(session_push.group(sid), self.channel_name)
         except Exception:                      # noqa: BLE001 - without the push layer, polling still delivers every change
             logger.warning('push layer unreachable (%s)', action)
+
+    async def send(self, *args, **kwargs) -> None:
+        try:
+            await super().send(*args, **kwargs)
+        except Disconnected:
+            pass                                   # the browser went away a moment ago; `disconnect` follows
 
     async def send_json(self, data: dict) -> None:
         await self.send(text_data=json.dumps(data, default=str))
@@ -205,7 +261,9 @@ class ProctorMixin:
                     {'type': 'error', 'code': 'frame_too_large', 'max_bytes': cfg['MAX_FRAME_BYTES']}))
             return
         if tag == TAG_SCREEN:
-            self.runtime.handle_screen(data)
+            if now - self._screen_at >= 1.0:                 # the page sends one every 4 s
+                self._screen_at = now
+                self.runtime.handle_screen(data)
         elif tag == TAG_CAMERA and len(data) > 16:
             busy = self._frame_task is not None and not self._frame_task.done()
             if busy or not self.runtime.allow_frame(now, cfg['MAX_FRAME_RATE_HZ']):
@@ -238,6 +296,8 @@ class ProctorMixin:
     # -- inbound: events ----------------------------------------------------------
     def feed(self, kind: str, data: dict, origin: str = 'server', ts: float | None = None) -> None:
         """Queue one event for the pipeline. Order is kept; the queue is bounded."""
+        if origin == 'client' and self._events.qsize() > CLIENT_SHARE:
+            return                                 # room for what the server itself notices, however much the page sends
         try:
             self._events.put_nowait((kind, data, origin, ts if ts is not None else time.time()))
         except asyncio.QueueFull:
@@ -275,7 +335,11 @@ class ProctorMixin:
     async def complete(self, reason: str = 'candidate_completed') -> None:
         # counts must be stored first: the final verdict depends on how much video was analysed
         await db(services.save_runtime_state)(self.session_id, *self.runtime.take_state())
-        s = await db(services.complete_session)(self.session_id, reason)
+        try:
+            s = await db(services.complete_session)(self.session_id, reason)
+        except services.ProctorError as exc:            # during the camera check there is nothing to finish
+            await self.send_json({'type': 'error', 'code': exc.code})
+            return
         await self._apply_status('ended', s)
 
     async def _on_batch(self, data: dict) -> None:
@@ -347,6 +411,10 @@ class ProctorMixin:
                 if status is None or status.status != 'ok':
                     await self._apply_status(status.status if status else 'ended', status.session if status else None)
                     return
+                if status.session.started_at is None and now - self._opened > CHECK_LIMIT_S:
+                    return await self.close(code=CLOSE_NOT_STARTED)            # the camera check is not a place to stay
+                if status.session.state == ProctorSession.State.PAUSED and now - self._alive_at > TICK_INTERVAL_S * 3:
+                    return await self.close(code=CLOSE_SILENT)                 # a page that says nothing connects again when it is back
                 if status.session.state == ProctorSession.State.ACTIVE:
                     await self._apply(await asyncio.to_thread(self.runtime.tick, now))
                 await self._check_side_camera(status.session, now)
@@ -380,9 +448,10 @@ class ProctorConsumer(ProctorMixin, AsyncWebsocketConsumer):
             await self.proctor_ready(s)
 
     async def disconnect(self, code):
+        self._left = True
         await self.proctor_disconnect()
 
-    async def receive(self, text_data=None, bytes_data=None):
+    async def on_message(self, text_data, bytes_data):
         if self.session_id is None:
             return
         if bytes_data:

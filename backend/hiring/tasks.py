@@ -11,13 +11,12 @@ from django.utils import timezone
 from procrastinate import RetryStrategy
 from procrastinate.contrib.django import app
 
-from api import metrics
 from core.models import CompetencyScore, Interview, Scorecard
 from llm import LLMUnavailable
 
 from . import schedule_services as schedule
 from . import services
-from .models import Invite
+from .models import Invite, Job
 
 logger = logging.getLogger(__name__)
 SCORING_ATTEMPTS = 4
@@ -32,6 +31,11 @@ def finish_interview(interview_id: str):
     Invite.objects.filter(interview=interview).update(status=Invite.Status.FINISHED)
     if (interview.plan or {}).get('competencies'):
         request_scoring(interview)
+
+
+def _final_code(interview: Interview) -> list:
+    """The last submission of each exercise: the one reviewers see."""
+    return list({s.question: s for s in interview.submissions.filter(final=True).order_by('id')}.values())
 
 
 def request_scoring(interview: Interview) -> None:
@@ -51,11 +55,10 @@ def score_interview(context, interview_id: str):
     try:
         result = transcript_scoring.score_interview(ModelFactory(interview.tenant), list(interview.turns.all()), interview.plan,
                                          interview.get_experience_level_display(), interview.candidate_name,
-                                         list(interview.submissions.filter(final=True)))
+                                         _final_code(interview))
     except LLMUnavailable as exc:
         if context.job.attempts < SCORING_ATTEMPTS:
             raise
-        metrics.SCORING.labels('failed').inc()
         Scorecard.objects.filter(interview=interview).update(status=Scorecard.Status.FAILED, error=str(exc)[:255], updated_at=timezone.now())
         services.notify_scored(interview, 'failed', None)
         return
@@ -70,7 +73,6 @@ def score_interview(context, interview_id: str):
         if result and (interview.plan or {}).get('practice'):
             Scorecard.objects.filter(pk=card.pk).update(coaching=None)
             coach_practice.defer(interview_id=str(interview.id))
-    metrics.SCORING.labels(status).inc()
 
 
 @app.task(name='interviews.coach', queue='ai', pass_context=True,
@@ -82,7 +84,7 @@ def coach_practice(context, interview_id: str):
     if interview is None:
         return
     try:
-        advice = coach(ModelFactory(interview.tenant), list(interview.turns.all()), list(interview.submissions.filter(final=True)), interview.plan, interview.language)
+        advice = coach(ModelFactory(interview.tenant), list(interview.turns.all()), _final_code(interview), interview.plan, interview.language)
     except LLMUnavailable as exc:
         if context.job.attempts < SCORING_ATTEMPTS:
             raise
@@ -138,8 +140,11 @@ def remind(timestamp: int):
     if not settings.EMAIL_ENABLED:
         return
     now = timezone.now()
-    for inv in Invite.objects.filter(status__in=[Invite.Status.CREATED, Invite.Status.OPENED], interview=None, reminded_at=None,
+    for inv in Invite.objects.filter(status__in=[Invite.Status.CREATED, Invite.Status.OPENED], interview=None, reminded_at=None, job__status=Job.Status.OPEN,
                                      emailed_at__lt=now - timedelta(days=1), expires_at__range=(now, now + timedelta(days=1))):
         Invite.objects.filter(pk=inv.pk).update(reminded_at=now)
         # the original link cannot be recovered from its hash, so the reminder carries a new one
-        services.renew_invite(inv, days=2)
+        try:
+            services.renew_invite(inv, days=None)
+        except services.HiringError:
+            continue                               # started or withdrawn a moment ago

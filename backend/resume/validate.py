@@ -54,7 +54,8 @@ class Limits:
     max_zip_member_bytes: int = 32 * 1024 * 1024
     max_zip_ratio: float = 200.0          # per-member uncompressed/compressed
     ratio_floor_bytes: int = 1024 * 1024  # ratio only enforced above this size
-    max_text_chars: int = 400_000       # extracted text beyond this is dropped (warning ``text_truncated``)
+    max_text_chars: int = 150_000       # extracted text beyond this is dropped (warning ``text_truncated``); 20 full pages have 80,000
+    max_lines: int = 5_000
     max_line_chars: int = 4_000
 
 
@@ -289,7 +290,8 @@ def safe_read_member(zf: zipfile.ZipFile, name: str, limits: Limits) -> bytes:
 
 # --------------------------------------------------------------------------- PDF scan
 
-_STREAM_RE = re.compile(rb"stream\r?\n.*?endstream", re.S)
+#: not the "stream" in "endstream": otherwise a stream that contains that word would hide the objects after it
+_STREAM_RE = re.compile(rb"(?<!end)stream\r?\n.*?endstream", re.S)
 _NAME_PATTERNS = {
     "JavaScript": re.compile(rb"/JavaScript(?![A-Za-z0-9#])"),
     "JS": re.compile(rb"/JS(?![A-Za-z0-9#])"),

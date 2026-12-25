@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 # MediaPipe / TFLite log to stderr on import
@@ -55,16 +56,16 @@ CORS_ALLOW_CREDENTIALS = True
 CSRF_TRUSTED_ORIGINS = sorted({APP_BASE_URL, *CORS_ALLOWED_ORIGINS})
 #: Reverse proxies between the client and this process. Client IPs are read from X-Forwarded-For only when > 0.
 NUM_PROXIES = int(os.getenv('NUM_PROXIES', '0'))
+#: The same for django-allauth, which limits sign-ins, sign-ups and password letters per address.
+ALLAUTH_TRUSTED_PROXY_COUNT = NUM_PROXIES
 
 INSTALLED_APPS = [
     'daphne',
     'channels',
-    'django.contrib.admin',
     'django.contrib.auth',
     'django.contrib.contenttypes',
     'django.contrib.sessions',
     'django.contrib.messages',
-    'django.contrib.staticfiles',
     'allauth',
     'allauth.account',
     'allauth.headless',
@@ -83,7 +84,6 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.security.SecurityMiddleware',
-    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -93,13 +93,14 @@ MIDDLEWARE = [
     'allauth.account.middleware.AccountMiddleware',
     'django_structlog.middlewares.RequestMiddleware',
     'api.metrics.MetricsMiddleware',
+    'api.private_responses.private_responses',
 ]
 
 ROOT_URLCONF = 'config.urls'
 ASGI_APPLICATION = 'config.asgi.application'
 TEMPLATES = [{
     'BACKEND': 'django.template.backends.django.DjangoTemplates',
-    'DIRS': [],
+    'DIRS': [BASE_DIR / 'templates'],          # the text of django-allauth's letters
     'APP_DIRS': True,
     'OPTIONS': {'context_processors': [
         'django.template.context_processors.request',
@@ -120,10 +121,11 @@ if not DEBUG:
     SECURE_SSL_REDIRECT = env_bool('SECURE_SSL_REDIRECT', True)
     # Probes and scrapers reach the container over plain HTTP; redirecting them marks healthy replicas as down.
     SECURE_REDIRECT_EXEMPT = [r'^api/health/', r'^metrics$']
-    SESSION_COOKIE_SECURE = CSRF_COOKIE_SECURE = SECURE_SSL_REDIRECT
-    SECURE_HSTS_SECONDS = int(os.getenv('SECURE_HSTS_SECONDS', '31536000')) if SECURE_SSL_REDIRECT else 0
-    SECURE_HSTS_SECONDS = 31536000 if SECURE_SSL_REDIRECT else 0
-    SECURE_HSTS_INCLUDE_SUBDOMAINS = SECURE_HSTS_PRELOAD = SECURE_SSL_REDIRECT
+    # also when somebody else does the redirecting: what matters is how visitors reach the site
+    SESSION_COOKIE_SECURE = CSRF_COOKIE_SECURE = SECURE_SSL_REDIRECT or APP_BASE_URL.startswith('https://')
+    SECURE_HSTS_SECONDS = int(os.getenv('SECURE_HSTS_SECONDS', '31536000')) if SESSION_COOKIE_SECURE else 0
+    # for the other names of the domain only when its owner says so
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = SECURE_HSTS_PRELOAD = env_bool('SECURE_HSTS_INCLUDE_SUBDOMAINS')
 
 # --- database ----------------------------------------------------------------------
 # PostgreSQL only: row locks, the job queue and the Liquibase changelog all depend on it.
@@ -139,8 +141,9 @@ DATABASES['default']['CONN_HEALTH_CHECKS'] = True      # a pooled connection to 
 DATABASES['default']['CONN_MAX_AGE'] = 0      # required with the pool, and advised by Django under ASGI
 DATABASES['default'].setdefault('OPTIONS', {}).update({
     'connect_timeout': 4,
-    'pool': {'min_size': int(os.getenv('DB_POOL_MIN', '2')), 'max_size': int(os.getenv('DB_POOL_MAX', '16')),
-             'timeout': 10, 'max_lifetime': 1800},
+    # for the servers and the worker; a single command would only wait for the pool's threads when it ends
+    'pool': (Path(sys.argv[0]).name != 'manage.py' or 'procrastinate' in sys.argv) and {
+        'min_size': int(os.getenv('DB_POOL_MIN', '2')), 'max_size': int(os.getenv('DB_POOL_MAX', '16')), 'timeout': 10, 'max_lifetime': 1800},
     'options': f"-c statement_timeout={int(os.getenv('DB_STATEMENT_TIMEOUT_MS', '30000'))}",
 })
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
@@ -148,7 +151,7 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 # Liquibase owns the schema (db/changelog). `None` tells Django these apps have no migrations, so `manage.py migrate`
 # creates no tables and only runs post_migrate (content types and permissions). `manage.py schema_check` finds drift.
 MIGRATION_MODULES = {label: None for label in (
-    'admin', 'auth', 'contenttypes', 'sessions', 'account', 'procrastinate', 'accounts', 'core', 'hiring', 'integrations', 'proctoring')}
+    'auth', 'contenttypes', 'sessions', 'account', 'procrastinate', 'accounts', 'core', 'hiring', 'integrations', 'proctoring')}
 
 # --- redis (optional) / cache / channel layer --------------------------------------
 REDIS_URL = os.getenv('REDIS_URL', '')
@@ -163,14 +166,10 @@ else:
     CHANNEL_LAYERS = {'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}}
 
 # --- files -------------------------------------------------------------------------
-STATIC_URL = '/static/'
-STATIC_ROOT = BASE_DIR / 'staticfiles'
 MEDIA_ROOT = Path(os.getenv('MEDIA_ROOT') or BASE_DIR / 'media')
 MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
 STORAGES = {
     'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
-    'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage' if DEBUG
-                    else 'whitenoise.storage.CompressedManifestStaticFilesStorage'},
 }
 if os.getenv('S3_BUCKET'):
     STORAGES['default'] = {'BACKEND': 'storages.backends.s3.S3Storage', 'OPTIONS': {
@@ -206,9 +205,14 @@ EMAIL_BACKEND = f"django.core.mail.backends.{'filebased' if TEST_MAIL else 'smtp
 
 ACCOUNT_LOGIN_METHODS = {'email'}
 ACCOUNT_REAUTHENTICATION_TIMEOUT = 15 * 60               # changing keys or access after this asks for the password again
+# The password can be reset through an address, so a borrowed session must not be able to add one: one address per account, and
+# changes to the account ask for the password again as well.
+ACCOUNT_MAX_EMAIL_ADDRESSES = 1
+ACCOUNT_REAUTHENTICATION_REQUIRED = True
 ACCOUNT_SIGNUP_FIELDS = ['email*', 'password1*']
 ACCOUNT_EMAIL_VERIFICATION = 'mandatory' if EMAIL_ENABLED else 'none'
 ACCOUNT_EMAIL_NOTIFICATIONS = EMAIL_ENABLED
+ACCOUNT_EMAIL_SUBJECT_PREFIX = 'AI Voice Interview: '
 HEADLESS_ONLY = True
 HEADLESS_CLIENTS = ('browser',)
 HEADLESS_FRONTEND_URLS = {
@@ -276,7 +280,7 @@ PROCTOR = {
 }
 
 # --- background jobs -----------------------------------------------------------------
-PROCRASTINATE_IMPORT_PATHS = ['proctoring.tasks', 'hiring.tasks', 'integrations.tasks']
+PROCRASTINATE_IMPORT_PATHS = ['accounts.tasks', 'proctoring.tasks', 'hiring.tasks', 'integrations.tasks']
 
 # --- observability -------------------------------------------------------------------
 METRICS_TOKEN = os.getenv('METRICS_TOKEN', '')          # bearer token for /metrics; empty = loopback only

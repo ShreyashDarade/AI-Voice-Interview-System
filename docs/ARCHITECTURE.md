@@ -11,6 +11,19 @@ exercises. The recruiter gets a recording, a
 transcript, a drafted scorecard with verified quotes and a list of integrity observations, and records a decision. External
 systems do the same through the API and webhooks.
 
+| Functional requirement | Where |
+|---|---|
+| One account, two spaces: hiring team (owner, recruiter, reviewer) and student practice | 4.12, 4.14 |
+| Jobs with rubric and questions, drafted by AI, edited by people; coding exercises | 4.8 |
+| Invitations by link, at any time or at a fixed one; new link, withdraw, reschedule | 4.13 |
+| Resume needed for every interview, read completely, orders to an AI inside it removed | 4.9 |
+| Spoken interview in 24 languages that survives lost connections and a failing model | 4.3 |
+| Live warnings with pictures; observations for a person to judge | 4.7 |
+| Scorecard whose quotes are checked; decisions only by people; feedback letter; candidate profile | 4.5 |
+| Bring your own AI key; one switch changes the provider; a cap protects the bill | 4.6 |
+| Applicant tracking systems, API, signed webhooks | 4.10 |
+| Erase an interview, a person, an invitation or a whole space; automatic deletion after a set time | 4.17 |
+
 **Targets.** Assumed, because nobody has given numbers yet. Change them here first, then redo section 2.
 
 | | Target |
@@ -37,8 +50,16 @@ systems do the same through the API and webhooks.
 **Conclusion.** The bottleneck is CPU for camera analysis, then the provider's session quota. The database is not close to a
 limit. So the API tier scales out, and PostgreSQL stays one primary with a standby for failover.
 
-*70 ms is a planning figure.* One browser session measured 135 ms per frame, queueing included, on a development PC that other jobs
-kept at 100% CPU. Measure `proctor_frame_seconds` on your own hardware. `MAX_CONCURRENT_INTERVIEWS=20` per process means 40 frames/s,
+*70 ms is a planning figure.* Measured on the development PC (12 threads, busy with other work at the same time) with
+two API processes, real camera pictures over sockets and eight people using the app:
+
+| Interviews at once | Frames analysed / skipped | Candidate counted as seen | Lists of the app, half / 95% |
+|---|---|---|---|
+| 4 | 171 / 59 | 95% of the time | 0.2 s / 0.6 s |
+| 6 | 229 / 115 | not measured | 0.2 s / 0.9 s |
+| 10 | 329 / 250 | not measured | 0.3 s / 1.1 s |
+
+No socket was lost and no request failed in any of the three. Measure `proctor_frame_seconds` on your own hardware. `MAX_CONCURRENT_INTERVIEWS=20` per process means 40 frames/s,
 or about 3 cores: plan 4 vCPUs per replica and 8 + 1 replicas for the peak above.
 
 ## 3. High-level design
@@ -81,6 +102,44 @@ or about 3 cores: plan 4 vCPUs per replica and 8 + 1 replicas for the peak above
 | Webhooks | Standard Webhooks signatures | Receivers verify with an existing library |
 | Observability | Prometheus, structlog JSON, Sentry | Alerts in `deploy/alerts.yml` |
 
+### 3.1 What is redundant, and what is not
+
+| Part | Copies | When one is lost |
+|---|---|---|
+| API | 2 or more behind the balancer | requests go to the other one; candidates reconnect by themselves. Tried: the process of a running interview was killed and the interview went on |
+| Worker | 2 | a job of a killed worker starts again within a minute (`jobs.rescue`) |
+| PostgreSQL | 1, or primary and standby with `docker-compose.ha.yml` | standby takes over; without it, restore the hourly dump |
+| Redis | 0 or 1, optional | sockets poll every 4 s and rate limits open; nothing is stored only there |
+| Web server | 1 per host | holds no state; run one per host behind the load balancer or CDN of your provider |
+| AI provider | every provider with a key | the next model, then the next provider, also in the middle of an interview |
+
+One computer with a tunnel (section 3.3) has two API processes, but one of everything else. It is for trials and small teams.
+
+### 3.2 What is cached, and what is not
+
+| Data | Where | How long |
+|---|---|---|
+| Web app files (names contain a hash) | browser and CDN | 1 year, immutable |
+| Python for coding exercises (12 MB) | browser and CDN | 7 days |
+| Pages (`index.html`) | nowhere, checked with an ETag | a new version shows at the next load |
+| Answers of the API | nowhere (`private, no-store`) | they are about one person or team |
+| Lists in the open app | memory of the browser (TanStack Query) | 10 to 60 s; every change of one's own refreshes what it touches |
+| Vision models, session baseline | memory of the API process | the life of the process or session |
+| Rate-limit counters | Redis, or a PostgreSQL table | their window |
+
+There is no cache in front of the database on purpose: the estimate is 100 to 200 small indexed queries a second, and a stale verdict or
+decision would be worse than a slow one. If analytics becomes heavy, cache it per team for 60 s or move it to a read replica first.
+
+### 3.3 On one computer, through Cloudflare
+
+```
+ visitor --HTTPS--> Cloudflare --tunnel--> cloudflared --> Caddy 127.0.0.1:8080 --+--> API 127.0.0.1:8011
+                                                             web app, headers     +--> API 127.0.0.1:8012 --> PostgreSQL <-- worker
+```
+
+`deploy/publish.py` starts and watches all of it. No port is open to the network. The visitor's address comes from the header that Cloudflare
+sets, and anything a visitor claims about it is discarded.
+
 ## 4. Low-level design
 
 ### 4.1 Who owns a session
@@ -90,6 +149,7 @@ or about 3 cores: plan 4 vCPUs per replica and 8 + 1 replicas for the peak above
 * **attach** sets the new owner, resumes a paused session and tells the previous owner to close (4009).
 * **disconnect** pauses the session only if the closing socket is still the owner. A late disconnect of a replaced socket, on this
   replica or another, therefore changes nothing.
+* **start** happens once. Coming back after a break never starts a session again, so the gap, its length and the original start stay on record.
 * **heartbeat** answers `ok`, `replaced` or `ended`, and resumes a session that was paused for silence.
 * A change made elsewhere (recruiter ends the interview, another replica takes over) is **pushed** through the channel layer and
   **polled** every 4 seconds. The push is for speed, the poll for correctness.
@@ -162,8 +222,10 @@ decision, so a verdict can be reproduced from the log.
 
 * **Risk:** `points = weight x confidence`, one count per cooldown, caps per category, a live score that decays and a cumulative one
   that does not. Strikes and thresholds escalate warn, flag, terminate, and never step back.
-* **Fails closed:** a session does not start when its policy needs video and the models are missing. A clear verdict needs at least
-  60% of the expected frames (`min_video_coverage`); otherwise a person decides.
+* **Fails closed:** a session does not start when its policy needs video and the models are missing. A clear verdict needs the candidate
+  in the picture for at least 60% of the time (`min_video_coverage`); otherwise a person decides. Time is counted, not frames: what a busy server
+  skips does not count against the candidate.
+* **Ended by a person is not a broken rule:** when the team or an integrator ends an interview, the verdict is what was observed until then.
 * **Fair:** gaze is measured against the candidate's own resting position. Accommodations switch off specific rules and appear in the report.
 * **Tamper-evident:** each event's hash covers the previous one, a database trigger rejects updates, and webhooks carry the newest hash.
 
@@ -223,7 +285,8 @@ decision (or that there is none yet) and a link back. Integrity data is never se
 ### 4.11 Fairness report
 
 After the interview a candidate may answer three voluntary questions. `core/fairness_report.py` turns them into selection rates and impact
-ratios per group. Reviewers never see single answers, and small groups are withheld.
+ratios per group. Reviewers never see single answers, and small groups are withheld. The figures have no filters and change only after ten more
+people were decided on: two reports that differ by one person would give that person's answer away.
 
 ### 4.12 Practice for students (`hiring/practice_services.py`, `llm/practice_coaching.py`)
 
@@ -232,8 +295,8 @@ space it means in the `X-Space` header, and the server checks membership. Behind
 invite in the student's own space, so the interview room, resumes, coding and scoring are the same code as for hiring.
 
 * **Separation:** `HasTenant` lets a practice space reach only views that name it in `tenant_kinds`; companies cannot call `/api/practice/`.
-* **No judgement:** the `practice` policy never warns or ends an interview, keeps no pictures and runs no biometric check. What a company might
-  have noticed is shown to the student as a tip.
+* **No judgement:** under the `practice` policy a student sees the same warnings and pictures as a candidate, but nothing counts as a strike or ends the
+  round, and no biometric check runs. What a company would have noticed is shown as a tip, only to the student.
 * **Coaching:** after the scorecard a second job writes, per answer, what worked, what to change and a stronger version built only from what the
   student said, with [gaps] where a fact is missing. It is stored in `core_scorecard.coaching`.
 * **Keys:** students bring their own AI key as well.
@@ -250,8 +313,11 @@ page counts down in their own time zone.
 |---|---|---|
 | Student | session cookie + CSRF | their own practice space; no jobs, invites, analytics or API key |
 | Owner, recruiter, reviewer | session cookie + CSRF | their organisation; writes by role |
+| Everybody signed in | session cookie + CSRF | their password; leave a team; delete their account once they have no space |
 | Integrator | `Bearer px_...` | their organisation; cannot record decisions, manage members or change keys |
 | Candidate | invitation link, then a 4-hour token for one session | that interview only |
+
+Changing keys, members, the webhook address or deleting a space asks for the password again. There is no admin site.
 
 Endpoints are closed by default (`HasTenant`), and another organisation's object is a 404. Rate limits are shared between processes and
 take a lock per caller, so a parallel burst cannot pass them.
@@ -265,6 +331,27 @@ take a lock per caller, so a parallel burst cannot pass them.
 
 **When the database grows:** a larger primary first; then a read replica for analytics and reports; then monthly partitions of
 `proctoring_proctorevent`; sharding by `tenant_id` last. Every table already leads to a tenant.
+
+### 4.16 What a hostile candidate or account can and cannot do
+
+Everything from a browser is treated as made up. The limits are enforced on the server:
+
+* **Sockets.** A message nobody can handle never costs a place: places are given back however a socket ends. One team can take half of the places,
+  then one stays free for others. Sound faster than speech, screen pictures more than once a second and events beyond their share of the queue are dropped.
+* **Signs of life** are whatever arrives, not only the page's own heartbeat. A screen that is never mentioned counts as not shared.
+* **Pictures.** The size is read before anything is decoded, and a JPEG with bytes in unusual places is refused. A second camera counts only while new
+  pictures arrive. Small things a candidate can cause at will use at most half of the picture budget.
+* **Texts and files.** Patterns that run on strangers' text are bounded. A resume is read in a process of its own (four at a time, 30 s), counted in elements, lines and
+  pages before memory is used, and stored under an ending that says what it is. Macros and parts loaded from elsewhere are refused.
+* **The team's AI bill.** Six resume uploads per link, five submissions per exercise, 60 returns, and the time limit is checked before a paid session opens.
+* **Settings from other software** (`policy_overrides`) are checked for name, type and range, and the detectors are built once before anything is stored.
+* **Waiting** for a model, a file parser, a vendor or a name server never holds a database connection.
+
+### 4.17 Erasure
+
+`hiring/services.py` has one function each for an interview, an invitation that was never used, and a person; every endpoint calls them, so none
+forgets the resume or the recording. Deleting a space closes it at once (members, keys and links stop working) and a job erases the files and
+rows; the job can be repeated when it was interrupted. `proctoring.purge` does the same every night for whatever is past its date.
 
 ## 5. Failure behaviour
 
@@ -283,8 +370,9 @@ take a lock per caller, so a parallel burst cannot pass them.
 * **Vision runs inside the API process.** That saves moving frames, but ties sockets to CPU. If replicas become expensive, split the
   extractor into its own service: `FeatureExtractor` is the seam.
 * **Liquibase and Django models are written separately.** `manage.py schema_check` fails when they disagree; CI runs it.
-* **EfficientDet-Lite0 stays the object detector.** D-FINE-N and RF-DETR Nano were measured on 35 photos: not clearly better, 7 to 15 times slower.
+* **RF-DETR Nano instead of the faster EfficientDet-Lite0.** It finds 76 % instead of 42 % of the phones in 266 photos and raises far fewer false alarms, for
+  about 0.2 s of CPU per look. It therefore looks every 1.5 s, not at every frame.
 * **Announced, not built:** paid plans. The page exists and says "Coming soon"; there is no payment service behind it.
 * **Not built:** deepfake detection (no model with clear terms and evidence), a locked-down browser (needs an installed program), interviews by
   phone, authenticity checks of ID documents (needs a verification service).
-* **Built but not run:** the Compose files, S3 storage, e-mail delivery, a load test, and writing to a real ATS account.
+* **Built but not run:** the Compose files, S3 storage, and writing to a real ATS account.

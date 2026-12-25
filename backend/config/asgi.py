@@ -16,6 +16,7 @@ django_app = get_asgi_application()          # initialise Django before importin
 from django.conf import settings  # noqa: E402
 
 from api.routing import websocket_urlpatterns  # noqa: E402
+from interview import voice_warm_up  # noqa: E402
 from proctoring import session_runtime  # noqa: E402
 
 allowed_origins = [*settings.CORS_ALLOWED_ORIGINS, *(f'https://{h}' for h in settings.ALLOWED_HOSTS)]
@@ -35,4 +36,4 @@ application = ProtocolTypeRouter({
 })
 
 # Readiness stays negative until this finishes.
-threading.Thread(target=session_runtime.warm_up, name='vision-warm-up', daemon=True).start()
+threading.Thread(target=lambda: (voice_warm_up.warm_up(), session_runtime.warm_up()), name='warm-up', daemon=True).start()

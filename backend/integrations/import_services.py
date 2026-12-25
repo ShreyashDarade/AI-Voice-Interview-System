@@ -12,7 +12,7 @@ from hiring.models import Job
 
 from . import connection_services
 from .ats_errors import AtsError, AtsRejected
-from .models import AtsCandidateLink, AtsConnection, AtsJobLink
+from .models import AtsCandidateLink, AtsConnection, AtsJobLink, erased_mark
 
 #: How many skipped people a summary names; all of them are counted.
 NAMED_SKIPS = 50
@@ -94,7 +94,10 @@ def run_candidate_import(link_id: str) -> dict | None:
 
     for person in people:
         with transaction.atomic():
-            AtsJobLink.objects.select_for_update().get(pk=link.pk)      # two imports cannot invite the same person
+            row = AtsJobLink.objects.select_for_update().get(pk=link.pk)      # two imports cannot invite the same person
+            if erased_mark(link, person.application_id) in row.erased:
+                skip(person, 'was erased here on request; invite them by hand if they want that')
+                continue
             if AtsCandidateLink.objects.filter(job_link=link, external_application_id=person.application_id).exists():
                 summary['already_invited'] += 1
                 continue

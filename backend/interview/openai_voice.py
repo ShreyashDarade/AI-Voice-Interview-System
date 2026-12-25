@@ -3,6 +3,9 @@ OpenAI Realtime. Sessions cannot be resumed, so after a reconnect the model gets
 
 The candidate's words are transcribed by a separate model and arrive *after* the interviewer has begun to answer. The
 interviewer's transcript is held back until then, so turns are stored in the order they were spoken.
+
+A reply can begin with a remark of the model to itself ("let me think how to set this up"), as a message of its own before the real one.
+It is held back: when a real message follows it is dropped, otherwise (a goodbye before a tool call) it is what the candidate should hear.
 """
 from __future__ import annotations
 
@@ -42,6 +45,8 @@ class OpenAIVoice(VoiceBridge):
             self._release: asyncio.Task | None = None
             self._speaking = self._answer_next = False   # a response is being generated; another is due after it
             self._item, self._sent_ms = '', 0            # interviewer item now playing, and how much audio it has
+            self._remark = ''                            # item that may be a remark of the model to itself
+            self._remarks: list[tuple[str, bytes | str]] = []
             yield session
 
     async def push_audio(self, pcm16: bytes) -> None:
@@ -65,18 +70,31 @@ class OpenAIVoice(VoiceBridge):
     async def receive(self) -> None:
         async for e in self.session:
             match e.type:
+                case 'response.output_item.added':
+                    if e.item.type == 'message':
+                        self._remarks.clear()
+                        self._remark = e.item.id if getattr(e.item, 'phase', None) == 'commentary' else ''
+                    else:
+                        await self._say_remark()
                 case 'response.output_audio.delta':
                     pcm = base64.b64decode(e.delta)
-                    if e.item_id != self._item:
-                        self._item, self._sent_ms = e.item_id, 0
-                    self._sent_ms += len(pcm) // 2 * 1000 // OUTPUT_RATE
-                    await self.on.audio(pcm)
+                    if e.item_id == self._remark:
+                        self._remarks.append((e.item_id, pcm))
+                    else:
+                        await self._play(e.item_id, pcm)
                 case 'response.output_audio_transcript.delta':
-                    await self._interviewer('text', e.delta)
+                    if e.item_id == self._remark:
+                        self._remarks.append((e.item_id, e.delta))
+                    else:
+                        await self._interviewer('text', e.delta)
                 case 'response.created':
                     self._speaking = True
                 case 'response.done':
                     self._speaking = False
+                    if e.response.status == 'completed':
+                        await self._say_remark()
+                    self._remark = ''
+                    self._remarks.clear()
                     await self._interviewer('done', '')
                     if e.response.status == 'failed':
                         raise ConnectionError('the voice model could not answer')
@@ -102,6 +120,21 @@ class OpenAIVoice(VoiceBridge):
                 case 'error' if e.error.type != 'invalid_request_error':
                     raise ConnectionError(e.error.type)
         raise ConnectionError('voice session closed')
+
+    async def _play(self, item_id: str, pcm: bytes) -> None:
+        if item_id != self._item:
+            self._item, self._sent_ms = item_id, 0
+        self._sent_ms += len(pcm) // 2 * 1000 // OUTPUT_RATE
+        await self.on.audio(pcm)
+
+    async def _say_remark(self) -> None:
+        """No real message followed, so the remark was the reply."""
+        self._remark, held, self._remarks = '', self._remarks, []
+        for item_id, part in held:
+            if isinstance(part, bytes):
+                await self._play(item_id, part)
+            else:
+                await self._interviewer('text', part)
 
     async def _interrupt(self) -> None:
         unheard = self.on.unheard_ms()

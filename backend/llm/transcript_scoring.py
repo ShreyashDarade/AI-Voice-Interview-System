@@ -102,6 +102,10 @@ def _check(ctx: RunContext[dict], card: Card) -> Card:
     return card
 
 
+def barred(code: str) -> str:
+    return '\n'.join(f'| {line}' for line in code.splitlines())
+
+
 def _task(plan: dict, question: int) -> str:
     """What was asked and tested, so that the code is not blamed for a case it handles."""
     questions = plan.get('questions') or []
@@ -129,9 +133,10 @@ def score_interview(factory, turns, plan: dict, level: str, name: str = '', subm
         for c in competencies)
     code = {CODE_TURN + i: s for i, s in enumerate(submissions)}
     said |= {k: normalise(s.code) for k, s in code.items()}
-    transcript = '\n'.join(f'[{t.seq}] {t.speaker.upper()}: {text[t.seq]}' for t in turns)
+    # one line per turn, and a bar before every line of code, so that nobody can type a turn of their own into the conversation
+    transcript = '\n'.join(f"[{t.seq}] {t.speaker.upper()}: {' '.join(text[t.seq].split())}" for t in turns)
     transcript += ''.join(f"\n[{k}] CANDIDATE CODE for question {s.question + 1} ({s.language}, {s.results.get('passed')} of {s.results.get('total')} tests "
-                          f'passed in their browser):\n{s.code}\n{_task(plan, s.question)}' for k, s in code.items())
+                          f'passed in their browser):\n{barred(s.code)}\n{_task(plan, s.question)}' for k, s in code.items())
     result = factory.generate('scoring', Card, INSTRUCTIONS, (f"Role: {(plan.get('job') or {}).get('title', '')}. Candidate level: {level}.\n"
                      + as_data('rubric', rubric, 12000) + '\n' + as_data('transcript', transcript, 120000)),
                               deps={'names': [c['name'] for c in competencies], 'turns': said}, validator=_check)
@@ -139,8 +144,10 @@ def score_interview(factory, turns, plan: dict, level: str, name: str = '', subm
     weights = {c['name']: int(c.get('weight') or 1) for c in competencies}
     scored = [(s.score, weights[s.competency]) for s in card.scores if s.score is not None]
     by_name = {s.competency: s for s in card.scores}
+    # a number for the whole needs most of the rubric: leaving out what one is weak in must not make the total better
+    enough = sum(w for _, w in scored) * 2 >= sum(weights.values())
     return {
-        'overall': round(sum(v * w for v, w in scored) / sum(w for _, w in scored), 2) if scored else None,
+        'overall': round(sum(v * w for v, w in scored) / sum(w for _, w in scored), 2) if scored and enough else None,
         'answers': [a.model_dump() for a in card.answers[:40]], 'summary': card.summary, 'strengths': card.strengths, 'concerns': card.concerns,
         'model': result.response.model_name or factory.model_name('scoring'), 'prompt_version': PROMPT_VERSION,
         'scores': [{'competency': c['name'], 'weight': weights[c['name']], 'score': by_name[c['name']].score,

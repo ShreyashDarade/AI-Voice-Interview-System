@@ -209,6 +209,9 @@ class VideoPresenceDetector(EventDetector):
                      {'gap_s': round(gap, 1)}, source=Source.SYSTEM)]
 
 
+REPORT_WITHIN_S = 20
+
+
 @register
 class ScreenShareDetector(EventDetector):
     """Screen sharing stopped, or only a window or tab is shared. Active when the policy requires sharing."""
@@ -219,6 +222,7 @@ class ScreenShareDetector(EventDetector):
     def __init__(self, config=None):
         super().__init__(config)
         self._sharing: bool | None = None       # None until the client reports for the first time
+        self._first: float | None = None
 
     def process(self, e: Event):
         state, surface = e.data.get('state'), str(e.data.get('surface', ''))[:20]
@@ -229,7 +233,13 @@ class ScreenShareDetector(EventDetector):
             return [_sig('screen_share_partial', Category.DEVICE, Severity.MEDIUM, 0.8, e.ts, {'surface': surface}, True)]
         return []
 
+    def on_activity(self, ts, kind, origin):
+        if kind == 'heartbeat' and self._first is None:
+            self._first = ts
+
     def tick(self, now):
+        if self._sharing is None and self._first is not None and now - self._first > REPORT_WITHIN_S:
+            self._sharing = False
         if self.config.get('required') and self._sharing is False:
             return [_sig('screen_share_stopped', Category.DEVICE, Severity.HIGH, 0.9, now, {'ongoing': True})]
         return []

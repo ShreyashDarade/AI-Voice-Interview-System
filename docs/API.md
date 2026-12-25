@@ -3,7 +3,7 @@
 For people who work on this code. Customers read the shorter guide inside the app (`/app/developers`, hiring teams only); candidates, students and
 hiring teams read `/how-it-works`. Neither the server nor the website publishes a list of all endpoints.
 
-**Authentication.** `Authorization: Bearer px_...` with the key from Settings, or from `manage.py create_tenant "Name"` for API-only use.
+**Authentication.** `Authorization: Bearer px_...` with the key from Settings, or from `manage.py create_tenant "Name" --google-key` for API-only use (it asks for the AI key).
 **Errors** always look like `{"error": "<code>", "detail": "<text>", "fields": {...}}`. **Lists** are paged with `page` and `page_size`.
 
 ## Add an AI key first
@@ -22,6 +22,9 @@ as `provider:model`, or with `{provider}` to move everything to one provider. Un
    fixed time add `{starts_at, late_minutes, timezone}`; `POST /api/invites/<id>/reschedule/` changes it and keeps the link.
 4. Webhook `interview.scored` arrives; `GET /api/interviews/<id>/` has transcript, scorecard, recordings and decisions.
 
+`DELETE /api/interviews/<id>/erase/`, `DELETE /api/invites/<id>/` (never started) and `DELETE /api/candidates/profile/?email=` (one person, everywhere) erase for good.
+Ending an interview (`POST /api/interviews/<id>/end/`) keeps the verdict that was reached until then; it never becomes `fail` because you ended it.
+
 `GET /api/interviews/` filters by `status`, `job`, `decision` (`none`, `advance`, `hold`, `decline`), `verdict`, `q`; `order=score`.
 Decisions can only be recorded by a signed-in person.
 
@@ -29,6 +32,8 @@ Decisions can only be recorded by a signed-in person.
 
 `POST /api/resumes/` (multipart `file`) returns the resume `id`. `POST /api/interviews/` `{resume, job?, candidate_name, language?, policy?, policy_overrides?, accommodations?}` returns `session_id`,
 `candidate_token` (4 hours), `telemetry_key`, `frame_rate_hz`, `max_frame_bytes`, `ws_path` and `voice_ws_path`.
+`policy_overrides` are checked: unknown names, wrong types and values out of range are answered with 400 `invalid_policy`.
+
 With the candidate token: `POST /api/proctor/sessions/<id>/consent/` `{accepted: true}`, optional `/preflight/` (multipart `frame`),
 with `require_id` also `/id-check/` (multipart JPEGs `document` and `face`),
 `/start/`, then the voice socket. `/side-camera/` returns the link to open on the phone. `frontend/src/candidate/connection.ts` is a complete client.

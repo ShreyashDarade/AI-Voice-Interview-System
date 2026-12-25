@@ -249,12 +249,14 @@ def reflow_text_lines(lines: List[Line]) -> List[Line]:
 
 # --------------------------------------------------------------------------- TXT
 
-def extract_txt(data: bytes) -> ExtractedDoc:
+def extract_txt(data: bytes, limits: Limits) -> ExtractedDoc:
     text, enc = decode_text(data)
     doc = ExtractedDoc(method="plain-text", encoding=enc, pages=1)
     doc.nonprintable = count_nonprintable(text)
     doc.raw_chars = len(text)
-    raw_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    # cut before the lines become objects, which need a hundred times the memory of a short line
+    text = text[:2 * limits.max_text_chars]
+    raw_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n", 4 * limits.max_lines)[:4 * limits.max_lines]
     blank = False
     lines: List[Line] = []
     n = len(raw_lines)
@@ -706,6 +708,9 @@ def _q(ns: str, tag: str) -> str:
     return f"{{{ns}}}{tag}"
 
 
+MAX_XML_TAGS = 400_000
+
+
 def _xml_parser():
     from lxml import etree  # type: ignore
 
@@ -718,6 +723,9 @@ def _xml_parser():
 def _parse_xml(blob: bytes):
     from lxml import etree  # type: ignore
 
+    # the tree needs many times the memory of the text, so tags are counted before it is built; a long resume has some 20,000
+    if blob.count(b"<") > MAX_XML_TAGS:
+        raise MaliciousFile("The document has far more elements than any resume.")
     head = blob[:4096].lower()
     if b"<!doctype" in head or b"<!entity" in head:
         raise MaliciousFile("Document XML contains a DTD / entity declaration (no word processor writes one).")
@@ -785,7 +793,7 @@ class _DocxCtx:
         for rel in root:
             rid, target, mode = rel.get("Id"), rel.get("Target"), rel.get("TargetMode")
             if rid and target and (mode == "External" or "hyperlink" in (rel.get("Type") or "")):
-                out[rid] = target
+                out[rid] = target.strip()[:2000]
         return out
 
     def load_styles(self) -> None:
@@ -817,35 +825,76 @@ class _DocxCtx:
             ppr_s = st.find(_q(_W, "pPr"))
             numbered = (ppr_s is not None and ppr_s.find(_q(_W, "numPr")) is not None) or bool(
                 re.match(r"list\s+(?:bullet|number|paragraph|continue)", name.lower()))
+            based = st.find(_q(_W, "basedOn"))
             self.styles[sid] = {
+                "own": _hiding(rpr), "based": based.get(_q(_W, "val")) if based is not None else None,
                 "name": name, "size": size, "bold": _on(rpr, "b") if rpr is not None else False, "numbered": numbered,
                 "heading": bool(re.match(r"(heading\s*\d|title|subtitle)", name.lower())) or sid.lower().startswith(("heading", "title")),
             }
 
 
-def _run_visible_props(r, ctx: _DocxCtx, para_dark: bool) -> Tuple[bool, Optional[float], bool]:
+_LIGHT_THEME = {"background1", "light1", "bg1", "lt1", "background2", "light2", "bg2", "lt2"}
+#: extensions that every current word processor shows; for any other it shows the fallback, so the choice is text nobody sees
+_KNOWN_CHOICES = {"wps", "wpg", "wpc", "wpi", "w14", "w15", "w16", "w16cex", "w16cid", "w16se", "wp14", "wp15", "a14", "v2", "cx", "cx1", "am3d", "aink", "p14"}
+
+
+def _drop_unseen_choices(root, ctx: "_DocxCtx") -> None:
+    for alt in list(root.iter(_q(_MC, "AlternateContent"))):
+        shown = False
+        for choice in alt.findall(_q(_MC, "Choice")):
+            if shown or not set((choice.get("Requires") or "?").split()) <= _KNOWN_CHOICES:
+                if text := "".join(t.text or "" for t in choice.iter(_q(_W, "t"))).strip():
+                    ctx.hidden.append({"text": text, "reason": "hidden_run", "page": 1})
+                alt.remove(choice)
+            else:
+                shown = True
+        if not shown and (fallback := alt.find(_q(_MC, "Fallback"))) is not None:
+            fallback.tag = _q(_MC, "Choice")                  # this is what the reader sees
+
+
+def _hiding(rpr) -> Dict[str, bool]:
+    """What these properties say about being invisible. A property that is not mentioned is left out, so that a style below can decide."""
+    out: Dict[str, bool] = {}
+    if rpr is None:
+        return out
+    if any(rpr.find(_q(_W, t)) is not None for t in ("vanish", "webHidden")):
+        out["vanish"] = _on(rpr, "vanish") or _on(rpr, "webHidden")
+    col, shd, sz = (rpr.find(_q(_W, t)) for t in ("color", "shd", "sz"))
+    if col is not None:
+        theme = (col.get(_q(_W, "themeColor")) or "").lower()          # wins over the colour written beside it
+        out["white"] = theme in _LIGHT_THEME if theme else _near_white_hex((col.get(_q(_W, "val")) or "").lower().replace("#", ""))
+    if shd is not None:
+        theme = (shd.get(_q(_W, "themeFill")) or "").lower()
+        out["dark"] = theme not in _LIGHT_THEME if theme else _dark_hex((shd.get(_q(_W, "fill")) or "").lower())
+    if sz is not None and (sz.get(_q(_W, "val")) or "").isdecimal():
+        out["tiny"] = int(sz.get(_q(_W, "val"))) < 6                 # half points
+    return out
+
+
+def _style_hiding(ctx: "_DocxCtx", sid: Optional[str]) -> Dict[str, bool]:
+    """A style with everything it is based on."""
+    chain = []
+    while sid in ctx.styles and len(chain) < 12:
+        chain.append(ctx.styles[sid]["own"])
+        sid = ctx.styles[sid]["based"]
+    return {k: v for own in reversed(chain) for k, v in own.items()}
+
+
+def _run_visible_props(r, ctx: _DocxCtx, para_dark: bool, para_style: str = "") -> Tuple[bool, Optional[float], bool]:
     """Return (hidden?, size, bold) for a run."""
     rpr = r.find(_q(_W, "rPr"))
-    hidden = False
+    rstyle = rpr.find(_q(_W, "rStyle")) if rpr is not None else None
+    look = {**_style_hiding(ctx, para_style), **_style_hiding(ctx, rstyle.get(_q(_W, "val")) if rstyle is not None else None), **_hiding(rpr)}
+    hidden = bool(look.get("vanish") or look.get("tiny") or look.get("white") and not (para_dark or look.get("dark")))
     size = None
     bold = False
     if rpr is not None:
-        if _on(rpr, "vanish") or _on(rpr, "webHidden"):
-            hidden = True
-        col = rpr.find(_q(_W, "color"))
-        if col is not None and _near_white_hex((col.get(_q(_W, "val")) or "").lower().replace("#", "")):
-            shd = rpr.find(_q(_W, "shd"))
-            fill = (shd.get(_q(_W, "fill")) if shd is not None else None) or ""
-            if not (para_dark or _dark_hex(fill.lower())):
-                hidden = True
         sz = rpr.find(_q(_W, "sz"))
         if sz is not None:
             try:
                 size = int(sz.get(_q(_W, "val"))) / 2
             except (TypeError, ValueError):
                 size = None
-            if size is not None and size < 3.0:
-                hidden = True
         bold = _on(rpr, "b")
     return hidden, size, bold
 
@@ -885,9 +934,9 @@ def _para_lines(p, ctx: _DocxCtx, source: str, rels: Dict[str, str]) -> List[Lin
     # hyperlinks (w:hyperlink r:id / anchor fields)
     for h in p.iter(_q(_W, "hyperlink")):
         rid = h.get(_q(_R, "id"))
-        if rid and rid in rels:
+        if rid and rid in rels and len(ctx.links) < 500:
             label = "".join(t.text or "" for t in h.iter(_q(_W, "t")))[:120]
-            ctx.links.append({"url": rels[rid].strip(), "label": label.strip(), "page": 1})
+            ctx.links.append({"url": rels[rid], "label": label.strip(), "page": 1})
     for it in p.iter(_q(_W, "instrText")):
         m = re.search(r'HYPERLINK\s+"([^"]+)"', it.text or "")
         if m:
@@ -899,7 +948,7 @@ def _para_lines(p, ctx: _DocxCtx, source: str, rels: Dict[str, str]) -> List[Lin
 
     segs: List[List[Tuple[str, Optional[float], bool]]] = [[]]
     for r in _iter_runs(p):
-        hidden, size, bold = _run_visible_props(r, ctx, para_dark)
+        hidden, size, bold = _run_visible_props(r, ctx, para_dark, style_id)
         text_parts: List[str] = []
         for child in r:
             t = child.tag
@@ -968,9 +1017,9 @@ def _para_lines(p, ctx: _DocxCtx, source: str, rels: Dict[str, str]) -> List[Lin
 
 def _top_level_textboxes(p) -> list:
     found = []
-    stack = list(p)
+    stack = list(p)[::-1]              # taken from the end, so that a long list is not copied for every element
     while stack:
-        el = stack.pop(0)
+        el = stack.pop()
         tag = el.tag
         if tag == _q(_MC, "Fallback"):
             continue
@@ -978,7 +1027,7 @@ def _top_level_textboxes(p) -> list:
             found.append(el)
             continue
         if isinstance(tag, str):
-            stack = list(el) + stack
+            stack.extend(list(el)[::-1])
     return found
 
 
@@ -1020,12 +1069,27 @@ def _block_lines(container, ctx: _DocxCtx, source: str, rels: Dict[str, str]) ->
     return out
 
 
+def _refuse_active_content(zf: zipfile.ZipFile, limits: Limits) -> None:
+    """A recruiter opens this file in Word. Programs, embedded objects and templates that Word would load from elsewhere have no place in it."""
+    if any(re.search(r"vbaproject|vbadata|activex|embeddings/|\.bin$", n, re.I) for n in zf.namelist()):
+        raise MaliciousFile("The document contains macros or embedded objects. Save it as a plain document or as PDF.")
+    for name in ("word/_rels/settings.xml.rels", "word/_rels/document.xml.rels"):
+        try:
+            root = _parse_xml(safe_read_member(zf, name, limits))
+        except KeyError:
+            continue
+        for rel in root:
+            if rel.get("TargetMode") == "External" and re.search(r"attachedTemplate|oleObject|frame|subDocument", rel.get("Type") or "", re.I):
+                raise MaliciousFile("The document loads parts from another place. Save it as a plain document or as PDF.")
+
+
 def extract_docx(data: bytes, limits: Limits, deadline: Deadline) -> ExtractedDoc:
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
     except (zipfile.BadZipFile, NotImplementedError, OSError, EOFError) as exc:
         raise ResumeParseError(f"corrupt DOCX: {exc}") from exc
     with zf:
+        _refuse_active_content(zf, limits)
         ctx = _DocxCtx(zf, limits, deadline)
         ctx.load_styles()
         deadline.check("docx-styles")
@@ -1034,6 +1098,7 @@ def extract_docx(data: bytes, limits: Limits, deadline: Deadline) -> ExtractedDo
         except KeyError as exc:
             raise ResumeParseError("DOCX has no word/document.xml") from exc
         rels = ctx.load_rels("word/document.xml")
+        _drop_unseen_choices(body_root, ctx)
         body = body_root.find(_q(_W, "body"))
         if body is None:
             raise ResumeParseError("DOCX has no body")
@@ -1042,7 +1107,7 @@ def extract_docx(data: bytes, limits: Limits, deadline: Deadline) -> ExtractedDo
 
         header_lines: List[Line] = []
         footer_lines: List[Line] = []
-        names = sorted(n for n in zf.namelist() if re.match(r"word/(header|footer)\d*\.xml$", n))
+        names = sorted(n for n in zf.namelist() if re.match(r"word/(header|footer)\d*\.xml$", n))[:20]
         seen_hf: set = set()
         for n in names[:12]:
             try:

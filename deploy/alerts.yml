@@ -24,3 +24,17 @@ groups:
         expr: histogram_quantile(0.95, sum by (le) (rate(voice_response_seconds_bucket[10m]))) > 3
         for: 10m
         annotations: {summary: "Candidates wait more than 3 seconds for a reply"}
+      - alert: DatabaseDown
+        expr: min(database_up) == 0
+        for: 1m
+        annotations: {summary: "The API cannot reach PostgreSQL"}
+      - alert: JobsLate
+        expr: max(jobs_late) > 0
+        for: 5m
+        annotations: {summary: "Jobs wait more than 5 minutes: the worker is down or too small. Scorecards and webhooks are late."}
+      - alert: ScoringFailed
+        expr: max(scorecards_last_hour{status="failed"}) > 0
+        annotations: {summary: "A scorecard could not be made after all retries. Check the AI key of that organisation."}
+      - alert: JobsGivingUp
+        expr: sum(max by (task) (jobs_failed_last_hour)) > 5
+        annotations: {summary: "Several background jobs gave up in the last hour"}

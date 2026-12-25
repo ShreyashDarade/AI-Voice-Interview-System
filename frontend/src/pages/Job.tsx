@@ -1,41 +1,52 @@
 import { useQuery } from '@tanstack/react-query'
 import { ArrowDown, ArrowLeft, ArrowUp, Code2, PenLine, Plus, Trash2, UserPlus } from 'lucide-react'
-import { useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router'
-import { api } from '../lib/api'
+import { useEffect, useState } from 'react'
+import { flushSync } from 'react-dom'
+import { Link, useBlocker, useNavigate, useParams } from 'react-router'
+import { api, part } from '../lib/api'
 import { ACCOMMODATIONS, date, dateTime, dateTimeLong, LEVELS, plural, POLICIES } from '../lib/format'
 import { useMe } from '../lib/session'
 import { ImportCandidates } from './AtsConnections'
 import { Reschedule, useWhen, WhenFields } from './InviteTime'
 import { ExerciseEditor } from './ExerciseEditor'
 import type { Competency, Invite, Job, Page, Question } from '../lib/types'
-import { btn, Button, Checkbox, CopyField, Dialog, Failed, Input, Loading, Note, onSubmit, Select, Tag, TextArea, useAction, useTitle } from '../ui'
+import { AskButton, btn, Button, Checkbox, CopyField, Dialog, Failed, Input, Loading, Note, onSubmit, Select, Tag, TextArea, useAction, useTitle } from '../ui'
 
 type Form = Pick<Job, 'title' | 'department' | 'location' | 'description' | 'status' | 'experience_level' | 'language' | 'duration_minutes' | 'require_screen_share' | 'require_id' | 'require_side_camera' | 'policy_name' | 'competencies' | 'questions'>
 const EMPTY: Form = { title: '', department: '', location: '', description: '', status: 'open', experience_level: 'mid', language: 'en-US', duration_minutes: 30, require_screen_share: false, require_id: false, require_side_camera: false, policy_name: 'standard', competencies: [], questions: [] }
 
 export default function JobPage() {
-  const { id } = useParams()
+  const param = useParams().id, id = param && part(param)
+  const [dirty, setDirty] = useState(false)
+  const writes = useMe().data?.organisation?.role !== 'reviewer'
   const q = useQuery({ queryKey: ['job', id], queryFn: () => api.get<Job>(`/api/jobs/${id}/`), enabled: Boolean(id), refetchOnWindowFocus: false })
   useTitle(q.data?.title ?? 'New job')
   if (id && q.isPending) return <Loading />
-  if (q.error) return <Failed error={q.error} />
+  const back = <Link to="/app/jobs" className="back"><ArrowLeft size={18} aria-hidden />Jobs</Link>
+  if (q.error) return <Failed error={q.error} back={back} />
   return (
     <>
       <Link to="/app/jobs" className="back"><ArrowLeft size={18} aria-hidden />Jobs</Link>
       <div className="page-head"><h1>{q.data?.title ?? 'New job'}</h1></div>
-      {q.data && <Invites job={q.data} />}
-      <Editor key={q.data?.updated_at ?? 'new'} job={q.data} />
+      {q.data && <Invites job={q.data} unsaved={dirty} writes={writes} />}
+      <Editor key={q.data?.updated_at ?? 'new'} job={q.data} dirty={dirty} setDirty={setDirty} writes={writes} />
     </>
   )
 }
 
-function Editor({ job }: { job?: Job }) {
+function Editor({ job, dirty, setDirty, writes }: { job?: Job; dirty: boolean; setDirty: (d: boolean) => void; writes: boolean }) {
   const me = useMe()
   const navigate = useNavigate()
   const [f, setF] = useState<Form>(() => (job ? { ...job } : EMPTY))
-  const [dirty, setDirty] = useState(false)
   const save = useAction(['jobs', 'job'])
+  const remove = useAction(['jobs'])
+  const leaving = useBlocker(({ currentLocation, nextLocation }) => dirty && currentLocation.pathname !== nextLocation.pathname)
+  useEffect(() => {
+    if (!dirty) return
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault()
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [dirty])
   const draft = useAction()
   const set = <K extends keyof Form>(k: K, v: Form[K]) => { setF((o) => ({ ...o, [k]: v })); setDirty(true) }
   const writeRubric = () => void draft.run(() => api.post<Pick<Form, 'competencies' | 'questions'>>('/api/jobs/draft/', {
@@ -44,13 +55,18 @@ function Editor({ job }: { job?: Job }) {
   const submit = () => {
     const { title, department, location, description, status, experience_level, language, duration_minutes, require_screen_share, require_id, require_side_camera, policy_name, competencies, questions } = f
     const body = { title, department, location, description, status, experience_level, language, duration_minutes, require_screen_share, require_id, require_side_camera, policy_name, competencies, questions }
-    void save.run(() => (job ? api.patch<Job>(`/api/jobs/${job.id}/`, body) : api.post<Job>('/api/jobs/', body)), 'Job saved').then((r) => { if (r) { setDirty(false); if (!job) void navigate(`/app/jobs/${r.id}`) } })
+    void save.run(() => (job ? api.patch<Job>(`/api/jobs/${job.id}/`, body) : api.post<Job>('/api/jobs/', body)), 'Job saved').then((r) => { if (r) { flushSync(() => setDirty(false)); if (!job) void navigate(`/app/jobs/${r.id}`) } })
   }
   const canDraft = f.title.trim().length > 1
 
   return (
     <form className="stack job" onSubmit={(e) => { e.preventDefault(); submit() }}>
+      <Dialog open={leaving.state === 'blocked'} onClose={() => leaving.reset?.()} title="Leave without saving?" description="Your changes to this job are not saved yet.">
+        <div className="actions"><Button kind="red" onClick={() => { flushSync(() => setDirty(false)); leaving.proceed?.() }}>Leave without saving</Button><Button kind="plain" onClick={() => leaving.reset?.()}>Stay here</Button></div>
+      </Dialog>
       {job && <h2>Job details</h2>}
+      {!writes && <Note>Owners and recruiters change jobs. You can read what candidates are asked and scored on.</Note>}
+      <fieldset disabled={!writes} className="stack job">
       <section className="two">
         <Input label="Job title" required maxLength={160} value={f.title} onChange={(e) => set('title', e.target.value)} error={save.field('title')} />
         <Select label="Status" options={[['open', 'Open: candidates can be invited'], ['draft', 'Draft'], ['closed', 'Closed']]} value={f.status} onChange={(e) => set('status', e.target.value as Form['status'])} />
@@ -73,16 +89,21 @@ function Editor({ job }: { job?: Job }) {
 
       <div className="rubric-head">
         <div className="stack-s"><h2>What to score, and what to ask</h2><p className="muted">Every candidate gets the same questions and is scored on the same points.</p></div>
-        <Button onClick={writeRubric} busy={draft.busy} disabled={!canDraft}><PenLine size={18} aria-hidden />{f.competencies.length ? 'Draft again' : 'Draft from the description'}</Button>
+        {writes && <Button onClick={writeRubric} busy={draft.busy} disabled={!canDraft}><PenLine size={18} aria-hidden />{f.competencies.length ? 'Draft again' : 'Draft from the description'}</Button>}
       </div>
       {!canDraft && !f.competencies.length && <p className="hint">Add a job title to get a draft. The more the description says, the better the questions fit.</p>}
       {draft.error && <Note tone="bad">{draft.error.message}</Note>}
       <Competencies list={f.competencies} onChange={(v) => set('competencies', v)} error={save.field('competencies')} />
       <Questions list={f.questions} names={f.competencies.map((c) => c.name)} onChange={(v) => set('questions', v)} minutes={f.duration_minutes} job={f} />
-      <div className="save-bar" data-dirty={dirty || !job}>
+      </fieldset>
+      {writes && job && <div>
+        {remove.error && <Note tone="bad">{remove.error.message}</Note>}
+        <AskButton kind="plain" size="s" busy={remove.busy} title={`Delete “${job.title}”?`} text="Its questions and every invitation that was not used are deleted, and those links stop working. A job with interviews cannot be deleted; close it instead." yes="Delete job" no="Keep it" onYes={() => remove.run(async () => { await api.delete(`/api/jobs/${job.id}/`); flushSync(() => setDirty(false)); void navigate('/app/jobs') }, 'Job deleted')}><Trash2 size={16} aria-hidden />Delete this job</AskButton>
+      </div>}
+      {writes && <div className="save-bar" data-dirty={dirty || !job}>
         {save.error && <p className="error">{save.error.message}</p>}
         <Button type="submit" kind="ink" busy={save.busy} disabled={Boolean(job) && !dirty}>{job && !dirty ? 'Saved' : 'Save job'}</Button>
-      </div>
+      </div>}
     </form>
   )
 }
@@ -149,8 +170,9 @@ function Questions({ list, names, onChange, minutes, job }: { list: Question[]; 
 
 const INVITE_STATUS: Record<string, string> = { created: 'Not opened', opened: 'Opened', started: 'Started', finished: 'Finished', revoked: 'Withdrawn' }
 
-function Invites({ job }: { job: Job }) {
+function Invites({ job, unsaved, writes }: { job: Job; unsaved: boolean; writes: boolean }) {
   const me = useMe()
+  const owner = me.data?.organisation?.role === 'owner'
   const q = useQuery({ queryKey: ['invites', job.id], queryFn: () => api.get<Page<Invite>>(`/api/invites/?job=${job.id}&page_size=100`), refetchInterval: 20_000 })
   const act = useAction(['invites', 'jobs'])
   const prepare = useAction(['job', 'jobs'])
@@ -169,9 +191,10 @@ function Invites({ job }: { job: Job }) {
   const close = () => { setOpen(false); setLink(null); setAdjust([]) }
   return (
     <section className="stack invites" aria-labelledby="inv">
-      <div className="page-head"><h2 id="inv">Candidates</h2><Button kind="ink" onClick={() => setOpen(true)}><UserPlus size={18} aria-hidden />Invite a candidate</Button></div>
-      {q.data?.results.length === 0 && <p className="muted">Create a link and send it to the candidate. They open it, agree, check their camera and talk with the AI interviewer. No account is needed. When they finish, you find the result under Interviews.</p>}
-      <ImportCandidates job={job.id} />
+      <div className="page-head"><h2 id="inv">Candidates</h2>{writes && <Button kind="ink" onClick={() => setOpen(true)}><UserPlus size={18} aria-hidden />Invite a candidate</Button>}</div>
+      {q.data?.results.length === 0 && !writes && <p className="muted">Nobody has been invited yet.</p>}
+      {q.data?.results.length === 0 && writes && <p className="muted">Create a link and send it to the candidate. They open it, agree, check their camera and talk with the AI interviewer. No account is needed. When they finish, you find the result under Interviews.</p>}
+      {writes && <ImportCandidates job={job.id} />}
       {act.error && !open && <Note tone="bad">{act.error.message}</Note>}
       {q.isPending ? <Loading /> : q.error ? <Failed error={q.error} /> : q.data.results.length > 0 && (
         <div className="scroll-x"><table className="table">
@@ -181,11 +204,12 @@ function Invites({ job }: { job: Job }) {
               <td>{i.interview ? <Link className="go" to={`/app/interviews/${i.interview}`}>{i.candidate_name}</Link> : <strong>{i.candidate_name}</strong>}<br /><span className="muted">{i.candidate_email}</span></td>
               <td><Tag tone={i.status === 'finished' ? 'good' : i.expired ? 'warn' : 'plain'}>{i.expired && i.status !== 'revoked' ? (i.starts_at ? 'Did not come' : 'Link expired') : INVITE_STATUS[i.status]}</Tag></td>
               <td className="num">{i.interview ? '' : i.starts_at ? dateTime(i.starts_at) : `Any time until ${date(i.expires_at)}`}</td>
-              <td><div className="actions" style={{ position: 'relative', zIndex: 1, justifyContent: 'flex-end' }}>
+              <td>{writes && <div className="actions" style={{ position: 'relative', zIndex: 1, justifyContent: 'flex-end' }}>
                 {!i.interview && i.status !== 'revoked' && <Button size="s" onClick={() => setMoving(i)}>Change time</Button>}
-                {!i.interview && !(i.starts_at && i.expired) && <Button size="s" onClick={() => void act.run(() => api.post<Invite>(`/api/invites/${i.id}/renew/`)).then((r) => { if (r) { setLink(r); setOpen(true) } })}>New link</Button>}
-                {!i.interview && i.status !== 'revoked' && <Button size="s" kind="plain" onClick={() => void act.run(() => api.post(`/api/invites/${i.id}/revoke/`), 'Invitation withdrawn')}>Withdraw</Button>}
-              </div></td>
+                {!i.interview && i.status !== 'revoked' && !(i.starts_at && i.expired) && <AskButton size="s" danger={false} busy={act.busy} title={`Make a new link for ${i.candidate_name}?`} text={`The link they have now stops working.${mail ? ' We e-mail the new one to them.' : ' Send them the new one yourself.'}`} yes="Make a new link" onYes={() => act.run(() => api.post<Invite>(`/api/invites/${i.id}/renew/`)).then((r) => { if (r) { setLink(r); setOpen(true) } })}>New link</AskButton>}
+                {!i.interview && i.status !== 'revoked' && <AskButton size="s" kind="plain" busy={act.busy} title={`Withdraw the invitation for ${i.candidate_name}?`} text="Their link stops working at once. To invite them again you create a new invitation." yes="Withdraw" no="Keep it" onYes={() => act.run(() => api.post(`/api/invites/${i.id}/revoke/`), 'Invitation withdrawn')}>Withdraw</AskButton>}
+                {!i.interview && owner && (i.status === 'revoked' || i.expired) && <AskButton size="s" kind="plain" busy={act.busy} title={`Erase ${i.candidate_name}?`} text="Their name, address and resume are deleted for good. Use this when somebody asks for it." yes="Erase" no="Keep it" onYes={() => act.run(() => api.delete(`/api/invites/${i.id}/`), 'Erased')}>Erase</AskButton>}
+              </div>}</td>
             </tr>
           ))}</tbody>
         </table></div>
@@ -194,9 +218,10 @@ function Invites({ job }: { job: Job }) {
       <Dialog open={open} onClose={close} title={link ? `Link for ${link.candidate_name}` : ready ? 'Invite a candidate' : 'One step before you invite'} description={link ? (mail ? 'We e-mailed it to them. You can also send it yourself.' : 'Send it to the candidate yourself; this server is not set up for e-mail.') : undefined}>
         {!ready && !link ? (
           <div className="stack">
-            <p>{job.competencies.length ? 'This job is not open yet.' : `“${job.title}” has no questions yet, so the interviewer would not know what to ask. The AI can write them from the job title and description now. You can change them at any time.`}</p>
+            <p>{job.competencies.length ? (job.status === 'closed' ? 'This job is closed, and the links of people who have not started do not work. Open it again to invite somebody.' : 'This job is still a draft. Open it to invite candidates.') : `“${job.title}” has no questions yet, so the interviewer would not know what to ask. The AI can write them from the job title and description now. You can change them at any time.`}</p>
             {prepare.error && <Note tone="bad">{prepare.error.message}</Note>}
-            <div className="actions"><Button kind="ink" busy={prepare.busy} onClick={getReady}><PenLine size={18} aria-hidden />{job.competencies.length ? 'Open the job' : 'Write the questions'}</Button><Button kind="plain" onClick={close}>Not now</Button></div>
+            {unsaved && <Note tone="warn">You have changed this job without saving. Save it first, so that nothing you wrote is lost.</Note>}
+            <div className="actions"><Button kind="ink" busy={prepare.busy} disabled={unsaved} onClick={getReady}><PenLine size={18} aria-hidden />{job.competencies.length ? 'Open the job' : 'Write the questions'}</Button><Button kind="plain" onClick={close}>Not now</Button></div>
             {prepare.busy && !job.competencies.length && <p className="hint" role="status">Writing questions. This takes about ten seconds.</p>}
           </div>
         ) : link ? <div className="stack"><CopyField label="Interview link" value={link.url ?? ''} /><div><a className={btn('tonal')} href={link.url} target="_blank" rel="noreferrer">See what the candidate sees</a></div>{link.starts_at && <p><strong>{dateTimeLong(link.starts_at)}</strong>, in your time zone</p>}<p className="hint">For security the link is shown only now. If it gets lost, create a new one.</p></div> : (

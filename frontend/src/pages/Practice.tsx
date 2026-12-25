@@ -6,7 +6,7 @@ import { api } from '../lib/api'
 import { dateTime, LEVELS, plural } from '../lib/format'
 import { useMe } from '../lib/session'
 import type { PracticeRound, PracticeState } from '../lib/types'
-import { Button, Checkbox, Failed, Input, Loading, Note, Score, Select, Tag, TextArea, useAction, useTitle } from '../ui'
+import { AskButton, Button, Checkbox, Failed, Input, Loading, Note, Score, Select, Tag, TextArea, useAction, useTitle } from '../ui'
 
 const ROLES = ['Software engineer', 'Data analyst', 'Product manager', 'Customer support', 'Sales representative', 'Marketing associate']
 
@@ -96,7 +96,7 @@ function Group({ rounds }: { rounds: PracticeRound[] }) {
           <span>{dateTime(r.at)}</span>
           {r.state === 'finished' ? <Link className="go" to={`/practice/${r.interview}`}>{r.scoring === 'pending' ? 'Feedback is being written' : 'See your feedback'}</Link>
             : <span className="actions"><Button size="s" busy={busy} onClick={() => open(r, false)}>{r.state === 'running' ? 'Continue' : 'Start'}</Button>
-              {!r.interview && <Button size="icon" kind="plain" aria-label="Remove this round" onClick={() => void run(async () => { await api.delete(`/api/practice/${r.id}/`); return true })}><Trash2 size={17} aria-hidden /></Button>}</span>}
+              {!r.interview && <AskButton size="icon" kind="plain" busy={busy} aria-label="Remove this round" title="Remove this round?" text="You have not started it yet, so only its questions are lost." yes="Remove" no="Keep it" onYes={() => run(async () => { await api.delete(`/api/practice/${r.id}/`) })}><Trash2 size={17} aria-hidden /></AskButton>}</span>}
         </li>))}
       </ul>
       {error && <Note tone="bad">{error.message}</Note>}

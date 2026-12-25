@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from accounts import usage_services
 from accounts.encryption import UnreadableSecret, decrypt
+from core.db_release import hand_back_connection
 
 from . import LLMUnavailable
 from .providers import KEY_REFUSED, PROVIDERS
@@ -155,6 +156,7 @@ class ModelFactory:
                       model_settings=ModelSettings(timeout=timeout or (settings.LLM_TIMEOUT_S if purpose == 'scoring' else 25)))
         if validator:
             agent.output_validator(validator)
+        hand_back_connection()
         try:
             result = agent.run_sync(prompt, deps=deps)
         except (AgentRunError, UserError, ExceptionGroup) as exc:      # a group when every model in the chain failed

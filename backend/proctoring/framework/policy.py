@@ -329,6 +329,50 @@ def practice() -> Policy:
                    min_video_coverage=0.0, allow_degraded_video=True)
 
 
+_FLAGS = {'strikes_terminate', 'require_identity_reference', 'require_screen_share', 'require_id', 'require_side_camera', 'allow_degraded_video'}
+_RANGES = {'warn_at': (1, 1000), 'flag_at': (1, 1000), 'terminate_at': (1, 1000), 'review_at': (1, 1000), 'fail_at': (1, 1000), 'max_strikes': (1, 100),
+           'grace_period_s': (0, 600), 'calibration_s': (1, 120), 'heartbeat_timeout_s': (10, 600), 'disconnect_grace_s': (10, 3600), 'max_reconnects': (0, 1000),
+           'frame_rate_hz': (0.5, 5), 'half_life_s': (5, 7200), 'min_video_coverage': (0, 1), 'max_evidence_per_session': (0, 200)}
+_WHOLE = {'max_strikes', 'max_reconnects', 'max_evidence_per_session'}
+
+
+def _number(name: str, v: Any, low: float, high: float, whole: bool = False) -> None:
+    if isinstance(v, bool) or not isinstance(v, int if whole else (int, float)) or not low <= v <= high:
+        raise ValueError(f'{name} must be a {"whole number" if whole else "number"} from {low} to {high}')
+
+
+def check_overrides(overrides: Mapping[str, Any]) -> None:
+    """Overrides come from other people's software. Whatever is stored here is used again and again by sockets and jobs, so nothing of a wrong
+    type or size gets in. Raises ``ValueError`` with a message for the caller."""
+    from .detector_base import registered
+    known = registered()
+    if len(json.dumps(overrides, default=str)) > 20_000:
+        raise ValueError('policy_overrides is too large')
+    for name, v in overrides.items():
+        if name in _FLAGS:
+            if not isinstance(v, bool):
+                raise ValueError(f'{name} must be true or false')
+        elif name in _RANGES:
+            _number(name, v, *_RANGES[name], whole=name in _WHOLE)
+        elif name == 'disable_detectors':
+            if not isinstance(v, list) or not all(isinstance(d, str) and d in known for d in v):
+                raise ValueError(f'disable_detectors must be a list of names from {sorted(known)}')
+        elif name == 'rule_weights':
+            if not isinstance(v, dict) or not set(v) <= set(BASE_RULES):
+                raise ValueError('rule_weights must map known signals to numbers')
+            for kind, w in v.items():
+                _number(f'rule_weights.{kind}', w, 0, 100)
+        elif name == 'detector_config':
+            if not isinstance(v, dict) or not all(d in known and isinstance(c, dict) and len(c) <= 20 for d, c in v.items()):
+                raise ValueError(f'detector_config must map detectors to their settings; detectors are {sorted(known)}')
+            for d, conf in v.items():
+                for key, value in conf.items():
+                    if not isinstance(value, bool):
+                        _number(f'detector_config.{str(d)[:40]}.{str(key)[:40]}', value, 0, 120)
+        elif name != 'accommodations':
+            raise ValueError(f'Unknown override {str(name)[:60]!r}')
+
+
 #: chosen by the platform, not offered to companies
 INTERNAL = {'practice': practice}
 PRESETS = {'lenient': lenient, 'standard': standard, 'strict': strict}

@@ -2,7 +2,7 @@ import { Check, MonitorUp } from 'lucide-react'
 import QRCode from 'qrcode'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { wait } from '../lib/format'
-import { Button, Note, Select, useAction } from '../ui'
+import { Button, CopyField, Note, Select, useAction } from '../ui'
 import { useUntil } from './Countdown'
 import { candidateApi, Connection, type Credentials } from './connection'
 import { cameraProblem, loudness, openCamera, Stills } from './media'
@@ -155,6 +155,7 @@ export function DeviceCheck({ token, cred, needScreen, needPhone, startsAt, serv
 /** QR code for the phone; asks the server every few seconds whether its pictures arrive. */
 function PhoneLink({ cred, on, onChange }: { cred: Credentials; on: boolean; onChange: (on: boolean) => void }) {
   const [code, setCode] = useState('')
+  const [url, setUrl] = useState('')
   const tell = useRef(onChange)
   useEffect(() => { tell.current = onChange })
   useEffect(() => {
@@ -163,7 +164,7 @@ function PhoneLink({ cred, on, onChange }: { cred: Credentials; on: boolean; onC
       const r = await candidateApi.sideCamera(cred).catch(() => null)
       if (gone || !r) return
       tell.current(r.connected)
-      if (!drawn) { drawn = true; const svg = await QRCode.toString(r.url, { type: 'svg', margin: 1, color: { dark: '#111318', light: '#ffffff' } }); if (!gone) setCode(`data:image/svg+xml;utf8,${encodeURIComponent(svg)}`) }
+      if (!drawn) { drawn = true; setUrl(r.url); const svg = await QRCode.toString(r.url, { type: 'svg', margin: 1, color: { dark: '#111318', light: '#ffffff' } }); if (!gone) setCode(`data:image/svg+xml;utf8,${encodeURIComponent(svg)}`) }
     }
     void look()
     const id = setInterval(() => void look(), 3000)
@@ -172,7 +173,8 @@ function PhoneLink({ cred, on, onChange }: { cred: Credentials; on: boolean; onC
   return (
     <div className="phone">
       {!on && code && <img src={code} alt="QR code that opens the second camera on your phone" />}
-      <div><strong>{on ? 'Your phone is filming' : 'Add your phone as a second camera'}</strong><p className="hint">{on ? 'Leave it where it is.' : 'Scan this code with your phone, and stand it so that it sees you and your desk.'}</p></div>
+      <div><strong>{on ? 'Your phone is filming' : 'Add your phone as a second camera'}</strong><p className="hint">{on ? 'Leave it where it is.' : 'Scan this code with your phone, and stand it so that it sees you and your desk.'}</p>
+        {!on && url && <details><summary>You cannot scan it?</summary><p className="hint">Send this address to your phone and open it there.</p><CopyField label="Address for your phone" value={url} /></details>}</div>
     </div>
   )
 }

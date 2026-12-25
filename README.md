@@ -27,6 +27,8 @@ daphne -p 8000 config.asgi:application          # and, separately: python manage
 cd frontend && npm install && npm run dev       # http://localhost:5173
 ```
 
+**Put it on the internet from this computer:** `python deploy/publish.py` (free Cloudflare tunnel, see Operations).
+
 Sign up, and the app asks for an AI key first. Without one nothing else opens.
 
 ## Find your way
@@ -42,7 +44,7 @@ Sign up, and the app asks for an AI key first. Without one nothing else opens.
 | `backend/hiring/`, `backend/accounts/`, `backend/core/` | Jobs and invites; organisations and access; interviews and results |
 | `backend/resume/` | Offline resume parser ([README](backend/resume/README.md)) |
 | `frontend/src/candidate/`, `frontend/src/pages/` | Interview room; recruiter app |
-| `deploy/` | nginx, images, alerts, PostgreSQL failover |
+| `deploy/` | publishing from one computer, nginx, images, alerts, PostgreSQL failover |
 
 **File names.** Django's own names stay (`models.py`, `views.py`, `serializers.py`, `urls.py`, `consumers.py`, `services.py`, `tasks.py`). Every
 other module is snake_case and says what is in it: `audio_recorder.py`, `transcript_scoring.py`.

@@ -14,9 +14,11 @@ export function useWhen(from?: Invite | null) {
   const [fixed, setFixed] = useState(Boolean(from?.starts_at))
   const [at, setAt] = useState(() => (from?.starts_at ? local(new Date(from.starts_at)) : nextHour()))
   const [late, setLate] = useState(String(from?.late_minutes ?? 15))
-  const [days, setDays] = useState('7')
+  // a change keeps the days that are left, unless somebody picks others
+  const [remaining] = useState(() => (from && !from.starts_at ? Math.max(1, Math.ceil((Date.parse(from.expires_at) - Date.now()) / 86_400_000)) : 0))
+  const [days, setDays] = useState(String(remaining || 7))
   const value: When = { starts_at: fixed && at ? new Date(at).toISOString() : null, late_minutes: Number(late), timezone: zone(), expires_in_days: Number(days) }
-  return { fixed, setFixed, at, setAt, late, setLate, days, setDays, value }
+  return { fixed, setFixed, at, setAt, late, setLate, days, setDays, remaining, value }
 }
 
 export function WhenFields({ w, error }: { w: ReturnType<typeof useWhen>; error?: string }) {
@@ -29,7 +31,7 @@ export function WhenFields({ w, error }: { w: ReturnType<typeof useWhen>; error?
           <Select label="May be late by" options={[['0', 'Not at all'], ['5', '5 minutes'], ['10', '10 minutes'], ['15', '15 minutes'], ['30', '30 minutes'], ['60', '1 hour']]} value={w.late} onChange={(e) => w.setLate(e.target.value)} />
         </div>
         <p className="hint">In your time zone, {zone()}. Candidates see it in theirs. They can come in 15 minutes before to check their camera, and the interview does not start earlier.</p></>
-      ) : <Select label="Link valid for" options={[['3', '3 days'], ['7', '7 days'], ['14', '14 days'], ['30', '30 days']]} value={w.days} onChange={(e) => w.setDays(e.target.value)} />}
+      ) : <Select label="Link valid for" options={[...(w.remaining && !['3', '7', '14', '30'].includes(String(w.remaining)) ? [[String(w.remaining), `${w.remaining} more ${w.remaining === 1 ? 'day' : 'days'}, as now`] as [string, string]] : []), ['3', '3 days'], ['7', '7 days'], ['14', '14 days'], ['30', '30 days']]} value={w.days} onChange={(e) => w.setDays(e.target.value)} />}
     </fieldset>
   )
 }

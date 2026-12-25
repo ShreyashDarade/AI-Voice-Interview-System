@@ -30,9 +30,10 @@ from core.models import Interview, Recording, Resume
 
 from . import session_push, webhooks
 from .framework import audit_chain, session_tokens
-from .framework.policy import POLICY_VERSION, Policy, get_policy
+from .framework.policy import POLICY_VERSION, Policy, check_overrides, get_policy
+from .framework.pipeline import Pipeline
 from .framework.risk_engine import CountedEvent, RiskEngine
-from .framework.signal_types import Category, Action, Decision, Signal, Verdict
+from .framework.signal_types import Category, Severity, Action, Decision, Signal, Verdict
 from .models import Evidence, ProctorEvent, ProctorSession, Tenant
 
 logger = logging.getLogger(__name__)
@@ -109,7 +110,7 @@ def append_event(s: ProctorSession, *, kind: str, source: str = 'system', catego
     ev = ProctorEvent(session=s, seq=s.event_seq + 1, ts=ts if ts is not None else time.time(), source=source,
                       kind=kind, category=category, severity=severity, confidence=confidence, points=points,
                       strike=strike, counted=counted, action=s.max_action if action is None else action,
-                      details=dict(details or {}), evidence_sha256=evidence_sha256, prev_hash=s.chain_head)
+                      details=audit_chain.plain(dict(details or {})), evidence_sha256=evidence_sha256, prev_hash=s.chain_head)
     ev.hash = audit_chain.link(ev.prev_hash, ev.chain_body())
     ev.save()
     s.event_seq, s.chain_head = ev.seq, ev.hash
@@ -125,12 +126,13 @@ def _wipe_biometrics(s: ProctorSession) -> None:
 
 def prepare_evidence_jpeg(jpeg: bytes, max_width: int = 640, quality: int = 70) -> bytes:
     import cv2
-    import numpy as np
-    img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
-    if img is None:
-        return b''
+    from .vision.image_decoding import BadFrame, decode_checked
+    try:
+        img = decode_checked(jpeg)
+    except BadFrame:
+        return b''                                 # the observation counts without its picture
     if img.shape[1] > max_width:
-        img = cv2.resize(img, (max_width, int(img.shape[0] * max_width / img.shape[1])), interpolation=cv2.INTER_AREA)
+        img = cv2.resize(img, (max_width, max(1, int(img.shape[0] * max_width / img.shape[1]))), interpolation=cv2.INTER_AREA)
     ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, quality])
     return buf.tobytes() if ok else b''
 
@@ -144,8 +146,10 @@ def create_session(*, interview: Interview, tenant: Tenant, policy_name: str | N
     overrides = dict(overrides or {})
     accommodations = sorted(set(accommodations))
     try:
+        check_overrides(overrides)
         policy = get_policy(policy_name, {**overrides, 'accommodations': accommodations})
-    except ValueError as exc:
+        Pipeline(policy)                          # a setting no detector can work with is refused here, not when the candidate connects
+    except (ValueError, TypeError) as exc:
         raise ProctorError('invalid_policy', str(exc), 400)
     cfg = settings.PROCTOR
     days = tenant.evidence_retention_days or cfg['SESSION_RETENTION_DAYS']
@@ -183,12 +187,14 @@ def issue_credentials(s: ProctorSession) -> dict:
 
 # --------------------------------------------------------------------------- lifecycle
 @transaction.atomic
-def record_consent(session_id, *, ip: str | None, version: str | None = None) -> ProctorSession:
+def record_consent(session_id, *, ip: str | None) -> ProctorSession:
     s = _lock(session_id)
     if s.is_terminal:
         raise ProctorError('session_ended', 'Session already ended')
+    if s.consent_at:
+        return s                                   # the first agreement is the record; saying it again changes nothing
     s.consent_at, s.consent_ip = timezone.now(), ip
-    s.consent_version = version or settings.PROCTOR['CONSENT_VERSION']
+    s.consent_version = settings.PROCTOR['CONSENT_VERSION']            # what this server showed, never what a browser claims
     if s.state == ProctorSession.State.CREATED:
         s.state = ProctorSession.State.PREFLIGHT
     append_event(s, kind='consent_recorded', details={'version': s.consent_version})
@@ -199,6 +205,8 @@ def record_consent(session_id, *, ip: str | None, version: str | None = None) ->
 @transaction.atomic
 def record_preflight(session_id, result: Mapping) -> ProctorSession:
     s = _lock(session_id)
+    if s.is_terminal:
+        raise ProctorError('session_ended', 'Session already ended')         # the log of a finished session is closed
     append_event(s, kind='preflight', details={'ready': result.get('ready'), 'issues': result.get('issues', [])})
     s.save()
     return s
@@ -208,12 +216,20 @@ def record_preflight(session_id, result: Mapping) -> ProctorSession:
 def record_id_check(session_id, result: Mapping) -> ProctorSession:
     """Keeps the outcome only; the picture of the document is never stored."""
     s = _lock(session_id)
-    if s.is_terminal or s.state == ProctorSession.State.ACTIVE:
+    if s.is_terminal or s.started_at:
         raise ProctorError('too_late', 'The ID check happens before the interview')
     s.id_check = {k: result.get(k) for k in ('face_match', 'name_match', 'readable', 'problems')}
+    if result.get('face_match') and result.get('live_embedding'):
+        s.reference_embedding = result['live_embedding']     # whoever showed the document has to be the one who sits the interview
     append_event(s, kind='id_checked', details=s.id_check)
     s.save()
     return s
+
+
+def side_camera_wanted(session_id) -> bool:
+    """Only interviews that ask for a second camera take pictures from one, and only while they are open."""
+    s = ProctorSession.objects.filter(pk=session_id).exclude(state__in=ProctorSession.TERMINAL).first()
+    return s is not None and policy_for(s).require_side_camera
 
 
 def side_camera_seen(session_id) -> bool:
@@ -236,10 +252,11 @@ def _keep_to_time(s: ProctorSession) -> None:
 @transaction.atomic
 def start_session(session_id, *, ip: str | None, user_agent: str = '') -> ProctorSession:
     s = _lock(session_id)
-    if s.state == ProctorSession.State.ACTIVE:
-        return s
     if s.is_terminal:
         raise ProctorError('session_ended', 'Session already ended')
+    if s.started_at:
+        # Coming back after a break is the socket's job (_resume): it records the gap and leaves the start and its grace period alone.
+        return s
     if not s.consent_at:
         raise ProctorError('consent_required', 'Candidate consent is required before starting', 412)
     _keep_to_time(s)
@@ -277,6 +294,8 @@ def attach_connection(session_id, conn_id: str, *, ip: str | None, user_agent: s
     if s.owner_conn and s.state == ProctorSession.State.ACTIVE and ua_hash and s.ua_hash and ua_hash != s.ua_hash:
         # Still connected elsewhere, from a different browser. A page reload keeps the same one and is not evidence.
         issues.append({'issue': 'concurrent_session'})
+    if ip and s.started_at and s.last_ip and ip != s.last_ip:
+        issues.append({'issue': 'ip_changed', 'from': s.last_ip, 'to': ip})
     replaced = bool(s.owner_conn)
     s.owner_conn = conn_id
     gap = _resume(s)
@@ -349,11 +368,14 @@ def connection_lost(session_id, conn_id: str) -> None:
 
 
 def _coverage(s: ProctorSession, policy: Policy, now: datetime) -> float | None:
-    """Share of the expected frames that were analysed. None when the policy does not use video."""
+    """Share of the time in which the candidate was seen. None when the policy does not use video.
+
+    Time and not frames: a busy server skips frames, which must not count against the candidate, and a browser that sends more of
+    them must not make up for minutes without a picture."""
     if not policy.wants_video or not s.started_at:
         return None
-    expected = (now - s.started_at).total_seconds() * policy.frame_rate_hz
-    return min(1.0, s.frames_analyzed / expected) if expected > 0 else None
+    elapsed = (now - s.started_at).total_seconds()
+    return min(1.0, s.seen_seconds / elapsed) if elapsed > 0 else None
 
 
 _INTERVIEW_STATUS = {ProctorSession.State.COMPLETED: Interview.Status.COMPLETED,
@@ -390,6 +412,8 @@ def complete_session(session_id, reason: str = 'candidate_completed') -> Proctor
     s = _lock(session_id)
     if s.is_terminal:
         return s
+    if not s.started_at:
+        raise ProctorError('not_started', 'This interview has not started yet')
     eng = engine_for(s, policy_for(s))
     s.cumulative_score = eng.cumulative_score()
     verdict = eng.verdict()
@@ -401,11 +425,14 @@ def complete_session(session_id, reason: str = 'candidate_completed') -> Proctor
 
 @transaction.atomic
 def terminate_session(session_id, reason: str, *, by: str = 'integrator') -> ProctorSession:
+    """Ended by a person or their software. That says nothing about the candidate, so the verdict is what was observed until now."""
     s = _lock(session_id)
     if s.is_terminal:
         return s
-    s.max_action = int(Action.TERMINATE)
-    _finish(s, ProctorSession.State.TERMINATED, Verdict.FAIL, f'{by}: {reason}', 'session_terminated',
+    eng = engine_for(s, policy_for(s))
+    s.cumulative_score = eng.cumulative_score()
+    verdict = eng.verdict() if s.started_at else Verdict.REVIEW
+    _finish(s, ProctorSession.State.TERMINATED, verdict, f'{by}: {reason}', 'session_terminated',
             'session.terminated')
     return s
 
@@ -414,31 +441,40 @@ def expire_stale(now: datetime | None = None) -> dict:
     """Pause sessions whose browser went silent, then expire the ones that never came back."""
     now = now or timezone.now()
     stats = {'paused': 0, 'expired': 0}
-    State = ProctorSession.State
-    for sid in ProctorSession.objects.filter(
-            state=State.ACTIVE, last_heartbeat__lt=now - timedelta(seconds=5)).values_list('id', flat=True):
-        with transaction.atomic():
-            s = _lock(sid)
-            silent = (now - s.last_heartbeat).total_seconds()
-            if s.state == State.ACTIVE and silent > policy_for(s).heartbeat_timeout_s:
-                _pause(s, 'heartbeat_lost')
-                stats['paused'] += 1
-    for sid in ProctorSession.objects.filter(
-            state=State.PAUSED, disconnected_at__lt=now - timedelta(seconds=5)).values_list('id', flat=True):
-        with transaction.atomic():
-            s = _lock(sid)
-            if s.state != State.PAUSED or (now - s.disconnected_at).total_seconds() <= policy_for(s).disconnect_grace_s:
-                continue
-            # Abandonment is not proof of cheating: always route to a human, never auto-fail.
-            _finish(s, State.EXPIRED, Verdict.REVIEW, 'candidate_disconnected', 'session_expired', 'session.expired')
-            stats['expired'] += 1
+    State, waited = ProctorSession.State, now - timedelta(seconds=5)
+    for what, step, rows in (('paused', _pause_if_silent, ProctorSession.objects.filter(state=State.ACTIVE, last_heartbeat__lt=waited)),
+                             ('expired', _expire_if_gone, ProctorSession.objects.filter(state=State.PAUSED, disconnected_at__lt=waited))):
+        for sid in rows.values_list('id', flat=True):
+            try:
+                with transaction.atomic():
+                    stats[what] += step(_lock(sid), now)
+            except Exception:                      # noqa: BLE001 - one broken session must not keep all the others open
+                logger.exception('session %s could not be checked', sid)
     return stats
 
 
+def _pause_if_silent(s: ProctorSession, now: datetime) -> bool:
+    if s.state != ProctorSession.State.ACTIVE or (now - s.last_heartbeat).total_seconds() <= policy_for(s).heartbeat_timeout_s:
+        return False
+    _pause(s, 'heartbeat_lost')
+    return True
+
+
+def _expire_if_gone(s: ProctorSession, now: datetime) -> bool:
+    if s.state != ProctorSession.State.PAUSED or (now - s.disconnected_at).total_seconds() <= policy_for(s).disconnect_grace_s:
+        return False
+    # Abandonment is not proof of cheating: always route to a human, never auto-fail.
+    _finish(s, ProctorSession.State.EXPIRED, Verdict.REVIEW, 'candidate_disconnected', 'session_expired', 'session.expired')
+    return True
+
+
 # --------------------------------------------------------------------------- signals
-def _evidence_allowed(s: ProctorSession, policy: Policy) -> bool:
-    """Each kind has a pause of its own between two counted events, so only the total needs a limit."""
-    return s.evidence.count() < policy.max_evidence_per_session
+def _evidence_allowed(s: ProctorSession, policy: Policy, kind: str, strong: bool) -> bool:
+    """Small things, which a candidate can cause at will, may use half of the pictures and a tenth per kind. The rest waits for what matters."""
+    limit, used = policy.max_evidence_per_session, s.evidence.count()
+    if strong:
+        return used < limit
+    return used < limit // 2 and s.evidence.filter(event__kind=kind).count() < max(2, limit // 10)
 
 
 def apply_signals(session_id, signals: Iterable[Signal], *, jpeg: bytes | None = None, screen: bytes | None = None,
@@ -464,28 +500,14 @@ def _apply(session_id, signals: list[Signal], pictures: list[tuple[str, bytes | 
     persisted: list[ProctorEvent] = []
     decision: Decision | None = None
     prev_floor = eng.floor
+    written: list[Evidence] = []
 
-    for sig in signals:
-        ev = eng.ingest(sig)
-        if ev is None:
-            continue
-        decision = eng.evaluate(sig.ts)
-        # everything that is held against somebody comes with a picture, whether the camera or the browser noticed it
-        keep = stills() if (sig.capture_evidence or ev.category != Category.CONNECTIVITY) and _evidence_allowed(s, policy) else []
-        digests = [hashlib.sha256(data).hexdigest() for _, data in keep]
-        row = append_event(s, kind=sig.kind, source=sig.source.value, category=ev.category.value,
-                           severity=int(ev.severity), confidence=ev.confidence, points=ev.points,
-                           strike=ev.strike, counted=True, action=int(decision.action),
-                           details={**sig.details, **{f'{src}_sha256': d for (src, _), d in zip(keep[1:], digests[1:])}},
-                           evidence_sha256=digests[0] if digests else '', ts=sig.ts)
-        for (src, data), digest in zip(keep, digests):
-            item = Evidence(session=s, event=row, source=src, sha256=digest, size=len(data),
-                            expires_at=timezone.now() + timedelta(days=settings.PROCTOR['EVIDENCE_RETENTION_DAYS']))
-            item.file.save(f'{row.seq:05d}_{sig.kind}_{src}.jpg', ContentFile(data), save=False)
-            item.save()
-        persisted.append(row)
-        if decision.action >= Action.TERMINATE:
-            break
+    try:
+        decision = _count(s, signals, eng, policy, stills, persisted, written)
+    except BaseException:
+        for item in written:                       # the rows are undone with the transaction, the files are not
+            item.file.delete(save=False)
+        raise
 
     if decision is None:
         return ApplyResult(None, state=s.state)
@@ -505,16 +527,45 @@ def _apply(session_id, signals: list[Signal], pictures: list[tuple[str, bytes | 
     return ApplyResult(decision, persisted, s.state, terminated)
 
 
+def _count(s: ProctorSession, signals: list[Signal], eng: RiskEngine, policy: Policy, stills, persisted: list, written: list) -> Decision | None:
+    decision: Decision | None = None
+    for sig in signals:
+        ev = eng.ingest(sig)
+        if ev is None:
+            continue
+        decision = eng.evaluate(sig.ts)
+        # everything that is held against somebody comes with a picture, whether the camera or the browser noticed it
+        keep = stills() if ((sig.capture_evidence or ev.category != Category.CONNECTIVITY)
+                           and _evidence_allowed(s, policy, sig.kind, ev.strike or ev.severity >= Severity.HIGH)) else []
+        digests = [hashlib.sha256(data).hexdigest() for _, data in keep]
+        row = append_event(s, kind=sig.kind, source=sig.source.value, category=ev.category.value,
+                           severity=int(ev.severity), confidence=ev.confidence, points=ev.points,
+                           strike=ev.strike, counted=True, action=int(decision.action),
+                           details={**sig.details, **{f'{src}_sha256': d for (src, _), d in zip(keep[1:], digests[1:])}},
+                           evidence_sha256=digests[0] if digests else '', ts=sig.ts)
+        for (src, data), digest in zip(keep, digests):
+            item = Evidence(session=s, event=row, source=src, sha256=digest, size=len(data),
+                            expires_at=timezone.now() + timedelta(days=settings.PROCTOR['EVIDENCE_RETENTION_DAYS']))
+            item.file.save(f'{row.seq:05d}_{sig.kind}_{src}.jpg', ContentFile(data), save=False)
+            written.append(item)
+            item.save()
+        persisted.append(row)
+        if decision.action >= Action.TERMINATE:
+            break
+    return decision
+
+
 @transaction.atomic
-def save_runtime_state(session_id, state: Mapping, analyzed: int = 0, dropped: int = 0) -> None:
-    """``analyzed``/``dropped`` are increments since the last save, so counts survive reconnects and restarts."""
+def save_runtime_state(session_id, state: Mapping, analyzed: int = 0, dropped: int = 0, seen: int = 0) -> None:
+    """``analyzed``/``dropped``/``seen`` (seconds) are increments since the last save, so counts survive reconnects and restarts."""
     s = ProctorSession.objects.select_for_update().filter(pk=session_id).first()
     if not s or s.is_terminal:
         return
     s.baseline = state.get('baseline', {})
     s.detector_state = {**(s.detector_state or {}), **state.get('detectors', {})}
     s.frames_analyzed, s.frames_dropped = F('frames_analyzed') + analyzed, F('frames_dropped') + dropped
-    s.save(update_fields=['baseline', 'detector_state', 'frames_analyzed', 'frames_dropped', 'updated_at'])
+    s.seen_seconds = F('seen_seconds') + (seen if s.started_at else 0)              # the camera check does not count
+    s.save(update_fields=['baseline', 'detector_state', 'frames_analyzed', 'frames_dropped', 'seen_seconds', 'updated_at'])
 
 
 @transaction.atomic
@@ -550,8 +601,9 @@ def verify_chain(s: ProctorSession) -> tuple[bool, int | None]:
     recs = ({'prev_hash': e.prev_hash, 'hash': e.hash, 'body': e.chain_body()}
             for e in s.events.order_by('seq'))
     ok, bad = audit_chain.verify_chain(recs)
-    if ok and s.events.exists() and s.events.order_by('-seq').first().hash != s.chain_head:
-        return False, s.event_seq        # tail deleted
+    last = s.events.order_by('-seq').first()
+    if ok and s.event_seq and (last is None or last.hash != s.chain_head):
+        return False, s.event_seq        # the end, or everything, was deleted
     return ok, bad
 
 
@@ -621,9 +673,20 @@ def purge_expired(now: datetime | None = None) -> dict:
     now = now or timezone.now()
     stats = {'evidence': _drop(Evidence.objects.filter(expires_at__lt=now)),
              'recordings': _drop(Recording.objects.filter(expires_at__lt=now)), 'sessions': 0}
+    from hiring.models import Invite
+    from hiring.services import drop_resume, erase_invite
     for s in ProctorSession.objects.filter(retention_until__lt=now).iterator():
+        # the invitation holds a name, an address and adjustments somebody asked for: it goes with the interview
+        resume = s.interview.resume
+        Invite.objects.filter(interview=s.interview_id).delete()
         delete_session_data(s)
+        drop_resume(resume)
         stats['sessions'] += 1
+    stats['invites'] = 0
+    for inv in Invite.objects.select_related('resume', 'tenant').filter(interview=None, expires_at__lt=now - timedelta(days=1)).iterator():
+        if inv.expires_at + timedelta(days=inv.tenant.evidence_retention_days or settings.PROCTOR['SESSION_RETENTION_DAYS']) < now:
+            erase_invite(inv)                      # invited, never came
+            stats['invites'] += 1
     stats['resumes'] = _drop(Resume.objects.filter(retention_until__lt=now))
     return stats
 

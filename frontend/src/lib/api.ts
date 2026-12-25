@@ -20,7 +20,12 @@ export const onPasswordNeeded = (ask: Ask) => { askPassword = ask; return () => 
 /** First readable message in a nested DRF error. */
 const flat = (v: unknown): string => (typeof v === 'string' ? v : v && typeof v === 'object' ? flat(Object.values(v)[0]) : '')
 
+/** A value from the address bar, as one part of an API path. Without this, a crafted link could make a click call another endpoint. */
+export const part = encodeURIComponent
+
 export async function request<T>(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
+  // the browser would resolve these before sending; no page of ours writes them
+  if (/(^|\/)\.{1,2}(\/|$)|\\|%2e|%2f|%5c/i.test(path.split('?')[0]!)) throw new ApiError('This link is not valid.', 404, 'invalid_link')
   const form = body instanceof FormData
   let r: Response
   try {
@@ -54,10 +59,10 @@ export const api = {
   get: <T>(path: string) => request<T>('GET', path),
   post: <T>(path: string, body: unknown = {}, headers?: Record<string, string>) => request<T>('POST', path, body, headers),
   patch: <T>(path: string, body: unknown) => request<T>('PATCH', path, body),
-  delete: <T = void>(path: string) => request<T>('DELETE', path),
+  delete: <T = void>(path: string, body?: unknown) => request<T>('DELETE', path, body),
 }
 
-const AUTH = '/_allauth/browser/v1/auth'
+const AUTH = '/_allauth/browser/v1'
 
 /** django-allauth answers 401 while a step (such as confirming the e-mail address) is still open. */
 async function authStep(method: string, path: string, body?: unknown): Promise<'done' | 'verify_email'> {
@@ -70,8 +75,12 @@ async function authStep(method: string, path: string, body?: unknown): Promise<'
   if (r.ok) return 'done'
   const flows: { id: string; is_pending?: boolean }[] = data?.data?.flows ?? []
   if (r.status === 401 && flows.some((f) => f.id === 'verify_email' && f.is_pending)) return 'verify_email'
+  if (r.status === 401 && flows.some((f) => f.id === 'reauthenticate') && askPassword) {
+    if (await askPassword()) return authStep(method, path, body)
+    throw new ApiError('Nothing was changed.', 401, 'cancelled')
+  }
   if (r.status === 401 && method === 'DELETE') return 'done'
-  if (r.status === 401 && path === '/password/reset') return 'done'
+  if (r.status === 401 && (path === '/auth/password/reset' || path === '/auth/email/verify')) return 'done'      // it worked; signing in is a step of its own
   if (r.status === 409) throw new ApiError('You are already signed in. Reload this page to continue.', 409, 'signed_in')
   const e = data?.errors ?? []
   throw new ApiError(e[0]?.message ?? 'That did not work. Try again.', r.status, e[0]?.code ?? 'error',
@@ -80,11 +89,12 @@ async function authStep(method: string, path: string, body?: unknown): Promise<'
 
 export const auth = {
   me: () => api.get<Me>('/api/me/'),
-  login: (email: string, password: string) => authStep('POST', '/login', { email, password }),
-  signup: (email: string, password: string) => authStep('POST', '/signup', { email, password }),
-  confirm: (password: string) => authStep('POST', '/reauthenticate', { password }),
-  logout: () => authStep('DELETE', '/session'),
-  requestReset: (email: string) => authStep('POST', '/password/request', { email }),
-  reset: (key: string, password: string) => authStep('POST', '/password/reset', { key, password }),
-  verifyEmail: (key: string) => authStep('POST', '/email/verify', { key }),
+  login: (email: string, password: string) => authStep('POST', '/auth/login', { email, password }),
+  signup: (email: string, password: string) => authStep('POST', '/auth/signup', { email, password }),
+  confirm: (password: string) => authStep('POST', '/auth/reauthenticate', { password }),
+  changePassword: (current_password: string, new_password: string) => authStep('POST', '/account/password/change', { current_password, new_password }),
+  logout: () => authStep('DELETE', '/auth/session'),
+  requestReset: (email: string) => authStep('POST', '/auth/password/request', { email }),
+  reset: (key: string, password: string) => authStep('POST', '/auth/password/reset', { key, password }),
+  verifyEmail: (key: string) => authStep('POST', '/auth/email/verify', { key }),
 }

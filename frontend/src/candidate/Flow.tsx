@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Camera, FileText, IdCard, Mic, MonitorUp, ShieldCheck, Smartphone, Upload } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router'
-import { api, ApiError } from '../lib/api'
+import { api, ApiError, part } from '../lib/api'
 import { ACCOMMODATIONS, date, wait } from '../lib/format'
 import { btn, Button, Checkbox, Loading, Mark, Note, TextArea, useAction, useTitle } from '../ui'
 import './candidate.css'
@@ -22,9 +22,10 @@ interface InviteInfo {
 type Step = 'welcome' | 'resume' | 'id' | 'check' | 'room' | 'end'
 
 const ENDED = ['completed', 'terminated', 'expired']
+const FEEDBACK: Ending[] = ['completed', 'terminated', 'expired']
 
 export default function CandidateFlow() {
-  const { token = '' } = useParams()
+  const token = part(useParams().token ?? '')
   const invite = useQuery({ queryKey: ['invite', token], queryFn: () => api.get<InviteInfo>(`/api/candidate/${token}/`), retry: (n, e) => !(e instanceof ApiError && e.status >= 400) && n < 3, refetchOnWindowFocus: false })
   const [step, setStep] = useState<Step>('welcome')
   const [cred, setCred] = useState<Credentials | null>(null)
@@ -38,7 +39,7 @@ export default function CandidateFlow() {
   if (invite.isPending) return <Shell><Loading label="Opening your invitation" /></Shell>
   if (invite.error) return <Shell><h1>This link does not work</h1><p className="lead">{invite.error.message}</p></Shell>
   const info = invite.data, receivedAt = invite.dataUpdatedAt
-  const over = ending ?? (ENDED.includes(info.status) ? { how: 'completed' as Ending } : null)
+  const over = ending ?? (ENDED.includes(info.status) ? { how: info.status as Ending } : null)
 
   if (step === 'room' && cred && devices && !over)
     return <Room token={token} cred={cred} devices={devices} info={info} onEnd={(how, message) => { setEnding({ how, message }); setStep('end'); if (document.fullscreenElement) void document.exitFullscreen() }} />
@@ -47,7 +48,7 @@ export default function CandidateFlow() {
     <Shell org={info.practice ? 'Practice interview' : info.organisation}>
       {over ? <TheEnd token={token} info={info} id={cred?.interview_id ?? info.interview} how={over.how} message={over.message} />
         : step === 'welcome' ? <Welcome token={token} info={info} receivedAt={receivedAt} onAgree={(c) => { setCred(c); setStep(info.require_id && info.status !== 'in_progress' ? 'id' : 'check') }} onResume={() => setStep('resume')} />
-          : step === 'resume' ? <ResumeStep token={token} info={info} onDone={(c) => { setCred(c); setStep(info.require_id ? 'id' : 'check') }} />
+          : step === 'resume' ? <ResumeStep token={token} info={info} receivedAt={receivedAt} onBack={() => { void invite.refetch(); setStep('welcome') }} onDone={(c) => { setCred(c); setStep(info.require_id ? 'id' : 'check') }} />
             : step === 'id' && cred ? <IdStep cred={cred} onDone={() => setStep('check')} />
             : cred && <DeviceCheck token={token} cred={cred} needScreen={info.require_screen_share} needPhone={info.require_side_camera} startsAt={info.status === 'in_progress' ? null : info.starts_at} serverTime={info.server_time} receivedAt={receivedAt} onReady={(d) => { setDevices(d); setStep('room') }} />}
     </Shell>
@@ -64,9 +65,9 @@ function Shell({ org, children }: { org?: string; children: React.ReactNode }) {
 }
 
 /** Agreeing creates the interview (when nothing else is missing) and records consent before any camera is opened. */
-async function agree(token: string, version: string): Promise<Credentials> {
+async function agree(token: string): Promise<Credentials> {
   const c = await candidateApi.begin(token)
-  if (!c.consented) await candidateApi.consent(c, version)
+  if (!c.consented) await candidateApi.consent(c)
   return c
 }
 
@@ -125,7 +126,7 @@ function Welcome({ token, info, receivedAt, onAgree, onResume }: { token: string
       </section>
       {error && <Note tone="bad">{error.message}</Note>}
       <div className="actions">
-        <Button kind="ink" size="l" disabled={!ok || (untilDoor > 0 && !needsResume)} busy={busy} onClick={() => needsResume ? onResume() : void run(() => agree(token, info.consent_version)).then((c) => c && onAgree(c))}>
+        <Button kind="ink" size="l" disabled={!ok || (untilDoor > 0 && !needsResume)} busy={busy} onClick={() => needsResume ? onResume() : void run(() => agree(token)).then((c) => c && onAgree(c))}>
           {needsResume ? 'Continue to your resume' : 'Continue to the camera check'}
         </Button>
         {!resuming && <p className="muted">{untilDoor > 0 ? `Come back to this page. The door opens in ${wait(untilDoor)}.` : info.starts_at ? '' : `Open until ${date(info.expires_at)}`}</p>}
@@ -134,7 +135,8 @@ function Welcome({ token, info, receivedAt, onAgree, onResume }: { token: string
   )
 }
 
-function ResumeStep({ token, info, onDone }: { token: string; info: InviteInfo; onDone: (c: Credentials) => void }) {
+function ResumeStep({ token, info, receivedAt, onBack, onDone }: { token: string; info: InviteInfo; receivedAt: number; onBack: () => void; onDone: (c: Credentials) => void }) {
+  const untilDoor = useUntil(info.opens_at, info.server_time, receivedAt)
   const upload = useAction()
   const next = useAction()
   const input = useRef<HTMLInputElement>(null)
@@ -160,15 +162,25 @@ function ResumeStep({ token, info, onDone }: { token: string; info: InviteInfo; 
       {file && file.skills.length > 0 && <p className="muted">Found in it: {file.skills.join(', ')}.</p>}
       {(upload.error ?? next.error) && <Note tone="bad">{(upload.error ?? next.error)!.message}</Note>}
       <div className="actions">
-        <Button kind="ink" size="l" disabled={!file || upload.busy} busy={next.busy} onClick={() => void next.run(() => agree(token, info.consent_version)).then((c) => c && onDone(c))}>Continue to the camera check</Button>
+        {untilDoor > 0 ? <Button kind="ink" size="l" disabled={!file || upload.busy} onClick={onBack}>Save my resume</Button>
+          : <Button kind="ink" size="l" disabled={!file || upload.busy} busy={next.busy} onClick={() => void next.run(() => agree(token)).then((c) => c && onDone(c))}>Continue to the camera check</Button>}
+        <Button kind="plain" size="l" disabled={upload.busy || next.busy} onClick={onBack}>Back</Button>
+        {untilDoor > 0 && file && <p className="muted">All set for now. The door opens in {wait(untilDoor)}.</p>}
       </div>
     </>
   )
 }
 
+const PRACTICE: Partial<Record<Ending, string>> = {
+  completed: '', terminated: 'It was ended before the last question.', expired: 'You were away for too long, so this round was closed.',
+  lost: 'We could not reconnect in time. Reload this page, or open the round again from your practice page.',
+  voice: 'Your AI provider does not answer right now, or your key has used up what it allows. Nothing is lost: try again later, or check your key.',
+}
 const ENDINGS: Record<Ending, (org: string) => [string, string]> = {
   completed: (org) => ['That was your interview. Thank you.', `${org} now has the conversation. A person will review it and get back to you.`],
   terminated: (org) => ['The interview has ended', `It was ended before the last question. ${org} will look at what happened; you can contact them if you think this was a mistake.`],
+  expired: (org) => ['This interview is closed', `You were away for too long. ${org} has everything that was said until then, and a person decides how to go on. Contact them if something went wrong.`],
+  voice: (org) => ['The interviewer cannot be reached', `This is not your fault, and nothing you said is lost. Reload this page to try again, or tell ${org} if it stays like this.`],
   replaced: () => ['The interview is open somewhere else', 'You opened it in another tab or on another device. Continue there, or reload this page to take it back.'],
   lost: () => ['The connection was lost', 'We could not reconnect in time. Reload this page to try again. If the interview has closed, contact the hiring team.'],
   full: () => ['All interview places are taken right now', 'Nothing is lost. Reload this page in a few minutes.'],
@@ -180,7 +192,7 @@ const PracticeEnd = ({ id }: { id?: string | null }) => (
 )
 
 function TheEnd({ token, info, id, how, message }: { token: string; info: InviteInfo; id?: string | null; how: Ending; message?: string }) {
-  const [title, text] = ENDINGS[how](info.organisation)
+  const [title, forCompany] = ENDINGS[how](info.organisation), text = info.practice ? PRACTICE[how] ?? forCompany : forCompany
   const { run, busy, error } = useAction()
   const [rating, setRating] = useState(0)
   const [words, setWords] = useState('')
@@ -188,10 +200,10 @@ function TheEnd({ token, info, id, how, message }: { token: string; info: Invite
   return (
     <>
       <h1>{title}</h1>
-      {info.practice && (how === 'completed' || how === 'terminated') && <PracticeEnd id={id} />}
-      <p className="lead" hidden={info.practice && how === 'completed'}>{how === 'terminated' && message ? `${message} ` : ''}{text}</p>
+            {text && <p className="lead">{how === 'terminated' && message ? `${message} ` : ''}{text}</p>}
+      {info.practice && FEEDBACK.includes(how) && <PracticeEnd id={id} />}
       {how === 'completed' && !info.practice && (sent ? <Note tone="good">Your feedback was sent. You can close this page.</Note> : (
-        <form className="stack feedback" onSubmit={(e) => { e.preventDefault(); void run(() => api.post(`/api/candidate/${token}/feedback/`, { rating, feedback: words })).then(() => setSent(true)) }}>
+        <form className="stack feedback" onSubmit={(e) => { e.preventDefault(); void run(() => api.post(`/api/candidate/${token}/feedback/`, { rating, feedback: words })).then((r) => r !== undefined && setSent(true)) }}>
           <fieldset>
             <legend className="label">How was talking to an AI interviewer?</legend>
             <div className="rating">
@@ -206,7 +218,7 @@ function TheEnd({ token, info, id, how, message }: { token: string; info: Invite
         </form>
       ))}
       {how === 'completed' && sent && <FairnessSurvey token={token} />}
-      {(how === 'replaced' || how === 'lost' || how === 'full') && <div className="actions"><Button kind="ink" onClick={() => location.reload()}>Reload this page</Button></div>}
+      {['replaced', 'lost', 'full', 'voice'].includes(how) && <div className="actions"><Button kind="ink" onClick={() => location.reload()}>Reload this page</Button></div>}
     </>
   )
 }

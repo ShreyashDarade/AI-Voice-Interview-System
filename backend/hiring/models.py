@@ -94,6 +94,7 @@ class Invite(models.Model):
     late_minutes = models.PositiveSmallIntegerField(default=15)
     timezone = models.CharField(max_length=64, blank=True)         # of whoever set the time, for e-mails
     resume = models.ForeignKey('core.Resume', null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    resume_uploads = models.PositiveSmallIntegerField(default=0)
     interview = models.OneToOneField('core.Interview', null=True, blank=True, on_delete=models.SET_NULL, related_name='invite')
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name='+')
     emailed_at = models.DateTimeField(null=True, blank=True)

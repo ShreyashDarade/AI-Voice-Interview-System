@@ -1,0 +1,107 @@
+# Web server for one computer behind a Cloudflare tunnel (deploy/publish.py starts it). The same job as nginx.conf in Compose:
+# serves the web app, balances the API processes, and sets the security headers.
+{
+	admin off
+	auto_https off
+	persist_config off
+	# errors of single requests are left out: they contain whole addresses, and with them the secret part of links
+	log default {
+		level WARN
+		exclude http.log.error http.handlers.reverse_proxy
+	}
+}
+
+:{$WEB_PORT:8080} {
+	bind 127.0.0.1
+	log {
+		output file {$LOG_DIR:.}/web.log {
+			roll_size 20MiB
+			roll_keep 5
+		}
+		# Links of candidates and colleagues are credentials: the log keeps the kind of link, not its secret part.
+		format filter {
+			request>uri regexp "^(/(?:api/candidate|api/join|i|join|side|reset-password|verify-email)/)[^/?]+|\?.*" "${1}"
+			request>headers delete
+			request>remote_ip delete
+			request>client_ip delete
+			resp_headers delete
+			wrap json
+		}
+	}
+	encode zstd gzip
+	request_body {
+		max_size 12MiB
+	}
+
+	# Cloudflare names the visitor in a header that visitors cannot set themselves. Without it the caller sits at this computer.
+	map {header.Cf-Connecting-Ip} {visitor} {
+		"" {remote_host}
+		default {header.Cf-Connecting-Ip}
+	}
+	map {header.Cf-Connecting-Ip} {outside} {
+		"" http
+		default https
+	}
+	@plain header_regexp Cf-Visitor "\"scheme\":\s*\"http\""
+	redir @plain https://{host}{uri} 308
+
+	header {
+		-Server
+		X-Content-Type-Options nosniff
+		Referrer-Policy same-origin
+		Strict-Transport-Security "max-age=31536000"
+	}
+
+	# For machines on this computer only: /metrics is asked directly at the API processes.
+	@closed path /metrics /metrics/* /admin /admin/* /accounts /accounts/*
+	handle @closed {
+		respond 404
+	}
+
+	@api path /api/* /_allauth/* /ws/*
+	handle @api {
+		reverse_proxy {$API_1:127.0.0.1:8011} {$API_2:127.0.0.1:8012} {
+			lb_policy least_conn
+			lb_try_duration 8s
+			lb_try_interval 250ms
+			health_uri /api/health/ready/
+			health_interval 3s
+			health_timeout 4s
+			fail_duration 5s
+			# exactly one address, so that nobody can invent another one (NUM_PROXIES=1)
+			header_up X-Forwarded-For {visitor}
+			header_up X-Forwarded-Proto {outside}
+			header_up -Cf-Connecting-Ip
+			header_up -Forwarded
+		}
+	}
+
+	# Candidates' code runs in this frame. The sandbox takes away its origin, so it cannot touch the app, and it may load nothing
+	# but the runner and Python from this site.
+	handle /runner.html {
+		root * {$WEB_ROOT}
+		header Content-Security-Policy "sandbox allow-scripts; default-src 'none'; script-src {outside}://{hostport}/runner.js {outside}://{hostport}/pyodide/ blob: data: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src {outside}://{hostport}/pyodide/; worker-src blob: data:"
+		header Cache-Control no-cache
+		file_server
+	}
+	handle /pyodide/* {
+		root * {$WEB_ROOT}
+		header Access-Control-Allow-Origin *
+		header Cache-Control "public, max-age=604800"
+		file_server
+	}
+	handle /assets/* {
+		root * {$WEB_ROOT}
+		header Cache-Control "public, max-age=31536000, immutable"
+		file_server
+	}
+	handle {
+		root * {$WEB_ROOT}
+		try_files {path} /index.html
+		header Cache-Control no-cache
+		header Permissions-Policy "camera=(self), microphone=(self), display-capture=(self), fullscreen=(self)"
+		header Content-Security-Policy "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://{hostport} wss://{hostport}; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		header X-Frame-Options DENY
+		file_server
+	}
+}

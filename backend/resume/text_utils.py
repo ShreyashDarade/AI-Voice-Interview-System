@@ -49,6 +49,7 @@ _SPACES = {
     ord(" "): " ", ord(" "): " ", ord(" "): " ", ord(" "): " ",
     ord("　"): " ", ord(" "): " ",
 }
+_ZERO_WIDTH.update(dict.fromkeys(range(0xE0000, 0xE1000)))       # invisible "tag" characters, which can spell out a hidden text
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _PUA_RE = re.compile(r"[-]")
 _WS_RE = re.compile(r"[ \t]+")

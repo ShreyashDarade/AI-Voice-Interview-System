@@ -10,7 +10,7 @@ const ICONS: Record<string, LucideIcon> = {
 /** What was just noted, and what to do about it. The newest is on top. */
 export function Warnings({ list }: { list: (Warning & { id: number })[] }) {
   return (
-    <ul className="warnings" aria-live="assertive">
+    <ul className="warnings">
       {list.map((w) => { const Icon = ICONS[w.kind] ?? Camera; return (
         <li key={w.id} data-level={w.level}><Icon size={26} aria-hidden /><div><strong>{w.message}</strong>{w.pictured && <small>A picture of this moment was saved.</small>}</div></li>
       ) })}

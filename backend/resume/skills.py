@@ -254,7 +254,8 @@ def match_lines(
             confident_per_line[li] = confident_per_line.get(li, 0) + 1
 
     hits: List[Hit] = []
-    for li, s, e, sk, text, amb, cs in raw_hits:
+    in_context: Dict[Tuple[int, int, str], bool] = {}
+    for li, s, e, sk, text, amb, cs in raw_hits[:20_000]:
         if amb or cs:
             line = text_parts[li]
             sec = line_sections[li] if li < len(line_sections) else ""
@@ -275,16 +276,13 @@ def match_lines(
                     continue
                 if tax._key(text) in ("c", "r", "go", "d") and not _casing_ok(text, tax.skills[sk]["name"]):
                     continue
-                lo = max(0, li - 1)
-                hi = min(n, li + 2)
-                window = " ".join(lines[lo:hi]).lower()
-                # remove the matched text from the window once so the skill's own name cannot count as context
-                found = False
-                for cm in cre.finditer(window):
-                    if cm.group(0) != text.lower():
-                        found = True
-                        break
-                if not found:
+                # asked once per line and skill, however often the line repeats the word
+                known = (li, sk, text.lower())
+                if known not in in_context:
+                    window = " ".join(lines[max(0, li - 1):min(n, li + 2)]).lower()
+                    # the skill's own name cannot count as context
+                    in_context[known] = any(cm.group(0) != known[2] for cm in cre.finditer(window))
+                if not in_context[known]:
                     continue
         hits.append(Hit(li, s, e, sk, text))
 

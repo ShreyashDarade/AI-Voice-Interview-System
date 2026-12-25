@@ -20,7 +20,7 @@ from .framework.pipeline import FrameResult, Pipeline
 from .framework.signal_types import Frame, Signal
 from .models import ProctorSession
 from .services import policy_for
-from .vision.image_decoding import BadFrame, decode_jpeg, jpeg_dimensions
+from .vision.image_decoding import BadFrame, decode_jpeg, check_size
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +68,9 @@ def capabilities() -> dict:
     return {'video': ex is not None, **(ex.capabilities() if ex else {'faces': False, 'objects': False, 'identity': False, 'liveness': False})}
 
 
+SEEN_STEP_S = 2
+
+
 @dataclass
 class SessionRuntime:
     """Frames run in worker threads while events come from the socket task, so the pipeline is guarded by a lock."""
@@ -75,6 +78,8 @@ class SessionRuntime:
     pipeline: Pipeline
     analyzed: int = 0                        # since the last save
     dropped: int = 0
+    seen_s: int = 0                          # time in which at least one frame was analysed, counted in steps of SEEN_STEP_S
+    _step: int = -1
     last_jpeg: bytes | None = None
     last_screen: bytes | None = None
     users: int = 0
@@ -95,13 +100,15 @@ class SessionRuntime:
             result = self.pipeline.process_frame(frame)
             if result.error is None:
                 self.analyzed += 1
+                if (step := int(arrival // SEEN_STEP_S)) != self._step:
+                    self._step, self.seen_s = step, self.seen_s + SEEN_STEP_S
                 self.last_jpeg = jpeg
         return result
 
     def handle_screen(self, jpeg: bytes) -> None:
         """Keep only the latest screen still, in memory. It is stored if a violation asks for evidence."""
         try:
-            jpeg_dimensions(jpeg)
+            check_size(jpeg)
         except BadFrame:
             return
         self.last_screen = jpeg
@@ -114,13 +121,13 @@ class SessionRuntime:
         with self._lock:
             return self.pipeline.tick(now)
 
-    def take_state(self) -> tuple[dict, int, int]:
-        """State to persist, and the frame counts accumulated since the previous call."""
+    def take_state(self) -> tuple[dict, int, int, int]:
+        """State to persist, and what was counted since the previous call: frames analysed, frames dropped, seconds seen."""
         with self._lock:
-            state, a, d = self.pipeline.export_state(), self.analyzed, self.dropped
-            self.analyzed = self.dropped = 0
+            state, counted = self.pipeline.export_state(), (self.analyzed, self.dropped, self.seen_s)
+            self.analyzed = self.dropped = self.seen_s = 0
             self.last_save = time.time()
-        return state, a, d
+        return state, *counted
 
     def allow_frame(self, now: float, max_hz: float) -> bool:
         self._frame_times = [t for t in self._frame_times if now - t < 2.0]

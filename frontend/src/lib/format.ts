@@ -4,7 +4,7 @@ export const LEVELS: Record<string, string> = {
   fresher: 'Entry (0–1 years)', junior: 'Junior (1–3 years)', mid: 'Mid-level (3–5 years)', senior: 'Senior (5–8 years)', lead: 'Lead (8+ years)',
 }
 export const STATUS: Record<InterviewStatus, string> = {
-  pending: 'Not started', in_progress: 'In progress', completed: 'Completed', terminated: 'Ended by policy', expired: 'Candidate left',
+  pending: 'Not started', in_progress: 'In progress', completed: 'Completed', terminated: 'Ended early', expired: 'Candidate left',
 }
 export const VERDICT: Record<Verdict, string> = { pending: 'Pending', clear: 'Clear', review: 'Needs a look', fail: 'Rules broken' }
 export const DECISION: Record<Decision, string> = { advance: 'Advance', hold: 'Hold', decline: 'Decline' }

@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
+import threading
+import unicodedata
 from datetime import timedelta
 from pathlib import Path
 
 from django.conf import settings
 from django.utils import timezone
 
+from core.db_release import hand_back_connection
 from core.models import Resume
 from llm import resume_extraction
 from llm.model_factory import ModelFactory
@@ -16,13 +20,32 @@ from resume import (EmptyResume, EncryptedFile, FileTooLarge, MaliciousFile, Par
                     UnsupportedFormat, parse_resume_isolated, similarity)
 from resume.plan import ProbePlan, ProbeTopic, VerificationClaim
 
+#: Each parser is a process of its own with up to 3 GB; a rush of uploads waits instead of exhausting the server.
+_parsers = threading.BoundedSemaphore(4)
+WAIT_FOR_PARSER_S = 40
+
+
+class TooBusy(ResumeParseError):
+    pass
+
+
 #: engine error -> (http status, machine code)
 ERRORS = {
+    TooBusy: (503, 'busy'),
     UnsupportedFormat: (415, 'unsupported_format'), FileTooLarge: (413, 'file_too_large'),
     MaliciousFile: (422, 'unsafe_file'), EncryptedFile: (422, 'encrypted_file'), TooManyPages: (413, 'too_many_pages'),
     EmptyResume: (422, 'no_text'), ParseTimeout: (504, 'parse_timeout'),
 }
 NEAR_DUPLICATE = 0.92
+
+
+#: web pages are kept as text, so that opening one runs nothing
+ENDINGS = {'pdf': '.pdf', 'docx': '.docx', 'odt': '.odt', 'rtf': '.rtf', 'txt': '.txt', 'md': '.md', 'tex': '.tex', 'html': '.html.txt', 'png': '.png', 'jpg': '.jpg'}
+
+
+def _safe_stem(name: str) -> str:
+    stem = re.sub(r'[^\w .()+-]', '_', unicodedata.normalize('NFC', Path(name.replace('\\', '/')).name))
+    return (stem.rsplit('.', 1)[0].replace('.', '_').strip(' _') or 'resume')[:120]
 
 
 def error_for(exc: ResumeParseError) -> tuple[int, str]:
@@ -36,17 +59,25 @@ def ingest(upload, tenant) -> Resume:
         with os.fdopen(fd, 'wb') as f:
             for chunk in upload.chunks():
                 f.write(chunk)
-        # a throw-away process with a hard timeout: a hostile file cannot hang or crash the server
-        engine = parse_resume_isolated(tmp, upload.name, include_text=True, include_images=True)
+        hand_back_connection()
+        if not _parsers.acquire(timeout=WAIT_FOR_PARSER_S):
+            raise TooBusy('Many resumes are being read right now. Please try again in a minute.')
+        try:
+            # a throw-away process with a hard timeout: a hostile file cannot hang or crash the server
+            engine = parse_resume_isolated(tmp, upload.name, include_text=True, include_images=True)
+        finally:
+            _parsers.release()
     finally:
         os.unlink(tmp)
     text, images = engine.pop('text', ''), engine.pop('images', [])
     engine = resume_extraction.read(ModelFactory(tenant), engine, text, f'{timezone.now():%Y-%m}', images)
-    r = Resume(tenant=tenant, original_filename=upload.name[:255], raw_text=text,
-               retention_until=timezone.now() + timedelta(days=settings.PROCTOR['SESSION_RETENTION_DAYS']))
+    # The name comes from a stranger, and a recruiter opens the file: its ending says what the content is, not what the sender calls it.
+    ending = ENDINGS.get((engine.get('source') or {}).get('format', ''), '.bin')
+    r = Resume(tenant=tenant, original_filename=_safe_stem(upload.name) + ending, raw_text=text,
+               retention_until=timezone.now() + timedelta(days=tenant.evidence_retention_days or settings.PROCTOR['SESSION_RETENTION_DAYS']))
     _fill(r, engine)
     upload.seek(0)
-    r.file.save(f'{r.id}{Path(upload.name).suffix.lower()}', upload, save=False)
+    r.file.save(f'{r.id}{ending}', upload, save=False)
     r.save()
     return r
 

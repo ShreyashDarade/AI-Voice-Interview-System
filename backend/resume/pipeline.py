@@ -112,7 +112,7 @@ def parse_resume(
     elif sn.fmt in ("png", "jpg"):
         doc = extract_image(sn.data, deadline, ocr=ocr)
     else:
-        doc = extract_txt(sn.data)
+        doc = extract_txt(sn.data, limits)
     deadline.check("extract")
     warnings.extend(w for w in doc.warnings if w not in warnings)
 
@@ -125,7 +125,7 @@ def parse_resume(
             if "line_truncated" not in warnings:
                 warnings.append("line_truncated")
         total_chars += len(ln.text)
-        if total_chars > limits.max_text_chars:
+        if total_chars > limits.max_text_chars or len(bounded) >= limits.max_lines:
             warnings.append("text_truncated")
             break
         bounded.append(ln)
@@ -153,8 +153,9 @@ def parse_resume(
 
     def contact_stage() -> Contact:
         allowed = [i for i in range(n) if line_sec[i] not in _IGNORE_FOR_CONTACT]
+        allowed_set = set(allowed)
         emails: List[str] = []
-        hz_text = "\n".join(lines[i].text for i in sorted(header_zone) if i in set(allowed))
+        hz_text = "\n".join(lines[i].text for i in sorted(header_zone) if i in allowed_set)
         for e in contact_mod.find_emails(hz_text):
             if e not in emails:
                 emails.append(e)

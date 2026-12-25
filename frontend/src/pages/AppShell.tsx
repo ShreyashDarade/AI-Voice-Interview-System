@@ -1,5 +1,5 @@
 import { BarChart3, Briefcase, CreditCard, LogOut, MessagesSquare, Settings2, UsersRound } from 'lucide-react'
-import { NavLink, Navigate, Outlet, useLocation } from 'react-router'
+import { Link, NavLink, Navigate, Outlet, useLocation } from 'react-router'
 import { useMe, useSignOut } from '../lib/session'
 import { Button, Failed, Loading, Mark, Note } from '../ui'
 import './app.css'
@@ -14,7 +14,7 @@ export default function AppShell() {
   if (!me.data.user) return <Navigate to={`/login?next=${encodeURIComponent(pathname)}`} replace />
   if (!me.data.organisation) return <Navigate to="/start" replace />
   const owner = me.data.organisation.role === 'owner'
-  if (me.data.ai_missing.length && owner && !['/app/setup', '/app/settings', '/app/plans'].includes(pathname)) return <Navigate to="/app/setup" replace />
+  if (me.data.ai_missing.length && owner && !me.data.has_interviews && !['/app/setup', '/app/settings', '/app/plans'].includes(pathname)) return <Navigate to="/app/setup" replace />
   return (
     <div className="shell">
       <header className="side">
@@ -32,6 +32,7 @@ export default function AppShell() {
       </header>
       <main id="main" className="page">
         {me.data.ai_missing.length > 0 && !owner && <Note tone="warn">Interviews cannot run yet: an owner of {me.data.organisation.name} has to add an AI key under Settings.</Note>}
+        {me.data.ai_missing.length > 0 && owner && me.data.has_interviews && <Note tone="warn">New interviews cannot run: no working AI key. <Link to="/app/settings">Add or check your key</Link></Note>}
         <Outlet />
       </main>
     </div>

@@ -33,6 +33,9 @@ _NOSE_TIP = 1
 _MOUTH_A, _MOUTH_B = 61, 291
 
 
+MIN_SECOND_FACE = 0.12                  # of the largest face's area, as in detectors/presence.py
+
+
 @dataclass
 class FaceObs:
     bbox: tuple[float, float, float, float]      # normalised x0,y0,x1,y1
@@ -204,7 +207,8 @@ class VisionExtractor(FeatureExtractor):
             faces = [self._face(res, i, img.shape) for i in range(len(res.face_landmarks))]
             faces.sort(key=lambda f: f.area, reverse=True)
             feats['faces'] = faces
-            feats['n_faces'] = len(faces)
+            # a picture on the wall, or a small photo held up on purpose, is not a second person: the checks for one face must go on
+            feats['n_faces'] = sum(f.area >= MIN_SECOND_FACE * faces[0].area for f in faces)
             feats['primary'] = faces[0] if faces else None
 
             feats['embedding'] = None

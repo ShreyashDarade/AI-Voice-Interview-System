@@ -25,6 +25,7 @@ from hiring.models import Invite, Job
 from llm import LLMUnavailable
 from llm.candidate_feedback import write_letter
 from llm.model_factory import ModelFactory
+from interview import voice_warm_up
 from proctoring import session_runtime
 from proctoring import services as proctor
 from proctoring.framework.live_warnings import WARNINGS
@@ -52,7 +53,7 @@ class ReadyView(HealthView):
     """This replica can run a proctored voice interview. Stop sending it traffic when this fails."""
 
     def get(self, request):
-        checks = {'vision': session_runtime.is_warm()}
+        checks = {'vision': session_runtime.is_warm(), 'voice': voice_warm_up.is_warm()}
         try:
             with connection.cursor() as c:
                 c.execute("SELECT max(orderexecuted), (SELECT count(*) FROM procrastinate_jobs WHERE status='todo' "
@@ -90,7 +91,8 @@ class ResumeViewSet(mixins.RetrieveModelMixin, viewsets.GenericViewSet):
     @action(detail=True, methods=['get'])
     def file(self, request, pk=None):
         r = self.get_object()
-        return FileResponse(r.file.open('rb'), as_attachment=True, filename=r.original_filename)
+        # as plain bytes: a file from a stranger is saved, never opened by the browser
+        return FileResponse(r.file.open('rb'), as_attachment=True, filename=r.original_filename, content_type='application/octet-stream')
 
 
 class InterviewViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):
@@ -182,17 +184,9 @@ class InterviewViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewset
     def erase(self, request, pk=None):
         """Permanently delete the interview and everything it produced, including the resume."""
         i = self.get_object()
-        if not i.proctor_session.is_terminal and i.status != Interview.Status.PENDING:
-            return Response({'error': 'interview_active', 'detail': 'End the interview first.'}, status=409)
-        resume, job = i.resume, i.job
-        audit(request, 'interview.erased', i)
-        Invite.objects.filter(interview=i).delete()
-        proctor.delete_session_data(i.proctor_session)
-        if resume is not None and not resume.interviews.exists():
-            resume.file.delete(save=False)
-            resume.delete()
-        if job is not None and (i.plan or {}).get('practice') and not job.invites.exists() and not job.interviews.exists():
-            job.delete()                     # a practice round's job exists only for the round
+        pk = i.pk
+        hiring.erase_interview(i)
+        audit(request, 'interview.erased', Interview(pk=pk))
         return Response(status=204)
 
 
@@ -204,13 +198,21 @@ class CandidatesView(APIView):
 
 
 class CandidateProfileView(APIView):
-    """``?email=``: one person's interviews, scores, observations with pictures, and resume."""
+    """``?email=``: one person's interviews, scores, observations with pictures, and resume. DELETE erases all of it."""
+    write_roles = (Role.OWNER, API)
 
     def get(self, request):
         found = candidate_profile.profile(request.tenant, request.query_params.get('email', '').strip())
         if found is None:
             raise Http404
         return Response(found)
+
+    def delete(self, request):
+        n = hiring.erase_person(request.tenant, serializers.EmailField().run_validation(request.query_params.get('email')))
+        if not n:
+            raise Http404
+        audit(request, 'candidate.erased', count=n)
+        return Response(status=204)
 
 
 class FeedbackLetterView(APIView):
@@ -301,10 +303,7 @@ class FairnessView(APIView):
     read_roles = (Role.OWNER, API)
 
     def get(self, request):
-        days = serializers.IntegerField(min_value=30, max_value=1095).run_validation(request.query_params.get('days', 365))
-        job = request.query_params.get('job')
-        return Response({'days': days, **fairness_report.build(
-            request.tenant, timezone.now() - timezone.timedelta(days=days), serializers.UUIDField().run_validation(job) if job else None)})
+        return Response(fairness_report.build(request.tenant))
 
 
 def _histogram(cards) -> list[dict]:

@@ -184,6 +184,18 @@ class FairnessAnswer(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
 
+class FairnessRelease(models.Model):
+    """The totals a hiring team can see. A new release needs enough new people that nobody can be singled out by comparing two."""
+    tenant = models.ForeignKey('proctoring.Tenant', on_delete=models.CASCADE, related_name='+', db_index=False)
+    answers = models.PositiveIntegerField()
+    last_answer_at = models.DateTimeField()
+    totals = models.JSONField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['tenant', '-created_at'], name='fairnessrelease_tenant_idx')]
+
+
 class Scorecard(models.Model):
     """Rubric scores drafted by a model. Decision support: a person decides (see ``HumanReview``)."""
     class Status(models.TextChoices):

@@ -11,7 +11,8 @@ from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.auth import ANY_KIND, CandidateTokenAuthentication, IsCandidate, owned_session
+from accounts.auth import ANY_KIND, API, CandidateTokenAuthentication, IsCandidate, owned_session
+from accounts.models import Role
 from accounts.services import actor, audit
 from api.client_ip import request_ip as _ip
 from api.throttling import WriteScopedThrottle
@@ -94,6 +95,8 @@ def embed_reference(extractor, jpeg: bytes) -> list[float]:
 
 
 class SessionDetailView(APIView):
+    write_roles = (Role.OWNER, API)              # the only write is erasing, as in InterviewViewSet.erase
+
     def get(self, request, session_id):
         s = owned_session(request, session_id)
         return Response({**services.candidate_view(s), 'verdict': s.verdict, 'risk_score': round(s.risk_score, 1),
@@ -107,7 +110,8 @@ class SessionDetailView(APIView):
         if not s.is_terminal:
             return Response({'error': 'session_active'}, status=409)
         audit(request, 'interview.erased', s.interview)
-        services.delete_session_data(s)
+        from hiring.services import erase_interview
+        erase_interview(s.interview)
         return Response(status=204)
 
 
@@ -171,7 +175,7 @@ class ConsentView(CandidateView):
         if request.data.get('accepted') is not True:
             return Response({'error': 'consent_required'}, status=412)
         try:
-            s = services.record_consent(session_id, ip=_ip(request), version=request.data.get('version'))
+            s = services.record_consent(session_id, ip=_ip(request))
         except services.ProctorError as exc:
             return Response({'error': exc.code}, status=exc.http_status)
         return Response(services.candidate_view(s))
@@ -214,6 +218,8 @@ class IdCheckView(CandidateView):
         if any(f is None or f.size > 4_000_000 for f in files):
             return Response({'error': 'two_pictures_required', 'detail': 'Send a picture of the document and one of your face.'}, status=400)
         s = ProctorSession.objects.select_related('interview').get(pk=session_id)
+        if not (settings.PROCTOR['ENABLE_IDENTITY'] and services.policy_for(s).require_id):
+            return Response({'error': 'not_asked', 'detail': 'This interview does not ask for an identity document.'}, status=409)
         try:
             result = check_id_document(files[0].read(), files[1].read(), s.interview.candidate_name)
         except BadFrame as exc:

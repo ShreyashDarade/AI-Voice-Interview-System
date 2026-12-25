@@ -1,10 +1,8 @@
-from django.contrib import admin
 from django.urls import include, path
 
 from api.metrics import metrics_view
 
 urlpatterns = [
-    path('admin/', admin.site.urls),
     path('metrics', metrics_view),
     path('accounts/', include('allauth.urls')),
     path('_allauth/', include('allauth.headless.urls')),

@@ -28,6 +28,7 @@ export function Room({ token, cred, devices, info, onEnd }: Props) {
   const [clockBase, setClock] = useState<{ startedAt: number; minutes: number; skew: number } | null>(null)
   const [now, setNow] = useState(() => Date.now())
   const [speaking, setSpeaking] = useState(false)
+  const [floor, setFloor] = useState(false)                // the interviewer has finished its opening and listens
   const [asking, setAsking] = useState(false)
   const [full, setFull] = useState(true)
   const [exercise, setExercise] = useState<{ question: number; data: Exercise } | null>(null)
@@ -44,7 +45,7 @@ export function Room({ token, cred, devices, info, onEnd }: Props) {
       message: (m) => {
         if (m.type === 'ready' && m.started_at && m.server_time) {
           setClock({ startedAt: Date.parse(m.started_at), minutes: m.duration_minutes ?? 30, skew: Date.parse(m.server_time) - Date.now() })
-          if (m.turns) setLines(m.turns as Line[])
+          if (m.turns?.length) { setLines(m.turns as Line[]); setFloor(true) }
         } else if (m.type === 'voice') setState(m.status === 'connected' ? 'live' : 'reconnecting')
         else if (m.type === 'transcript') {
           if (m.final) { setLines((l) => [...l, { speaker: m.speaker, text: m.text }]); setCurrent(null) }
@@ -52,6 +53,7 @@ export function Room({ token, cred, devices, info, onEnd }: Props) {
         } else if (m.type === 'exercise') setExercise({ question: m.question, data: { prompt: m.prompt, function: m.function, starter: m.starter, tests: m.tests } })
         else if (m.type === 'side_camera') setPhone(m.on)
         else if (m.type === 'speech') setSpeaking(m.on)
+        else if (m.type === 'floor') setFloor(true)
         else if (m.type === 'notice') { const id = ++noticed.current; setWarnings((l) => [{ ...m, id }, ...l.filter((w) => w.kind !== m.kind)].slice(0, 2)) }
         else if (m.type === 'unclear') setUnclear(true)
         else if (m.type === 'status' && m.attention !== undefined) setSeen((s) => ({ look: m.attention ?? null, faces: m.faces, objects: m.objects ?? s?.objects ?? [] }))
@@ -121,6 +123,7 @@ export function Room({ token, cred, devices, info, onEnd }: Props) {
     <div className="room" data-coding={Boolean(exercise)}>
       <header className="room-head">
         <p><strong>{info.job.title}</strong><span className="muted">{info.organisation}</span></p>
+        <p className="sr" role="status">{left === null || left <= 0 ? '' : left <= 60_000 ? 'Less than one minute left' : left <= 300_000 ? 'Less than five minutes left' : ''}</p>
         <p className="time" aria-live="off">{left === null ? '' : left > 0 ? `${clock(left)} left` : 'Wrapping up'}</p>
         <Button kind="red" onClick={() => setAsking(true)}><PhoneOff size={18} aria-hidden /><span>End interview</span></Button>
       </header>
@@ -135,10 +138,10 @@ export function Room({ token, cred, devices, info, onEnd }: Props) {
       <main id="main" className="room-main">
         <VoiceForm listen={listen} />
         <p className="room-state" role="status">
-          {state === 'connecting' ? 'Connecting you to the interviewer' : state === 'reconnecting' ? 'Reconnecting. Please stay on this page.' : speaking ? 'Listening to you' : 'Speak whenever you are ready. You can interrupt.'}
+          {state === 'connecting' ? 'Connecting you to the interviewer' : state === 'reconnecting' ? 'Reconnecting. Please stay on this page.' : !floor ? 'The interviewer speaks first' : speaking ? 'Listening to you' : 'Speak whenever you are ready. You can interrupt.'}
         </p>
         <h1 className="question" aria-live="polite">{question?.text ?? ' '}</h1>
-        {exercise && <ExercisePanel key={exercise.question} question={exercise.question} exercise={exercise.data} onSubmit={(s) => link.current?.sendCode(s)} />}
+        {exercise && <ExercisePanel key={exercise.question} keep={`code:${cred.session_id}:${exercise.question}`} question={exercise.question} exercise={exercise.data} onSubmit={(s) => link.current?.sendCode(s)} />}
         <p className="answer" aria-hidden>{answer.length > 220 ? `…${answer.slice(-220)}` : answer}</p>
       </main>
 
@@ -146,7 +149,7 @@ export function Room({ token, cred, devices, info, onEnd }: Props) {
 
       <Dialog open={asking} onClose={() => setAsking(false)} title="End the interview now?" description={info.practice ? 'You get feedback on what you said so far. You cannot come back to this round.' : 'The conversation so far is sent to the hiring team. You cannot come back to it.'}>
         <div className="actions">
-          <Button kind="red" onClick={() => { setAsking(false); link.current?.finish() }}>End interview</Button>
+          <Button kind="red" onClick={() => { setAsking(false); void link.current?.finish() }}>End interview</Button>
           <Button kind="plain" onClick={() => setAsking(false)}>Keep going</Button>
         </div>
       </Dialog>

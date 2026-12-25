@@ -19,7 +19,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 import pypdfium2 as pdfium
 import pypdfium2.raw as raw
 
-from .errors import EncryptedFile, ResumeParseError
+from .errors import MaliciousFile, EncryptedFile, ResumeParseError
 from .text_utils import Deadline, count_nonprintable
 
 LOCK = threading.RLock()
@@ -159,11 +159,16 @@ def render_png(doc: Any, index: int, dpi: int = 200) -> bytes:
 
 # --------------------------------------------------------------------------- geometry
 
+MAX_PAGE_POINTS = 14_400.0           # 200 inches, the largest page that the PDF format describes
+
+
 class _View:
     """Maps PDF user space to display coordinates for one page."""
 
     def __init__(self, page: Any):
         self.width, self.height = (float(v) for v in page.get_size())
+        if not (1 <= self.width <= MAX_PAGE_POINTS and 1 <= self.height <= MAX_PAGE_POINTS):
+            raise MaliciousFile("A page of this PDF has an impossible size.")
         self.left, self.bottom, self.right, self.top = (float(v) for v in page.get_bbox())
         self.rotation = page.get_rotation() % 360
 
@@ -307,7 +312,7 @@ class _Run:
 
 
 def _near_white(color: int) -> bool:
-    return min((color >> 16) & 255, (color >> 8) & 255, color & 255) >= 240
+    return min((color >> 16) & 255, (color >> 8) & 255, color & 255) >= 215
 
 
 class _Backdrop:
@@ -347,7 +352,7 @@ def _hidden_reason(style: _Style, box: Box, page: Page, backdrop: _Backdrop) -> 
         return "off_page"
     if style.mode == raw.FPDF_TEXTRENDERMODE_INVISIBLE:
         return "invisible_text"
-    if style.alpha == 0:
+    if style.alpha < 40:                       # of 255: a person does not see it either
         return "transparent_text"
     if style.mode in _FILLING_MODES + _STROKING_MODES and _near_white(style.color) and not backdrop.is_dark(box):
         return "white_text"

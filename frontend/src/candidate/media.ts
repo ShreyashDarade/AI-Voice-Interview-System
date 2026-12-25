@@ -17,11 +17,12 @@ export function cameraProblem(e: unknown): string {
   return 'Your camera and microphone could not be started. Check that they are connected, then try again.'
 }
 
-/** Plays the interviewer's 24 kHz PCM16 as it arrives, and can stop mid-sentence. */
+/** The interviewer's voice: 24 kHz PCM16 as it arrives, played by public/speaker-worklet.js, and stopped mid-sentence on demand. */
 export class Speaker {
   readonly level: AnalyserNode
-  private playing = new Set<AudioBufferSourceNode>()
-  private until = 0
+  private node: AudioWorkletNode | null = null
+  private early: ArrayBuffer[] = []
+  speaking = false
 
   constructor(private ctx: AudioContext) {
     this.level = ctx.createAnalyser()
@@ -29,31 +30,76 @@ export class Speaker {
     this.level.connect(ctx.destination)
   }
 
+  async start() {
+    await this.ctx.audioWorklet.addModule('/speaker-worklet.js')
+    this.node = new AudioWorkletNode(this.ctx, 'speaker', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] })
+    this.node.port.onmessage = ({ data }: MessageEvent<{ on?: boolean }>) => {
+      if (data.on !== undefined) this.speaking = data.on
+    }
+    this.node.connect(this.level)
+    for (const pcm of this.early.splice(0)) this.play(pcm)
+  }
+
   play(pcm: ArrayBuffer) {
-    const ints = new Int16Array(pcm)
-    if (!ints.length) return
-    const buffer = this.ctx.createBuffer(1, ints.length, 24000)
-    const channel = buffer.getChannelData(0)
-    for (let i = 0; i < ints.length; i++) channel[i] = ints[i]! / 32768
-    const node = this.ctx.createBufferSource()
-    node.buffer = buffer
-    node.connect(this.level)
-    node.onended = () => this.playing.delete(node)
-    // a small lead absorbs network jitter at the start of a reply
-    this.until = Math.max(this.until, this.ctx.currentTime + 0.06)
-    node.start(this.until)
-    this.until += buffer.duration
-    this.playing.add(node)
+    if (!pcm.byteLength) return
+    if (this.node) this.node.port.postMessage(pcm, [pcm])
+    else this.early.push(pcm)
   }
 
   stop() {
-    for (const n of this.playing) n.stop()
-    this.playing.clear()
-    this.until = 0
+    this.early = []
+    this.node?.port.postMessage('stop')
   }
 
-  get speaking() {
-    return this.until > this.ctx.currentTime
+  close() {
+    this.stop()
+    this.node?.disconnect()
+    this.level.disconnect()
+  }
+}
+
+/**
+ * Tells the interviewer's own voice, coming back from the loudspeaker, from the candidate's. The browser removes most of that echo, but not all of
+ * it on every computer, and what is left would make the interviewer interrupt itself. During the first sentences, which nobody can interrupt, it
+ * learns how loud the rest is on this computer; later only sound that is clearly louder is somebody speaking. With headphones nothing comes back,
+ * so a quiet word is enough.
+ */
+export class EchoGate {
+  private out: AnalyserNode
+  private scratch = new Float32Array(4096)
+  private played: number[] = []                                // the last half second, because the echo arrives late
+  private share = 0.02                                         // loudness of the echo, as a part of what is played
+  private heard = 0                                            // how many pieces it has learned from
+  private open = 0
+
+  constructor(speaker: Speaker) {
+    this.out = speaker.level.context.createAnalyser()
+    this.out.fftSize = 4096
+    speaker.level.connect(this.out)
+  }
+
+  /** For each 100 ms of the microphone. */
+  isEcho(pcm: ArrayBuffer): boolean {
+    this.out.getFloatTimeDomainData(this.scratch)
+    let sum = 0
+    for (const v of this.scratch) sum += v * v
+    this.played.push(Math.sqrt(sum / this.scratch.length))
+    if (this.played.length > 6) this.played.shift()
+    const loud = Math.max(...this.played)
+    if (loud < 0.004) { this.open = 0; return false }            // the interviewer is silent
+    let own = 0
+    const ints = new Int16Array(pcm)
+    for (const v of ints) own += v * v
+    const mic = Math.sqrt(own / ints.length) / 32768, part = Math.min(0.6, mic / loud)
+    if (this.heard < 25) {
+      this.heard++
+      this.share = Math.max(this.share * 0.97, part)
+      return true
+    }
+    if (mic > Math.max(0.01, this.share * 1.9 * loud)) this.open = 8
+    else if (this.open === 0) this.share += (part - this.share) * (part > this.share ? 0.1 : 0.01)
+    if (this.open > 0) { this.open--; return false }
+    return true
   }
 }
 

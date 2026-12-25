@@ -237,6 +237,7 @@ def check_timeline(entries: Sequence[ExperienceEntry]) -> List[Flag]:
     pairs = []
     ft = [(e, valid_interval(e)) for e in entries if _full_time(e)]
     ft = [(e, iv) for e, iv in ft if iv]
+    ft = ft[:60]                              # pairs grow with the square of the entries, and nobody has had sixty full-time jobs
     for i in range(len(ft)):
         for j in range(i + 1, len(ft)):
             (a, ia), (b, ib) = ft[i], ft[j]

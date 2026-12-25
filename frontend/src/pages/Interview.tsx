@@ -3,11 +3,12 @@ import { ArrowLeft, Download, RefreshCw, Trash2 } from 'lucide-react'
 import { Tabs } from 'radix-ui'
 import { lazy, Suspense, useCallback, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
-import { api } from '../lib/api'
+import { api, part } from '../lib/api'
 import { ACCOMMODATIONS, clock, dateTime, DECISION, LEVELS, minutes, plural, signal, STATUS, VERDICT } from '../lib/format'
 import { useMe } from '../lib/session'
 import type { Decision, InterviewDetail, Recording, Report } from '../lib/types'
 import { btn, Button, Dialog, Failed, Loading, Note, Score, Tag, TextArea, useAction, useTitle } from '../ui'
+import { ResultSent } from './AtsConnections'
 import { verdictTone } from './Interviews'
 import { AttentionBar, Still } from '../ui/Observed'
 import { Answers } from './Answers'
@@ -21,7 +22,7 @@ const NONE: Recording[] = []
 const CODE_TURN = 10_000
 
 export default function InterviewPage() {
-  const { id = '' } = useParams()
+  const id = part(useParams().id ?? '')
   const q = useQuery({
     queryKey: ['interview', id], queryFn: () => api.get<InterviewDetail>(`/api/interviews/${id}/`),
     refetchInterval: (s) => (s.state.data?.status === 'in_progress' ? 4000 : s.state.data?.scorecard?.status === 'pending' ? 3000 : false),
@@ -33,8 +34,8 @@ export default function InterviewPage() {
   const [tab, setTab] = useState('talk')
   const me = useMe()
   if (q.isPending) return <Loading />
-  if (q.error) return <Failed error={q.error} />
-  const i = q.data
+  if (q.error) return <Failed error={q.error} back={<Link to="/app/interviews" className="back"><ArrowLeft size={18} aria-hidden />Interviews</Link>} />
+  const i = q.data, writes = me.data?.organisation?.role !== 'reviewer'
   const running = i.status === 'in_progress'
   const latest = i.reviews[0]
   const overrides = latest?.score_overrides ?? {}
@@ -59,7 +60,7 @@ export default function InterviewPage() {
           {i.session && i.session.verdict !== 'pending' && <Tag tone={verdictTone[i.session.verdict]}>{VERDICT[i.session.verdict]}</Tag>}
         </div>
       </div>
-      {running && <LiveBar interview={i} />}
+      {running && <LiveBar interview={i} writes={writes} />}
 
       <div className="review">
         <section className="review-main" aria-label="Interview">
@@ -78,14 +79,15 @@ export default function InterviewPage() {
           </Tabs.Root>
         </section>
         <aside className="review-side">
-          <Sheet interview={i} saved={overrides} onQuote={quote} onLight={setLit} />
+          <Sheet interview={i} writes={writes} saved={overrides} onQuote={quote} onLight={setLit} />
           {i.reviews.length > 0 && (
             <section className="stack-s"><h2>Decisions</h2>
               <ol className="log">{i.reviews.map((r) => <li key={r.id}><strong>{DECISION[r.decision]}</strong> by {r.reviewer_label}<br /><span className="muted">{dateTime(r.created_at)}</span>{r.notes && <p>{r.notes}</p>}</li>)}</ol>
             </section>
           )}
           {i.candidate_rating && <section className="stack-s"><h2>What the candidate said</h2><p>Rated the experience {i.candidate_rating} out of 5.{i.candidate_feedback && ` “${i.candidate_feedback}”`}</p></section>}
-          {i.scorecard?.status === 'ready' && <div><Letter interview={i.id} /></div>}
+          {writes && <ResultSent interview={i.id} />}
+          {writes && i.scorecard?.status === 'ready' && <div><Letter interview={i.id} /></div>}
           {me.data?.organisation?.role === 'owner' && !running && <Erase id={i.id} name={i.candidate_name} />}
         </aside>
       </div>
@@ -93,25 +95,26 @@ export default function InterviewPage() {
   )
 }
 
-function LiveBar({ interview }: { interview: InterviewDetail }) {
+function LiveBar({ interview, writes }: { interview: InterviewDetail; writes: boolean }) {
   const { run, busy, error } = useAction(['interview', 'interviews'])
   const [asking, setAsking] = useState(false)
   return (
     <Note tone={error ? 'bad' : 'plain'}>
-      <div className="row between"><span>{error?.message ?? 'This interview is running. The conversation updates every few seconds.'}</span><Button size="s" kind="red" onClick={() => setAsking(true)}>End it now</Button></div>
-      <Dialog open={asking} onClose={() => setAsking(false)} title="End this interview?" description="The candidate is told that the interview has ended and cannot come back.">
+      <div className="row between"><span>{error?.message ?? 'This interview is running. The conversation updates every few seconds.'}</span>{writes && <Button size="s" kind="red" onClick={() => setAsking(true)}>End it now</Button>}</div>
+      <Dialog open={asking} onClose={() => setAsking(false)} title="End this interview?" description="The candidate is told that the interview has ended and cannot come back. It is kept as ended early by your team, not as a broken rule, and what was said so far is scored.">
         <div className="actions"><Button kind="red" busy={busy} onClick={() => void run(() => api.post(`/api/interviews/${interview.id}/end/`), 'Interview ended').then(() => setAsking(false))}>End interview</Button><Button kind="plain" onClick={() => setAsking(false)}>Let it run</Button></div>
       </Dialog>
     </Note>
   )
 }
 
-function Sheet({ interview: i, saved, onQuote, onLight }: { interview: InterviewDetail; saved: Record<string, number>; onQuote: (turn: number) => void; onLight: (seq: number | null) => void }) {
+function Sheet({ interview: i, writes, saved, onQuote, onLight }: { interview: InterviewDetail; writes: boolean; saved: Record<string, number>; onQuote: (turn: number) => void; onLight: (seq: number | null) => void }) {
   const card = i.scorecard
   const { run, busy, error } = useAction(['interview', 'interviews'])
   const [mine, setMine] = useState<Record<string, number>>(saved)
   const [notes, setNotes] = useState('')
   const [decision, setDecision] = useState<Decision | null>(null)
+  const [decided, setDecided] = useState(false)
   const ended = ['completed', 'terminated', 'expired'].includes(i.status)
   const onScore = useCallback((c: string, v: number | null) => setMine((m) => { const n = { ...m }; if (v === null) delete n[c]; else n[c] = v; return n }), [])
   const rescore = () => void run(() => api.post(`/api/interviews/${i.id}/rescore/`), 'Scoring started')
@@ -127,24 +130,26 @@ function Sheet({ interview: i, saved, onQuote, onLight }: { interview: Interview
         : !card ? <p className="muted">This interview has no rubric, so nothing was scored.</p>
           : card.status === 'pending' ? <Loading label="Reading the conversation" />
             : card.status === 'insufficient' ? <Note>The candidate said too little to score. Read the conversation and decide yourself.</Note>
-              : card.status === 'failed' ? <Note tone="bad">The draft could not be made: {card.error} <Button size="s" busy={busy} onClick={rescore}>Try again</Button></Note>
+              : card.status === 'failed' ? <Note tone="bad">The draft could not be made: {card.error} {writes && <Button size="s" busy={busy} onClick={rescore}>Try again</Button>}</Note>
                 : (
                   <>
                     <div className="overall"><Score value={overall && Math.round(overall * 10) / 10} large inked={Object.keys(mine).length > 0} /><p className="pencil">{card.summary}</p></div>
+                    {scored.length > 0 && scored.length < rows.length && <Note tone="warn">Only {scored.length} of {rows.length} points could be scored, and the total covers only those. Do not compare it with candidates who were asked about everything.</Note>}
                     <ScoreRows scores={rows} turns={i.turns} overrides={mine} onQuote={onQuote} onScore={onScore} onLight={onLight} />
                     {card.answers.length > 0 && <div className="stack-s"><h3>Were the questions answered?</h3><Answers list={card.answers} /></div>}
                     {card.concerns.length > 0 && <div><h3>Worth asking about</h3><ul className="bullets pencil">{card.concerns.map((c) => <li key={c}>{c}</li>)}</ul></div>}
-                    <p className="hint row between"><span>Every quote was found in the transcript. Drafted by {card.model}.</span><Button size="s" kind="plain" busy={busy} onClick={rescore}><RefreshCw size={15} aria-hidden />Draft again</Button></p>
+                    <p className="hint row between"><span>Every quote was found in the transcript. Drafted by {card.model}.</span>{writes && <Button size="s" kind="plain" busy={busy} onClick={rescore}><RefreshCw size={15} aria-hidden />Draft again</Button>}</p>
                   </>
                 )}
       {ended && (
-        <form className="decide stack" onSubmit={(e) => { e.preventDefault(); if (decision) void run(() => api.post(`/api/interviews/${i.id}/review/`, { decision, notes, score_overrides: mine }), 'Decision saved').then((r) => { if (r) { setNotes(''); setDecision(null) } }) }}>
+        <form className="decide stack" onSubmit={(e) => { e.preventDefault(); if (decision) void run(() => api.post(`/api/interviews/${i.id}/review/`, { decision, notes, score_overrides: mine }), 'Decision saved').then((r) => { if (r) { setNotes(''); setDecision(null); setDecided(true) } }) }}>
           <fieldset><legend className="label">Your decision</legend>
             <div className="choices">{(Object.keys(DECISION) as Decision[]).map((d) => <label key={d}><input type="radio" name="decision" checked={decision === d} onChange={() => setDecision(d)} /><span>{DECISION[d]}</span></label>)}</div>
           </fieldset>
           <TextArea label="Why (kept with the decision)" value={notes} onChange={(e) => setNotes(e.target.value)} />
           {error && <Note tone="bad">{error.message}</Note>}
           <Button type="submit" kind="ink" busy={busy} disabled={!decision}>Save decision</Button>
+          {decided && <Note tone="good">Your decision is saved. <Link to="/app/interviews">See who else is waiting</Link></Note>}
         </form>
       )}
     </section>

@@ -5,27 +5,44 @@ Adverse-impact figures for the hiring team's own audit (the arithmetic NYC Local
 
 Answers are voluntary and are never shown next to a candidate. Groups below ``MIN_GROUP`` are withheld: small numbers
 identify people and prove nothing. This is arithmetic, not an independent audit.
+
+Totals can still give a person away when two of them are compared: before and after one answer, with and without one job, or before and
+after changing one decision. So there are no filters, and the figures stay as they are until ``STEP`` more people have answered and been
+decided on.
 """
 from __future__ import annotations
 
 from collections import defaultdict
 
-from django.db.models import OuterRef, Subquery
+from django.db import transaction
+from django.db.models import Exists, Max, OuterRef, Subquery
 
-from .models import FairnessAnswer, HumanReview
+from proctoring.models import Tenant
 
-MIN_GROUP = 5
+from .models import FairnessAnswer, FairnessRelease, HumanReview
+
+MIN_GROUP, STEP = 5, 10
 DIMENSIONS = {'sex': 'Sex', 'ethnicity': 'Race or ethnicity', 'age_band': 'Age'}
 
 
-def build(tenant, since, job_id=None) -> dict:
+def build(tenant) -> dict:
+    """The latest release, after making a new one when enough people have come in."""
+    decided = FairnessAnswer.objects.filter(interview__tenant=tenant).filter(Exists(HumanReview.objects.filter(interview=OuterRef('interview'))))
+    with transaction.atomic():
+        Tenant.objects.select_for_update().get(pk=tenant.pk)
+        last = FairnessRelease.objects.filter(tenant=tenant).order_by('-created_at').first()
+        new = decided.filter(created_at__gt=last.last_answer_at) if last else decided
+        if new.count() >= STEP:
+            last = FairnessRelease.objects.create(tenant=tenant, answers=decided.count(), last_answer_at=new.aggregate(m=Max('created_at'))['m'],
+                                                  totals=_totals(decided))
+    head = {'min_group': MIN_GROUP, 'step': STEP}
+    return {**head, 'answers': last.answers, 'released_at': last.created_at, 'dimensions': last.totals} if last else {**head, 'answers': 0, 'released_at': None, 'dimensions': []}
+
+
+def _totals(answers) -> list[dict]:
     latest = HumanReview.objects.filter(interview=OuterRef('interview')).order_by('-created_at').values('decision')[:1]
-    rows = FairnessAnswer.objects.filter(interview__tenant=tenant, interview__created_at__gte=since)
-    if job_id:
-        rows = rows.filter(interview__job_id=job_id)
-    rows = list(rows.annotate(decision=Subquery(latest)).values_list('sex', 'ethnicity', 'age_band', 'decision', 'interview__scorecard__overall'))
-    return {'min_group': MIN_GROUP, 'answers': len(rows),
-            'dimensions': [{'key': k, 'label': label, **_dimension(rows, i)} for i, (k, label) in enumerate(DIMENSIONS.items())]}
+    rows = list(answers.annotate(decision=Subquery(latest)).values_list('sex', 'ethnicity', 'age_band', 'decision', 'interview__scorecard__overall'))
+    return [{'key': k, 'label': label, **_dimension(rows, i)} for i, (k, label) in enumerate(DIMENSIONS.items())]
 
 
 def _dimension(rows, column: int) -> dict:

@@ -8,13 +8,13 @@
 | Data | Stored? | Where / how long | Notes |
 |---|---|---|---|
 | Live video frames | **No** (analysed in memory) | – | Never forwarded to an LLM or third party. |
-| Violation stills (JPEG ≤ 640 px) | Yes, bounded | `Evidence`, `PROCTOR_EVIDENCE_RETENTION_DAYS` (30) | ≤ `max_evidence_per_session` (40) and ≥ 10 s apart; SHA-256 bound into the audit chain; downloadable only by the owning tenant. |
+| Violation stills (JPEG ≤ 640 px) | Yes, bounded | `Evidence`, `PROCTOR_EVIDENCE_RETENTION_DAYS` (30) | ≤ `max_evidence_per_session` (40); SHA-256 bound into the audit chain; downloadable only by the owning tenant. |
 | Face embedding of the candidate (identity template) | Session only | `detector_state['identity']` | **Wiped when the session ends** (complete / terminate / expire). |
 | Voice embedding of the candidate (second-voice check) | **No** | process memory until the socket closes | Compared on our own server. Never written, never sent. |
 | Pictures for the ID check | **No** | – | Compared in memory; only the outcome (face, name, readable) is kept with the session. |
 | Phone camera stills (if the job asks for it) | Only at flagged moments | `Evidence`, 30 days | Same limits as the main camera. |
 | Code written in exercises | Yes | with the interview | Runs in the candidate's browser; the submission goes to the voice and scoring model. |
-| Practice interviews of students | Yes | their own space, 90 days or until deleted | Seen by nobody else. No stills, no identity, liveness or voice comparison. |
+| Practice interviews of students | Yes | their own space, 90 days or until deleted | Seen by nobody else. Stills of flagged moments, 30 days; no identity, liveness or voice comparison. |
 | Voluntary fairness answers | Yes | `core_fairnessanswer`, with the interview | Only totals leave the database; groups under 5 are withheld. |
 | Embedding of an integrator-supplied reference photo | Session only | `reference_embedding` | The photo itself is discarded immediately; embedding wiped at session end. |
 | Event log (signals, lifecycle) | Yes | `ProctorEvent`, `PROCTOR_SESSION_RETENTION_DAYS` (90) | Hash-chained. Contains numbers (confidence, durations), no images. |
@@ -25,7 +25,8 @@
 | Screen stills (only if the job asks for screen sharing) | Only at flagged moments | `Evidence`, 30 days | The latest still is held in memory. |
 | Resume text & parsed data | Yes | `Resume`, 90 days | Text and page pictures go to the drafting model. Page pictures can show a photo or date of birth; the stored result does not contain them. Protected attributes (DOB, gender, marital status, nationality, photo) are dropped by the resume engine. |
 
-Erasure: "Erase this interview" in the app or `DELETE /api/interviews/<id>/erase/` deletes the interview, recording, transcript, scores, events,
+Erasure: "Erase this person" on a candidate's profile, "Erase" for people who never started, "Delete" for a whole space with all its data, and
+"Erase this interview" or `DELETE /api/interviews/<id>/erase/`. The last one deletes the interview, recording, transcript, scores, events,
 stills and resume. The daily `proctoring.purge` job enforces retention.
 
 ## Deliberate non-features

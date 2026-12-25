@@ -68,6 +68,7 @@ class ConnectionView(APIView):
         return Response(_provider_state(provider, conn, True))
 
     def delete(self, request, provider):
+        require_recent_login(request)
         conn = connection_services.get_connection(request.tenant, provider)
         connection_services.disconnect(conn)
         audit(request, 'ats.disconnected', conn, provider=provider)

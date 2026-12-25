@@ -1,3 +1,4 @@
+import json
 import re
 
 from django.conf import settings
@@ -9,6 +10,21 @@ from hiring import services as hiring
 from hiring.models import Competency, Invite, Job, JobQuestion
 from interview.interviewer_prompts import LANGUAGES
 from proctoring.framework.policy import ACCOMMODATIONS, PRESETS
+
+class NameField(serializers.CharField):
+    """A name or title. It appears in letters sent from this server's address, so it is one line and holds no web address. Companies and jobs may
+    be called "Booking.com" or "ASP.NET developer"; for ``person`` that is not a name."""
+
+    def __init__(self, person: bool = False, **kwargs):
+        self.person = person
+        super().__init__(**kwargs)
+
+    def to_internal_value(self, data):
+        text = ' '.join(super().to_internal_value(data).split())
+        if re.search(r'://|\bwww\.|\w\.\w{2,}/', text, re.I) or self.person and re.search(r'\w\.(?:com|net|org|io|ru|cn|info|biz|xyz|top|link|site|online|app|dev)\b', text, re.I):
+            raise serializers.ValidationError('Write a name without a web address.')
+        return text
+
 
 LANGUAGE_CHOICES = sorted(LANGUAGES.items(), key=lambda kv: kv[1])
 
@@ -41,6 +57,7 @@ class CompetencySerializer(serializers.ModelSerializer):
     class Meta:
         model = Competency
         fields = ['name', 'description', 'weight', 'anchors']
+        extra_kwargs = {'description': {'max_length': 2000}}
 
     def validate_anchors(self, v):
         if not isinstance(v, dict) or not set(v) <= {'1', '2', '3', '4', '5'} or not all(isinstance(x, str) and len(x) <= 500 for x in v.values()):
@@ -52,6 +69,7 @@ class JobQuestionSerializer(serializers.ModelSerializer):
     class Meta:
         model = JobQuestion
         fields = ['text', 'competency', 'drafted_by_ai', 'exercise']
+        extra_kwargs = {'text': {'max_length': 2000}}
 
     def validate_exercise(self, v):
         if v is None:
@@ -61,13 +79,15 @@ class JobQuestionSerializer(serializers.ModelSerializer):
               and isinstance(v.get('starter'), dict) and set(v['starter']) <= {'python', 'javascript'} and v['starter']
               and all(isinstance(c, str) and len(c) <= 4000 for c in v['starter'].values())
               and isinstance(v.get('tests'), list) and 1 <= len(v['tests']) <= 20
-              and all(isinstance(t, dict) and isinstance(t.get('args'), list) and 'expected' in t for t in v['tests']))
+              and all(isinstance(t, dict) and isinstance(t.get('args'), list) and 'expected' in t for t in v['tests'])
+              and len(json.dumps(v['tests'])) <= 20_000)
         if not ok:
-            raise serializers.ValidationError('An exercise needs a task, a function name, starter code and 1 to 20 tests.')
-        return {k: v[k] for k in ('prompt', 'function', 'starter', 'tests')}
+            raise serializers.ValidationError('An exercise needs a task, a function name, starter code and 1 to 20 tests of at most 20,000 characters together.')
+        return {**{k: v[k] for k in ('prompt', 'function', 'starter')}, 'tests': [{'args': t['args'], 'expected': t['expected']} for t in v['tests']]}
 
 
 class JobSerializer(serializers.ModelSerializer):
+    title = NameField(max_length=160)
     competencies = CompetencySerializer(many=True, required=False)
     questions = JobQuestionSerializer(many=True, required=False)
     policy_name = serializers.ChoiceField(choices=sorted(PRESETS), required=False)
@@ -79,6 +99,7 @@ class JobSerializer(serializers.ModelSerializer):
         fields = ['id', 'title', 'department', 'location', 'description', 'status', 'experience_level', 'language',
                   'duration_minutes', 'require_screen_share', 'require_id', 'require_side_camera', 'policy_name', 'competencies', 'questions',
                   'counts', 'created_at', 'updated_at']
+        extra_kwargs = {'description': {'max_length': 12000}}
 
     def get_counts(self, job) -> dict:
         return {k: getattr(job, f'n_{k}', None) for k in ('invited', 'finished', 'to_review')}
@@ -155,7 +176,7 @@ class InviteTimeSerializer(serializers.Serializer):
 
 class InviteCreateSerializer(InviteTimeSerializer):
     job = serializers.UUIDField()
-    candidate_name = serializers.CharField(max_length=255)
+    candidate_name = NameField(max_length=255, person=True)
     candidate_email = serializers.EmailField()
     language = serializers.ChoiceField(choices=LANGUAGE_CHOICES, required=False, allow_blank=True, default='')
     accommodations = serializers.ListField(child=serializers.ChoiceField(choices=sorted(ACCOMMODATIONS)), default=list)
@@ -197,6 +218,7 @@ class ReviewSerializer(serializers.ModelSerializer):
     class Meta:
         model = HumanReview
         fields = ['id', 'reviewer_label', 'decision', 'score_overrides', 'notes', 'created_at']
+        extra_kwargs = {'notes': {'max_length': 5000}}
         read_only_fields = ['id', 'reviewer_label', 'created_at']
 
     def validate_score_overrides(self, v):

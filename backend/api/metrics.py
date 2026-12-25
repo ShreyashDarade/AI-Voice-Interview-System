@@ -7,7 +7,9 @@ import time
 from asgiref.sync import iscoroutinefunction, markcoroutinefunction
 from django.conf import settings
 from django.http import HttpResponse, HttpResponseForbidden
-from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
+from django.db import DatabaseError, connection
+from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, Gauge, Histogram, generate_latest
+from prometheus_client.core import GaugeMetricFamily
 
 HTTP = Histogram('http_request_seconds', 'HTTP latency', ['method', 'route', 'status'],
                  buckets=(.01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30))
@@ -20,7 +22,41 @@ SIGNALS = Counter('proctor_signals_total', 'Signals that counted towards risk', 
 VOICE_CONNECTS = Counter('voice_model_connects_total', 'Connections to the voice model', ['result'])
 VOICE_FIRST_AUDIO = Histogram('voice_response_seconds', 'End of candidate speech to first interviewer audio',
                               buckets=(.25, .5, .75, 1, 1.5, 2, 3, 5, 10))
-SCORING = Counter('interview_scoring_total', 'Scorecards produced', ['result'])
+
+
+class WorkCollector:
+    """What the workers did, read from the database when Prometheus asks. Workers serve no HTTP, so counters inside them would never be seen.
+    Every replica reports the same numbers: use ``max`` in alerts."""
+
+    def describe(self):
+        return []                                    # so that registering does not touch the database
+
+    def collect(self):
+        up = GaugeMetricFamily('database_up', 'The database answers this process')
+        late = GaugeMetricFamily('jobs_late', 'Jobs that should have started more than 5 minutes ago')
+        failed = GaugeMetricFamily('jobs_failed_last_hour', 'Jobs that gave up in the last hour', labels=['task'])
+        cards = GaugeMetricFamily('scorecards_last_hour', 'Scorecards by outcome in the last hour', labels=['status'])
+        try:
+            with connection.cursor() as c:
+                c.execute("SELECT count(*) FROM procrastinate_jobs WHERE status = 'todo' AND coalesce(scheduled_at, now()) < now() - interval '5 minutes'")
+                late.add_metric([], c.fetchone()[0])
+                c.execute("SELECT j.task_name, count(DISTINCT j.id) FROM procrastinate_events e JOIN procrastinate_jobs j ON j.id = e.job_id "
+                          "WHERE e.type = 'failed' AND e.at > now() - interval '1 hour' GROUP BY 1")
+                for task, n in c.fetchall():
+                    failed.add_metric([task], n)
+                c.execute("SELECT status, count(*) FROM core_scorecard WHERE updated_at > now() - interval '1 hour' GROUP BY 1")
+                for status, n in c.fetchall():
+                    cards.add_metric([status], n)
+            up.add_metric([], 1)
+        except DatabaseError:
+            up.add_metric([], 0)
+        return [up, late, failed, cards]
+
+
+REGISTRY.register(WorkCollector())
+
+
+METHODS = {'GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'}
 
 
 class MetricsMiddleware:
@@ -48,7 +84,8 @@ class MetricsMiddleware:
     @staticmethod
     def _observe(request, response, t0):
         match = getattr(request, 'resolver_match', None)
-        HTTP.labels(request.method, match.route if match else 'unmatched', response.status_code).observe(time.perf_counter() - t0)
+        # one time series per label: a caller must not be able to invent new ones
+        HTTP.labels(request.method if request.method in METHODS else 'other', match.route if match else 'unmatched', response.status_code).observe(time.perf_counter() - t0)
 
 
 def metrics_view(request):

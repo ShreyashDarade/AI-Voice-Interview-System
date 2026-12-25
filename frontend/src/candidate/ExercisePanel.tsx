@@ -8,10 +8,14 @@ const CodeEditor = lazy(() => import('../ui/CodeEditor'))
 const NAMES: Record<Language, string> = { python: 'Python', javascript: 'JavaScript' }
 export interface Submission { question: number; language: Language; code: string; results: { passed: number; total: number; output: string }; final: boolean }
 
-export function ExercisePanel({ question, exercise, onSubmit }: { question: number; exercise: Exercise; onSubmit: (s: Submission) => void }) {
+/** ``keep`` names the place in this tab where the code is kept, so that a reload loses nothing. */
+const kept = (key: string): Partial<Record<Language, string>> => { try { return JSON.parse(sessionStorage.getItem(key) ?? '{}') as Partial<Record<Language, string>> } catch { return {} } }
+
+export function ExercisePanel({ question, exercise, keep, onSubmit }: { question: number; keep: string; exercise: Exercise; onSubmit: (s: Submission) => void }) {
   const languages = Object.keys(exercise.starter) as Language[]
   const [language, setLanguage] = useState<Language>(languages[0]!)
-  const [code, setCode] = useState<Partial<Record<Language, string>>>(exercise.starter)
+  const [code, setCode] = useState<Partial<Record<Language, string>>>(() => ({ ...exercise.starter, ...kept(keep) }))
+  useEffect(() => sessionStorage.setItem(keep, JSON.stringify(code)), [keep, code])
   const runner = useRef<CodeRunner | null>(null)
   const [result, setResult] = useState<RunResult | null>(null)
   const [busy, setBusy] = useState(false)
@@ -42,7 +46,7 @@ export function ExercisePanel({ question, exercise, onSubmit }: { question: numb
         <ul className="cases" aria-live="polite">
           {exercise.tests.map((t, i) => {
             const c = result?.cases[i]
-            return <li key={i} data-ok={c?.ok}><span aria-hidden>{c && (c.ok ? <Check size={14} strokeWidth={3} /> : <X size={14} strokeWidth={3} />)}</span><code>{exercise.function}({t.args.map((a) => JSON.stringify(a)).join(', ')}) → {JSON.stringify(t.expected)}</code>{c && !c.ok && <em>{c.error ?? `You returned ${c.got}`}</em>}</li>
+            return <li key={i} data-ok={c?.ok}><span aria-hidden>{c && (c.ok ? <Check size={14} strokeWidth={3} /> : <X size={14} strokeWidth={3} />)}</span><code>{exercise.function}({t.args.map((a) => JSON.stringify(a)).join(', ')}) → {JSON.stringify(t.expected)}</code>{c?.ok && <span className="sr">passed</span>}{c && !c.ok && <em>{c.error ?? `You returned ${c.got}`}</em>}</li>
           })}
         </ul>
       </div>

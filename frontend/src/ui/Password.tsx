@@ -28,7 +28,7 @@ export function NewPassword({ value, again, onValue, onAgain, error, label = 'Pa
     <>
       <div className="stack-s">
         <Password label={label} name="password" autoComplete="new-password" required minLength={10} value={value} onChange={(e) => onValue(e.target.value)} error={error} />
-        <ul className="rules" aria-live="polite">{RULES.map(([text, ok]) => <li key={text} data-ok={value ? ok(value) : undefined}>{value && !ok(value) ? <X size={15} aria-hidden /> : <Check size={15} aria-hidden />}{text}</li>)}</ul>
+        <ul className="rules" aria-live="polite">{RULES.map(([text, ok]) => <li key={text} data-ok={value ? ok(value) : undefined}>{value && !ok(value) ? <X size={15} aria-hidden /> : <Check size={15} aria-hidden />}{text}{value && <span className="sr">{ok(value) ? ', done' : ', still missing'}</span>}</li>)}</ul>
       </div>
       <div className="stack-s">
         <Password label="Repeat the password" name="again" autoComplete="new-password" required value={again} onChange={(e) => onAgain(e.target.value)} />

@@ -3,6 +3,7 @@ import { Search } from 'lucide-react'
 import { Link, useSearchParams } from 'react-router'
 import { api } from '../lib/api'
 import { dateTime, DECISION, STATUS, VERDICT } from '../lib/format'
+import { useMe } from '../lib/session'
 import type { InterviewRow, Job, Page } from '../lib/types'
 import { btn, Button, Failed, Loading, Score, Tag, useTitle, type Tone } from '../ui'
 
@@ -30,6 +31,7 @@ export default function Interviews() {
     return p
   }, { replace: true })
   const filtered = Boolean(q || job)
+  const writes = useMe().data?.organisation?.role !== 'reviewer'
 
   return (
     <>
@@ -48,8 +50,8 @@ export default function Interviews() {
       {list.isPending ? <Loading /> : list.error ? <Failed error={list.error} /> : !list.data.results.length ? (
         <div className="empty">
           <h2>{filtered ? 'Nobody matches this search' : view === 'review' ? 'Nothing is waiting for you' : view === 'live' ? 'No interview is running right now' : 'No interviews here yet'}</h2>
-          <p className="muted">{filtered ? 'Try fewer letters or another job.' : 'Interviews appear here as soon as a candidate opens the invitation and starts.'}</p>
-          {!filtered && <Link className={btn('ink')} to="/app/jobs">{jobs.data?.count ? 'Invite a candidate' : 'Create your first job'}</Link>}
+          <p className="muted">{filtered ? 'Try fewer letters or another job.' : ['advance', 'hold', 'decline'].includes(view) ? 'Interviews move here when somebody records this decision.' : view === 'review' && jobs.data?.count ? 'Finished interviews wait here until somebody records a decision.' : 'Interviews appear here as soon as a candidate opens the invitation and starts.'}</p>
+          {!filtered && writes && <Link className={btn('ink')} to="/app/jobs">{jobs.data?.count ? 'Invite a candidate' : 'Create your first job'}</Link>}
         </div>
       ) : (
         <>

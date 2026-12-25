@@ -47,6 +47,12 @@ def _load_styles(root, styles: Dict[str, Dict[str, Any]]) -> None:
         styles[name] = props
 
 
+def _not_shown(el) -> bool:
+    """Sections, rows and cells can be switched off as a whole."""
+    return el.get(_q(_TEXT, "display")) in ("none", "condition") or el.get(_q(_TABLE, "visibility")) in ("collapse", "filter") \
+        or el.get(_q(_TABLE, "display")) == "false"
+
+
 class _Walker:
     def __init__(self, styles: Dict[str, Dict[str, Any]], b: Builder):
         self.styles = styles
@@ -91,6 +97,8 @@ class _Walker:
                 self.inline(child, st, segs, frames, depth + 1)
             elif isinstance(tag, str) and tag.endswith("}frame"):
                 frames.append(child)
+            elif isinstance(tag, str) and (tag.endswith(("}hidden-text", "}hidden-paragraph")) or _not_shown(child)):
+                self.b.hide("".join(child.itertext()), "hidden_run")
             elif isinstance(tag, str) and not tag.endswith(("}note", "}annotation", "}tracked-changes")):
                 self.inline(child, st, segs, frames, depth + 1)
             put(child.tail or "", st)
@@ -117,6 +125,9 @@ class _Walker:
             return
         for child in el:
             tag = child.tag
+            if isinstance(tag, str) and _not_shown(child):
+                self.b.hide("".join(child.itertext()), "hidden_run")
+                continue
             if tag in (_q(_TEXT, "p"), _q(_TEXT, "h")):
                 self.paragraph(child, bullet, source, depth + 1)
                 bullet = False

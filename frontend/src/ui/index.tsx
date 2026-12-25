@@ -83,6 +83,19 @@ export function Dialog({ open, onClose, title, description, children }: { open: 
   )
 }
 
+/** A button that asks before it does something that cannot be taken back. */
+export function AskButton({ title, text, yes, no = 'Cancel', onYes, busy, danger = true, children, ...rest }: Omit<ComponentProps<typeof Button>, 'onClick' | 'title'> & { title: string; text: string; yes: string; no?: string; onYes: () => Promise<unknown>; danger?: boolean }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <>
+      <Button {...rest} onClick={() => setOpen(true)}>{children}</Button>
+      <Dialog open={open} onClose={() => setOpen(false)} title={title} description={text}>
+        <div className="actions"><Button kind={danger ? 'red' : 'ink'} busy={busy} onClick={() => void onYes().then(() => setOpen(false))}>{yes}</Button><Button kind="plain" onClick={() => setOpen(false)}>{no}</Button></div>
+      </Dialog>
+    </>
+  )
+}
+
 export function CopyField({ value, label }: { value: string; label: string }) {
   const [done, setDone] = useState(false)
   useEffect(() => {
@@ -103,8 +116,17 @@ export function CopyField({ value, label }: { value: string; label: string }) {
 export const Loading = ({ label = 'Loading' }: { label?: string }) => (
   <p className="row muted" role="status" style={{ padding: '32px 0' }}><LoaderCircle size={20} className="spin" aria-hidden />{label}</p>
 )
-export function Failed({ error }: { error: unknown }) {
-  return <Note tone="bad">{error instanceof Error ? error.message : 'This could not be loaded.'}</Note>
+/** Something could not be loaded. Trying again asks the server for everything on the page that is missing. */
+export function Failed({ error, back }: { error: unknown; back?: ReactNode }) {
+  const client = useQueryClient()
+  const gone = error instanceof ApiError && error.status === 404
+  return (
+    <div className="stack">
+      {back}
+      <Note tone="bad">{gone ? 'This is not here any more. It may have been erased, or belong to another space.' : error instanceof Error ? error.message : 'This could not be loaded.'}{' '}
+        {!gone && <Button size="s" onClick={() => void client.refetchQueries({ type: 'active', predicate: (q) => q.state.status === 'error' })}>Try again</Button>}</Note>
+    </div>
+  )
 }
 
 // -- toasts ---------------------------------------------------------------------
@@ -121,7 +143,7 @@ export function Toasts({ children }: { children: ReactNode }) {
   return (
     <ToastContext value={push}>
       {children}
-      <div className="toasts" aria-live="polite">{items.map((t) => <div key={t.id} className={`toast${t.bad ? ' toast--bad' : ''}`}>{t.text}</div>)}</div>
+      <div className="toasts" aria-live="polite">{items.map((t) => <div key={t.id} role={t.bad ? 'alert' : undefined} className={`toast${t.bad ? ' toast--bad' : ''}`}>{t.text}</div>)}</div>
     </ToastContext>
   )
 }

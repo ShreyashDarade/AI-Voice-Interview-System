@@ -1,7 +1,7 @@
 /** One interview session's socket: frames, telemetry, heartbeats, audio and reconnects. No React in here. */
 import { api, ApiError } from '../lib/api'
 import type { Exercise } from '../lib/types'
-import { Microphone, Speaker, Stills } from './media'
+import { EchoGate, Microphone, Speaker, Stills } from './media'
 import { signer, watchBrowser } from './telemetry'
 
 export interface Credentials {
@@ -24,12 +24,13 @@ export type Message =
   | { type: 'terminated'; message: string }
   | { type: 'completed' }
   | { type: 'interrupted' }
+  | { type: 'floor' }                                                // the opening is over: from now on the interviewer listens
   | { type: 'speech'; on: boolean }
   | { type: 'voice'; status: 'connected' | 'reconnecting' | 'unavailable' }
   | { type: 'transcript'; speaker: 'candidate' | 'interviewer'; text: string; final: boolean }
   | { type: 'error'; code: string; message?: string }
 
-export type Ending = 'completed' | 'terminated' | 'replaced' | 'lost' | 'full'
+export type Ending = 'completed' | 'terminated' | 'replaced' | 'lost' | 'full' | 'expired' | 'voice'
 export interface Handlers {
   message: (m: Message) => void
   connection: (state: 'open' | 'reconnecting') => void
@@ -38,6 +39,7 @@ export interface Handlers {
 
 const TAG_AUDIO = 1, TAG_CAMERA = 2, TAG_SCREEN = 3
 const RETRY_FOR_MS = 80_000                  // the server keeps an interrupted interview open for 90 s
+const NO_VOICE = 4002                         // the interviewer (the voice model) cannot be reached
 const FINAL: Record<number, Ending> = { 1000: 'completed', 4003: 'terminated', 4009: 'replaced', 4010: 'completed', 4429: 'full' }
 
 export class Connection {
@@ -48,6 +50,10 @@ export class Connection {
   private pending: { kind: string; ts: number; data: Record<string, unknown> }[] = []
   private cleanups: (() => void)[] = []
   private firstDrop = 0
+  private wait = 500
+  private voiceFailed = false
+  private leaving = false
+  private screen: MediaStreamTrack | null = null
   private endMessage: string | undefined
   speaker: Speaker | null = null
   microphone: Microphone | null = null
@@ -66,8 +72,10 @@ export class Connection {
     if (this.closed) return                     // left before the browser was ready
     this.speaker = new Speaker(ctx)
     this.microphone = new Microphone(ctx, this.camera)
-    this.cleanups.push(() => { this.speaker?.stop(); this.microphone?.stop() })
-    await this.microphone.start((pcm) => this.sendBinary(TAG_AUDIO, pcm))
+    this.cleanups.push(() => { this.speaker?.close(); this.microphone?.stop() })
+    await this.speaker.start()
+    const echo = new EchoGate(this.speaker)
+    await this.microphone.start((pcm) => this.sendBinary(TAG_AUDIO, echo.isEcho(pcm) ? new ArrayBuffer(pcm.byteLength) : pcm))
     if (this.closed) return
     this.connect(this.cred.voice_ws_path)
     this.startFrames()
@@ -84,11 +92,17 @@ export class Connection {
   shareScreen(stream: MediaStream) {
     const track = stream.getVideoTracks()[0]!
     const stills = new Stills(stream, 1280, 0.6)
-    this.report('screen', { state: 'sharing', surface: track.getSettings().displaySurface ?? '' })
+    this.screen = track
+    this.reportScreen()
     const stop = this.every(4000, () => void stills.grab(this.cred.max_frame_bytes).then((b) => b && this.sendBlob(TAG_SCREEN, b)))
     const ended = () => { stop(); stills.stop(); this.report('screen', { state: 'stopped' }) }
     track.addEventListener('ended', ended, { once: true })
     this.cleanups.push(() => { track.removeEventListener('ended', ended); stills.stop(); track.stop() })
+  }
+
+  /** Said again after every reconnect: the server that answers then may not have heard it before. */
+  private reportScreen() {
+    if (this.screen) this.report('screen', this.screen.readyState === 'live' ? { state: 'sharing', surface: this.screen.getSettings().displaySurface ?? '' } : { state: 'stopped' })
   }
 
   /** A run or the final version of a coding exercise. */
@@ -96,8 +110,14 @@ export class Connection {
     this.sendText({ type: 'code', ...s })
   }
 
-  finish() {
-    this.sendText({ type: 'complete' })
+  /** End the interview, also while the socket is down: then over plain HTTPS, or as soon as the connection is back. */
+  async finish() {
+    this.leaving = true
+    if (this.open) return this.sendText({ type: 'complete' })
+    try {
+      await candidateApi.complete(this.cred)
+      this.end('completed')
+    } catch { /* sent with the next "ready" */ }
   }
 
   /** Close for good and release everything. Resolves once the server has let go of the session. */
@@ -124,9 +144,16 @@ export class Connection {
       if (typeof e.data !== 'string') return this.speaker?.play(e.data)
       const m = JSON.parse(e.data) as Message
       if (m.type === 'ready') {
-        this.firstDrop = 0
         this.seq = m.next_telemetry_seq
         this.on.connection('open')
+        this.reportScreen()
+        if (this.leaving) this.sendText({ type: 'complete' })
+      }
+      // An interview is only back when the interviewer is: "ready" comes before the voice model is asked.
+      if (path === this.cred.voice_ws_path ? m.type === 'voice' && m.status === 'connected' : m.type === 'ready') {
+        this.firstDrop = 0
+        this.wait = 500
+        this.voiceFailed = false
       }
       if (m.type === 'interrupted') this.speaker?.stop()
       if (m.type === 'terminated') this.endMessage = m.message
@@ -136,6 +163,7 @@ export class Connection {
       if (this.closed) return
       const final = FINAL[e.code]
       if (final) return this.end(final)
+      this.voiceFailed = e.code === NO_VOICE
       void this.reconnect(path)
     }
   }
@@ -144,15 +172,16 @@ export class Connection {
     this.speaker?.stop()
     this.firstDrop ||= Date.now()
     this.on.connection('reconnecting')
-    for (let wait = 500; !this.closed; wait = Math.min(wait * 2, 6000)) {
-      if (Date.now() - this.firstDrop > RETRY_FOR_MS) return this.end('lost')
-      await new Promise((ok) => setTimeout(ok, wait))
+    for (; !this.closed; ) {
+      if (Date.now() - this.firstDrop > RETRY_FOR_MS) return this.end(this.voiceFailed ? 'voice' : 'lost')
+      await new Promise((ok) => setTimeout(ok, this.wait))
+      this.wait = Math.min(this.wait * 2, 6000)
       try {
         this.cred = { ...this.cred, candidate_token: (await this.refresh()).candidate_token }
         if (!this.closed) this.connect(path)
         return
       } catch (e) {
-        if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 429) return this.end(e.code === 'interview_ended' ? 'completed' : 'lost')
+        if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 429) return this.end(e.code === 'interview_ended' ? (this.leaving ? 'completed' : 'expired') : 'lost')
       }
     }
   }
@@ -229,7 +258,8 @@ const session = (c: Credentials, what: string) => `/api/proctor/sessions/${c.ses
 
 export const candidateApi = {
   begin: (token: string) => api.post<Credentials>(`/api/candidate/${token}/begin/`),
-  consent: (c: Credentials, version: string) => api.post(session(c, 'consent'), { accepted: true, version }, bearer(c)),
+  consent: (c: Credentials) => api.post(session(c, 'consent'), { accepted: true }, bearer(c)),
+  complete: (c: Credentials) => api.post(session(c, 'complete'), {}, bearer(c)),
   sideCamera: (c: Credentials) => api.post<{ url: string; connected: boolean }>(session(c, 'side-camera'), {}, bearer(c)),
   start: (c: Credentials) => api.post<{ state: string }>(session(c, 'start'), {}, bearer(c)),
   preflight: (c: Credentials, frame: Blob) => {

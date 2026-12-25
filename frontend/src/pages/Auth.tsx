@@ -1,7 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-router'
-import { api, auth } from '../lib/api'
+import { api, auth, part } from '../lib/api'
 import { useMe, useSignOut } from '../lib/session'
 import { btn, Button, Input, Loading, Mark, Note, onSubmit, useAction, useTitle } from '../ui'
 import './app.css'
@@ -22,7 +22,15 @@ function Frame({ title, lead, children }: { title: string; lead?: ReactNode; chi
 }
 
 /** Only paths inside this site, so a crafted link cannot send someone elsewhere after signing in. */
-const safeNext = (n: string | null) => (n && /^\/(?![/\\])/.test(n) ? n : '/start')
+const safeNext = (n: string | null) => {
+  const u = n ? new URL(n, location.origin) : null       // read the way a browser reads it: tabs and backslashes included
+  return u && u.origin === location.origin && n!.startsWith('/') ? u.pathname + u.search + u.hash : '/start'
+}
+
+/** Where somebody was going before they had to confirm their address. The link in the letter opens a new page, which reads it here. */
+const LATER = 'after-confirming'
+const remember = (next: string | null) => { if (next) localStorage.setItem(LATER, safeNext(next)) }
+const remembered = () => { const n = localStorage.getItem(LATER); localStorage.removeItem(LATER); return n }
 
 function useEntered() {
   const client = useQueryClient()
@@ -43,10 +51,11 @@ export function Login() {
   const [params] = useSearchParams()
   const [verify, setVerify] = useState(false)
   const me = useMe()                             // also sets the CSRF cookie
-  if (verify) return <CheckMail />
+  if (verify) return <CheckMail next={params.get('next')} />
   if (me.data?.user && !busy && !entering) return <Navigate to={params.get('next') ? safeNext(params.get('next')) : `/start?${params}`} replace />
   return (
     <Frame title="Sign in" lead="One account for hiring teams and for students. Candidates with an invitation link do not need one.">
+      {params.get('confirmed') && <Note tone="good">Your e-mail address is confirmed. Sign in to go on.</Note>}
       <form className="stack" onSubmit={onSubmit((d) => void run(() => auth.login(d.email!, d.password!)).then((r) => r === 'done' ? entered() : r && setVerify(true)))}>
         <Input label="E-mail" name="email" type="email" autoComplete="email" required autoFocus />
         <Password label="Password" name="password" autoComplete="current-password" required />
@@ -67,7 +76,7 @@ export function Signup() {
   const me = useMe()
   const [word, setWord] = useState('')
   const [again, setAgain] = useState('')
-  if (verify) return <CheckMail />
+  if (verify) return <CheckMail next={params.get('next')} />
   if (me.data?.user && !busy && !entering) return <Navigate to={params.get('next') ? safeNext(params.get('next')) : `/start?${params}`} replace />
   return (
     <Frame title="Create an account" lead="For hiring teams and for students. You choose what you need in the next step. Candidates with an invitation link do not need an account.">
@@ -83,7 +92,10 @@ export function Signup() {
   )
 }
 
-const CheckMail = () => <Frame title="Confirm your e-mail address" lead="We sent you a message with a link. Open it to finish; you can close this page." ><span /></Frame>
+function CheckMail({ next }: { next: string | null }) {
+  useEffect(() => remember(next), [next])
+  return <Frame title="Confirm your e-mail address" lead="We sent you a message with a link. Open it to finish; you can close this page."><p className="muted">Nothing there after a few minutes? Look in the spam folder, or <Link to={`/login${next ? `?next=${encodeURIComponent(next)}` : ''}`}>sign in</Link> to get a new message.</p></Frame>
+}
 
 export function Forgot() {
   const { run, busy, error } = useAction()
@@ -137,19 +149,26 @@ export function Reset() {
 export function Verify() {
   const { key = '' } = useParams()
   const { run, error } = useAction()
-  const { enter: entered } = useEntered()
+  const client = useQueryClient()
+  const navigate = useNavigate()
   const started = useRef(false)
   const me = useMe()
   useEffect(() => {
     if (!me.isSuccess || started.current) return
     started.current = true
-    void run(() => auth.verifyEmail(key)).then((r) => (r === 'done' ? entered() : undefined))
+    void run(() => auth.verifyEmail(key)).then(async (r) => {
+      if (r !== 'done') return
+      await client.invalidateQueries({ queryKey: ['me'] })
+      const next = safeNext(remembered())
+      // whoever is still signed in goes on; everybody else signs in first
+      void navigate((await client.fetchQuery({ queryKey: ['me'], queryFn: auth.me })).user ? next : `/login?confirmed=1&next=${encodeURIComponent(next)}`)
+    })
   })
   return <Frame title="Confirming your e-mail address">{error ? <Note tone="bad">{error.message} <Link to="/login">Sign in</Link> to get a new link.</Note> : <Loading label="One moment" />}</Frame>
 }
 
 export function Join() {
-  const { token = '' } = useParams()
+  const token = part(useParams().token ?? '')
   const me = useMe()
   const { run, busy, error } = useAction(['me'])
   const navigate = useNavigate()

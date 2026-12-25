@@ -10,7 +10,9 @@ x-backend: &backend
     REDIS_URL: redis://redis:6379/0
     ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost},api,127.0.0.1
     TRUST_PROXY_SSL_HEADER: "true"
-    NUM_PROXIES: ${NUM_PROXIES:-1}
+    # proxies in front of the API, this stack's own web server included. With a load balancer or CDN that ends TLS in front: 2.
+    # Too low, and all visitors count as one for the rate limits; too high, and a visitor can invent addresses.
+    NUM_PROXIES: ${NUM_PROXIES:?set NUM_PROXIES to the number of proxies before the API, 2 with a TLS proxy in front of this stack}
     MEDIA_ROOT: /app/media
   volumes: [media:/app/media]
   restart: unless-stopped
@@ -51,7 +53,7 @@ services:
     command: update
     depends_on: {db: {condition: service_healthy}}
 
-  permissions:                       # Django content types and permissions for the admin site
+  permissions:                       # Django's own tables (content types), and a check of the schema against the models
     <<: *backend
     command: sh -c "python manage.py migrate --noinput && python manage.py schema_check"
     restart: "no"

@@ -130,7 +130,8 @@ class ProctorSession(models.Model):
     telemetry_seq = models.BigIntegerField(default=-1)
     frames_analyzed = models.PositiveIntegerField(default=0)
     frames_dropped = models.PositiveIntegerField(default=0)
-    video_coverage = models.FloatField(null=True, blank=True)          # analysed / expected frames, set at the end
+    seen_seconds = models.PositiveIntegerField(default=0)              # since the start, with at least one frame every 2 s
+    video_coverage = models.FloatField(null=True, blank=True)          # seen_seconds / duration, set at the end
 
     # audit chain head
     event_seq = models.PositiveIntegerField(default=0)

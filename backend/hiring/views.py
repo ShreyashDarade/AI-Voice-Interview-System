@@ -10,6 +10,8 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from accounts.auth import API, HasTenant
+from accounts.models import Role
 from accounts.services import audit
 from api.serializers import (DraftPlanSerializer, InviteCreateSerializer, InviteTimeSerializer, InviteSerializer, JobSerializer, ResumeUploadSerializer)
 from api.throttling import WriteScopedThrottle
@@ -48,13 +50,15 @@ class JobViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         job = serializer.save()
-        audit(self.request, 'job.updated', job, fields=sorted(self.request.data))
+        audit(self.request, 'job.updated', job, fields=sorted(set(self.request.data) & set(serializer.fields)))
 
     def destroy(self, request, *args, **kwargs):
         job = self.get_object()
         if job.interviews.exists():
             return Response({'error': 'has_interviews', 'detail': 'Close the job instead; it already has interviews.'}, status=409)
         audit(request, 'job.deleted', job, title=job.title)
+        for inv in job.invites.select_related('resume'):
+            services.erase_invite(inv)                  # with the resumes of people who never began
         job.delete()
         return Response(status=204)
 
@@ -110,11 +114,20 @@ def _count(qs):
     return Coalesce(Subquery(qs.order_by().values('job').annotate(n=Count('pk')).values('n'), output_field=IntegerField()), 0)
 
 
-class InviteViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):
+class InviteViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.DestroyModelMixin, viewsets.GenericViewSet):
     serializer_class = InviteSerializer
     queryset = Invite.objects.none()
     throttle_classes = [WriteScopedThrottle]
     throttle_scope = 'invite'
+
+    @property
+    def write_roles(self):
+        return (Role.OWNER, API) if self.action == 'destroy' else HasTenant.default_write
+
+    def perform_destroy(self, inv):
+        """Erase somebody who never began: name, address and resume."""
+        audit(self.request, 'invite.erased', inv)
+        services.erase_invite(inv)
 
     def get_queryset(self):
         qs = Invite.objects.filter(tenant=self.request.tenant).select_related('job')
@@ -137,7 +150,7 @@ class InviteViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.G
             job, name=d['candidate_name'], email=d['candidate_email'], days=d['expires_in_days'], user=user, language=d['language'],
             accommodations=d['accommodations'], external_ref=d['external_ref'], send_email=d['send_email'],
             starts_at=d['starts_at'], late_minutes=d['late_minutes'], timezone_name=d['timezone'])
-        audit(request, 'invite.created', inv, email=inv.candidate_email)
+        audit(request, 'invite.created', inv)                 # the log outlives the candidate's data, so it names nobody
         return Response({**InviteSerializer(inv).data, 'url': url}, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=['post'])
@@ -160,10 +173,9 @@ class InviteViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.G
     @action(detail=True, methods=['post'])
     def revoke(self, request, pk=None):
         inv = self.get_object()
-        if inv.interview_id:
+        if not Invite.objects.filter(pk=inv.pk, interview=None).update(status=Invite.Status.REVOKED):         # one step, so nobody begins in between
             return Response({'error': 'already_started', 'detail': 'End the interview instead.'}, status=409)
-        inv.status = Invite.Status.REVOKED
-        inv.save(update_fields=['status'])
+        inv.refresh_from_db()
         audit(request, 'invite.revoked', inv)
         return Response(InviteSerializer(inv).data)
 
@@ -179,8 +191,8 @@ class CandidateInviteView(CandidateView):
     def get(self, request, token):
         inv = services.find_invite(token)
         if inv.opened_at is None:
-            inv.opened_at, inv.status = timezone.now(), Invite.Status.OPENED
-            inv.save(update_fields=['opened_at', 'status'])
+            # in one step, so that a withdrawal of the same moment stays
+            Invite.objects.filter(pk=inv.pk, status=Invite.Status.CREATED).update(opened_at=timezone.now(), status=Invite.Status.OPENED)
         job, interview = inv.job, inv.interview
         session = interview.proctor_session if interview else None
         policy = proctor.policy_for(session) if session else None
@@ -223,20 +235,15 @@ class CandidateResumeView(CandidateView):
 
     def post(self, request, token):
         inv = services.find_invite(token)
-        if inv.interview_id:
-            return Response({'error': 'already_started'}, status=409)
         ser = ResumeUploadSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
+        services.count_resume_upload(inv)
         try:
             resume = resume_ingestion.ingest(ser.validated_data['file'], inv.tenant)
         except ResumeParseError as exc:
             code, error = resume_ingestion.error_for(exc)
             return Response({'error': error, 'detail': str(exc)[:300]}, status=code)
-        old, inv.resume = inv.resume, resume
-        inv.save(update_fields=['resume'])
-        if old is not None:
-            old.file.delete(save=False)
-            old.delete()
+        services.attach_resume(inv, resume)
         # integrity flags are for the hiring team, not shown to the candidate
         return Response({'filename': resume.original_filename, 'skills': resume.skills[:12],
                          'experience_years': resume.experience_years}, status=201)
@@ -247,7 +254,7 @@ class CandidateBeginView(CandidateView):
 
     def post(self, request, token):
         interview, session = services.begin(token)
-        Invite.objects.filter(interview=interview).update(status=Invite.Status.STARTED)
+        Invite.objects.filter(interview=interview).exclude(status=Invite.Status.REVOKED).update(status=Invite.Status.STARTED)
         return Response({'interview_id': str(interview.id), 'session_id': str(session.id), 'state': session.state,
                          'consented': session.consent_at is not None, 'voice_ws_path': f'/ws/interview/{interview.id}/',
                          **proctor.issue_credentials(session)})

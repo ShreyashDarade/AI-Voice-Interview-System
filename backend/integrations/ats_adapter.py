@@ -101,13 +101,30 @@ def too_many(vendor: str) -> AtsRejected:
     return AtsRejected(f'{vendor} returned more than {MAX_PAGES} pages; this list is too long to import.', 'ats_list_too_long', 409)
 
 
+MAX_HTML = 100_000
+
+
 def html_to_text(value: str) -> str:
     """Job descriptions arrive as HTML, sometimes entity-escaped."""
-    text = value or ''
+    # The patterns stop at the next "<" and the length is limited: whoever writes the text must not be able to keep this process busy.
+    text = (value or '')[:MAX_HTML]
     if '&lt;' in text:
         text = html.unescape(text)
-    text = re.sub(r'(?is)<(script|style).*?</\1>', '', text)
-    text = re.sub(r'(?i)<li[^>]*>', '\n- ', text)
-    text = re.sub(r'(?i)<(br|/p|/div|/h[1-6]|/ul|/ol)[^>]*>', '\n', text)
-    text = html.unescape(re.sub(r'<[^>]+>', '', text)).replace('\xa0', ' ')
-    return re.sub(r'\n\s*\n+', '\n\n', text).strip()
+    for tag in ('script', 'style'):
+        text = _without(text, tag)
+    text = re.sub(r'(?i)<li\b[^<>]*>', '\n- ', text)
+    text = re.sub(r'(?i)<(?:br|/p|/div|/h[1-6]|/ul|/ol)\b[^<>]*>', '\n', text)
+    text = html.unescape(re.sub(r'<[^<>]+>', '', text)).replace('\xa0', ' ')
+    return '\n'.join(re.sub(r'\n{3,}', '\n\n', '\n'.join(line.rstrip() for line in text.splitlines())).strip().splitlines())
+
+
+def _without(text: str, tag: str) -> str:
+    """Cut every <tag>...</tag> in one pass; an unclosed one ends the text."""
+    low, out, at = text.lower(), [], 0
+    while (start := low.find(f'<{tag}', at)) >= 0:
+        out.append(text[at:start])
+        end = low.find(f'</{tag}', start)
+        if end < 0 or (close := low.find('>', end)) < 0:
+            return ''.join(out)
+        at = close + 1
+    return ''.join(out) + text[at:]

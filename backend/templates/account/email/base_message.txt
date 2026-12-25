@@ -1,0 +1,6 @@
+{% autoescape off %}Hello,
+
+{% block content %}{% endblock content %}
+
+AI Voice Interview
+{{ current_site.domain }}{% endautoescape %}

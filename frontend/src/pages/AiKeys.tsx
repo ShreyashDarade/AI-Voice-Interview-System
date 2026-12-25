@@ -6,11 +6,13 @@ import { api, space } from '../lib/api'
 import { dateTime, plural } from '../lib/format'
 import type { AiState } from '../lib/types'
 import { Password } from '../ui/Password'
-import { Button, Failed, Input, Loading, Note, onSubmit, Select, Tag, useAction } from '../ui'
+import { AskButton, Button, Failed, Input, Loading, Note, onSubmit, Select, Tag, useAction } from '../ui'
 
 const STATE = { ready: '', busy: 'busy', used_up: 'limit reached' }
 export const useAi = () => useQuery({ queryKey: ['ai'], queryFn: () => api.get<AiState>('/api/organisation/ai/') })
-const PURPOSES: [string, string, 'voice' | 'text'][] = [['voice', 'Talks to candidates', 'voice'], ['scoring', 'Drafts scorecards', 'text'], ['drafting', 'Drafts rubrics and fills resume gaps', 'text']]
+const student = () => space() === 'practice'
+const purposes = (): [string, string, 'voice' | 'text'][] => student() ? [['voice', 'Interviews you', 'voice'], ['scoring', 'Writes your feedback', 'text'], ['drafting', 'Writes the questions and reads your resume', 'text']]
+  : [['voice', 'Talks to candidates', 'voice'], ['scoring', 'Drafts scorecards', 'text'], ['drafting', 'Drafts rubrics and fills resume gaps', 'text']]
 
 /** Bring your own key: nothing can be chosen before a key was tried against each of its provider's models. */
 export function AiKeys() {
@@ -75,7 +77,7 @@ function SavedKey({ state, provider }: { state: AiState; provider: string }) {
         <h3>{label} <span className="muted">ending in {k.ends_with}</span></h3>
         <div className="actions">
           <Button size="s" kind="plain" busy={busy} onClick={() => void run(() => api.post(`/api/organisation/ai/keys/${provider}/`), 'Checked again')}><RefreshCw size={15} aria-hidden />Check again</Button>
-          <Button size="s" kind="plain" disabled={busy} onClick={() => void run(() => api.delete(`/api/organisation/ai/keys/${provider}/`), 'Key removed')}><Trash2 size={15} aria-hidden />Remove</Button>
+          <AskButton size="s" kind="plain" disabled={busy} busy={busy} title={`Remove the ${label} key?`} text={state.keys.length > 1 ? 'Everything it does moves to your other keys, where they can do it.' : student() ? 'You cannot start a new round without a key. Earlier feedback stays.' : 'New interviews cannot start without a key. Candidates who open their link are told to come back later.'} yes="Remove key" onYes={() => run(() => api.delete(`/api/organisation/ai/keys/${provider}/`), 'Key removed')}><Trash2 size={15} aria-hidden />Remove</AskButton>
         </div>
       </div>
       {error && <Note tone="bad">{error.message}</Note>}
@@ -87,7 +89,7 @@ function SavedKey({ state, provider }: { state: AiState; provider: string }) {
   )
 }
 
-const WHAT: Record<string, string> = { voice: 'Talking to candidates', scoring: 'Scorecards and feedback', drafting: 'Drafts and resumes' }
+const WHAT: Record<string, string> = { voice: 'Talking', scoring: 'Scorecards and feedback', drafting: 'Drafts and resumes' }
 
 /** What the keys were used for, and a cap that protects their owner's bill. */
 function Usage({ state }: { state: AiState }) {
@@ -122,14 +124,14 @@ function Choices({ state }: { state: AiState }) {
           <div className="views" role="group" aria-label="Run everything on">
             {state.keys.map((k) => {
               const kinds = new Set(k.models.map((m) => m.kind))
-              const all = PURPOSES.every(([id, , kind]) => !kinds.has(kind) || state.choices[id]?.startsWith(`${k.provider}:`))
+              const all = purposes().every(([id, , kind]) => !kinds.has(kind) || state.choices[id]?.startsWith(`${k.provider}:`))
               return <button key={k.provider} type="button" aria-pressed={all} disabled={busy} onClick={() => void run(() => api.patch('/api/organisation/ai/', { provider: k.provider }), 'Models changed')}>{name(`${k.provider}:`)}{!kinds.has('voice') && ' (text only)'}</button>
             })}
           </div>
           <p className="hint">Pick a provider to move everything it can do to it, or choose single models below. When a model is overloaded or out of quota, the next one takes over, also from your other provider.</p>
         </div>
       )}
-      {PURPOSES.map(([id, label, kind]) => {
+      {purposes().map(([id, label, kind]) => {
         const list = models.filter((m) => m.kind === kind)
         return list.length ? (
           <Select key={id} label={label} value={state.choices[id]} disabled={busy} onChange={(e) => void run(() => api.patch('/api/organisation/ai/', { [id]: e.target.value }), 'Model changed')}
