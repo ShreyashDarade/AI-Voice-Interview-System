@@ -5,7 +5,6 @@ import { api, auth } from '../lib/api'
 import { useMe, useSignOut } from '../lib/session'
 import { btn, Button, Input, Loading, Mark, Note, onSubmit, useAction, useTitle } from '../ui'
 import './app.css'
-import './practice.css'
 
 function Frame({ title, lead, children }: { title: string; lead?: ReactNode; children: ReactNode }) {
   useTitle(title)
@@ -21,35 +20,9 @@ function Frame({ title, lead, children }: { title: string; lead?: ReactNode; chi
 }
 
 /** Only paths inside this site, so a crafted link cannot send someone elsewhere after signing in. */
-const safeNext = (n: string | null) => (n && /^\/(?!\/)/.test(n) ? n : '/app')
+const safeNext = (n: string | null) => (n && /^\/(?![/\\])/.test(n) ? n : '/start')
 
-type Audience = 'company' | 'practice'
-const audienceOf = (p: URLSearchParams): Audience => (p.get('for') === 'practice' ? 'practice' : 'company')
-
-/** Who is this for? Both sides use the same sign-in; the choice decides the words here and which app opens after signing up. */
-function Audiences() {
-  const [params, setParams] = useSearchParams()
-  const now = audienceOf(params)
-  const pick = (a: Audience) => setParams((p) => { if (a === 'practice') p.set('for', a); else p.delete('for'); return p }, { replace: true })
-  return <div className="views" role="group" aria-label="I am"><button type="button" aria-pressed={now === 'company'} onClick={() => pick('company')}>Hiring team</button><button type="button" aria-pressed={now === 'practice'} onClick={() => pick('practice')}>Student</button></div>
-}
-
-/** Someone already signed in has to choose: go on as they are, or make room for another account. */
-function SignedIn({ email, kind }: { email: string; kind?: Audience }) {
-  const client = useQueryClient()
-  const [params] = useSearchParams()
-  const { run, busy, error } = useAction()
-  const next = params.get('next')
-  const leave = () => void run(async () => { await auth.logout(); return true }).then((ok) => { if (ok) { client.removeQueries({ predicate: (q) => q.queryKey[0] !== 'me' }); void client.resetQueries({ queryKey: ['me'] }) } })
-  return (
-    <Frame title="You are already signed in" lead={<>This browser is signed in as <strong>{email}</strong>{kind && (kind === 'practice' ? ', a student account' : ', a hiring team account')}. To use a different account, sign out first.</>}>
-      {error && <Note tone="bad">{error.message}</Note>}
-      <div className="actions"><Button kind="ink" busy={busy} onClick={leave}>Use another account</Button><Link className={btn()} to={next ? safeNext(next) : '/app'}>Continue as {email}</Link></div>
-    </Frame>
-  )
-}
-
-function useEntered(fallback = '/app') {
+function useEntered() {
   const client = useQueryClient()
   const navigate = useNavigate()
   const [params] = useSearchParams()
@@ -57,7 +30,7 @@ function useEntered(fallback = '/app') {
   const enter = async () => {
     setEntering(true)
     await client.invalidateQueries({ queryKey: ['me'] })
-    void navigate(params.get('next') ? safeNext(params.get('next')) : fallback)
+    void navigate(params.get('next') ? safeNext(params.get('next')) : `/start?${params}`)
   }
   return { enter, entering }
 }
@@ -69,10 +42,9 @@ export function Login() {
   const [verify, setVerify] = useState(false)
   const me = useMe()                             // also sets the CSRF cookie
   if (verify) return <CheckMail />
-  if (me.data?.user && !busy && !entering) return <SignedIn email={me.data.user.email} kind={me.data.organisation?.kind} />
+  if (me.data?.user && !busy && !entering) return <Navigate to={params.get('next') ? safeNext(params.get('next')) : `/start?${params}`} replace />
   return (
-    <Frame title="Sign in" lead={audienceOf(params) === 'practice' ? 'Practise interviews and see your feedback.' : 'Run interviews and review candidates. Candidates with an invitation link do not need to sign in.'}>
-      <Audiences />
+    <Frame title="Sign in" lead="One account for hiring teams and for students. Candidates with an invitation link do not need one.">
       <form className="stack" onSubmit={onSubmit((d) => void run(() => auth.login(d.email!, d.password!)).then((r) => r === 'done' ? entered() : r && setVerify(true)))}>
         <Input label="E-mail" name="email" type="email" autoComplete="email" required autoFocus />
         <Input label="Password" name="password" type="password" autoComplete="current-password" required />
@@ -87,17 +59,15 @@ export function Login() {
 export function Signup() {
   const { run, busy, error, field } = useAction()
   const [params] = useSearchParams()
-  const student = audienceOf(params) === 'practice'
-  const { enter: entered, entering } = useEntered(student ? '/welcome?for=practice' : '/welcome')
+  const { enter: entered, entering } = useEntered()
   const [verify, setVerify] = useState(false)
   const me = useMe()
   if (verify) return <CheckMail />
-  if (me.data?.user && !busy && !entering) return <SignedIn email={me.data.user.email} kind={me.data.organisation?.kind} />
+  if (me.data?.user && !busy && !entering) return <Navigate to={params.get('next') ? safeNext(params.get('next')) : `/start?${params}`} replace />
   return (
-    <Frame title="Create an account" lead={student ? 'Practise with an AI interviewer and get feedback on every answer.' : 'For the people who run interviews. Candidates with an invitation link do not need one.'}>
-      <Audiences />
+    <Frame title="Create an account" lead="For hiring teams and for students. You choose what you need in the next step. Candidates with an invitation link do not need an account.">
       <form className="stack" onSubmit={onSubmit((d) => void run(() => auth.signup(d.email!, d.password!)).then((r) => r === 'done' ? entered() : r && setVerify(true)))}>
-        <Input label={student ? 'E-mail' : 'Work e-mail'} name="email" type="email" autoComplete="email" required autoFocus error={field('email')} />
+        <Input label="E-mail" name="email" type="email" autoComplete="email" required autoFocus error={field('email')} />
         <Input label="Password" name="password" type="password" autoComplete="new-password" required minLength={10} hint="At least 10 characters" error={field('password')} />
         {error && !Object.keys(error.fields).length && <Note tone="bad">{error.message}</Note>}
         <Button type="submit" kind="ink" busy={busy}>Create account</Button>
@@ -154,33 +124,6 @@ export function Verify() {
     void run(() => auth.verifyEmail(key)).then((r) => (r === 'done' ? entered() : undefined))
   })
   return <Frame title="Confirming your e-mail address">{error ? <Note tone="bad">{error.message} <Link to="/login">Sign in</Link> to get a new link.</Note> : <Loading label="One moment" />}</Frame>
-}
-
-export function Welcome() {
-  const me = useMe()
-  const { run, busy, error, field } = useAction(['me'])
-  const [sent, setSent] = useState(false)
-  const signOut = useSignOut()
-  const [params] = useSearchParams()
-  const [kind, setKind] = useState<Audience>(audienceOf(params))
-  const student = kind === 'practice'
-  if (me.isPending) return <Loading />
-  if (!me.data?.user) return <Navigate to="/login" replace />
-  if (me.data.organisation) return <Navigate to={me.data.organisation.kind === 'practice' ? '/practice' : sent ? '/app/setup' : '/app'} replace />
-  return (
-    <Frame title="What do you want to do?">
-      <form className="stack" onSubmit={onSubmit((d) => { setSent(true); void run(() => api.post('/api/organisations/', { ...d, kind })) })}>
-        <fieldset className="kinds"><legend className="sr">Kind of account</legend>
-          <label><input type="radio" checked={!student} onChange={() => setKind('company')} /><span>Interview candidates<small>Create jobs, share links, review results</small></span></label>
-          <label><input type="radio" checked={student} onChange={() => setKind('practice')} /><span>Practise for interviews<small>Talk to the interviewer and get feedback</small></span></label>
-        </fieldset>
-        {student ? <Input key="you" label="Your name" name="name" required minLength={2} maxLength={120} autoComplete="name" hint="The interviewer greets you with it." error={field('name')} />
-          : <Input key="org" label="Organisation" name="name" required minLength={2} maxLength={120} autoComplete="organization" hint="Candidates see this name on their invitation. If a colleague already set it up, ask them for a join link instead." error={field('name')} />}
-        {error && !field('name') && <Note tone="bad">{error.message}</Note>}
-        <div className="actions"><Button type="submit" kind="ink" busy={busy}>Continue</Button><Button kind="plain" onClick={() => void signOut()}>Sign out</Button></div>
-      </form>
-    </Frame>
-  )
 }
 
 export function Join() {

@@ -3,17 +3,18 @@ import { Camera, FileText, IdCard, Mic, MonitorUp, ShieldCheck, Smartphone, Uplo
 import { useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router'
 import { api, ApiError } from '../lib/api'
-import { ACCOMMODATIONS, date } from '../lib/format'
+import { ACCOMMODATIONS, date, wait } from '../lib/format'
 import { btn, Button, Checkbox, Loading, Mark, Note, TextArea, useAction, useTitle } from '../ui'
 import './candidate.css'
 import { candidateApi, type Credentials, type Ending } from './connection'
+import { Appointment, useUntil } from './Countdown'
 import { DeviceCheck, type Devices } from './DeviceCheck'
 import { FairnessSurvey } from './FairnessSurvey'
 import { IdStep } from './IdStep'
 import { Room } from './Room'
 
 interface InviteInfo {
-  practice: boolean; interview: string | null
+  practice: boolean; interview: string | null; starts_at: string | null; opens_at: string | null; late_minutes: number; server_time: string
   organisation: string; job: { title: string; department: string; location: string }; candidate_name: string; duration_minutes: number
   language: string; require_resume: boolean; resume: { filename: string } | null; require_screen_share: boolean; require_id: boolean; require_side_camera: boolean; expires_at: string
   status: string; accommodations: string[]; recording: boolean; retention: { evidence_days: number; interview_days: number }; consent_version: string; voice_provider: string
@@ -36,7 +37,7 @@ export default function CandidateFlow() {
 
   if (invite.isPending) return <Shell><Loading label="Opening your invitation" /></Shell>
   if (invite.error) return <Shell><h1>This link does not work</h1><p className="lead">{invite.error.message}</p></Shell>
-  const info = invite.data
+  const info = invite.data, receivedAt = invite.dataUpdatedAt
   const over = ending ?? (ENDED.includes(info.status) ? { how: 'completed' as Ending } : null)
 
   if (step === 'room' && cred && devices && !over)
@@ -45,10 +46,10 @@ export default function CandidateFlow() {
   return (
     <Shell org={info.practice ? 'Practice interview' : info.organisation}>
       {over ? <TheEnd token={token} info={info} id={cred?.interview_id ?? info.interview} how={over.how} message={over.message} />
-        : step === 'welcome' ? <Welcome token={token} info={info} onAgree={(c) => { setCred(c); setStep(info.require_id && info.status !== 'in_progress' ? 'id' : 'check') }} onResume={() => setStep('resume')} />
+        : step === 'welcome' ? <Welcome token={token} info={info} receivedAt={receivedAt} onAgree={(c) => { setCred(c); setStep(info.require_id && info.status !== 'in_progress' ? 'id' : 'check') }} onResume={() => setStep('resume')} />
           : step === 'resume' ? <ResumeStep token={token} info={info} onDone={(c) => { setCred(c); setStep(info.require_id ? 'id' : 'check') }} />
             : step === 'id' && cred ? <IdStep cred={cred} onDone={() => setStep('check')} />
-            : cred && <DeviceCheck token={token} cred={cred} needScreen={info.require_screen_share} needPhone={info.require_side_camera} onReady={(d) => { setDevices(d); setStep('room') }} />}
+            : cred && <DeviceCheck token={token} cred={cred} needScreen={info.require_screen_share} needPhone={info.require_side_camera} startsAt={info.status === 'in_progress' ? null : info.starts_at} serverTime={info.server_time} receivedAt={receivedAt} onReady={(d) => { setDevices(d); setStep('room') }} />}
     </Shell>
   )
 }
@@ -69,12 +70,13 @@ async function agree(token: string, version: string): Promise<Credentials> {
   return c
 }
 
-function Welcome({ token, info, onAgree, onResume }: { token: string; info: InviteInfo; onAgree: (c: Credentials) => void; onResume: () => void }) {
+function Welcome({ token, info, receivedAt, onAgree, onResume }: { token: string; info: InviteInfo; receivedAt: number; onAgree: (c: Credentials) => void; onResume: () => void }) {
   const { run, busy, error } = useAction()
   const [ok, setOk] = useState(false)
   const needsResume = info.require_resume && !info.resume
   const resuming = info.status === 'in_progress'
   const first = info.candidate_name.split(' ')[0]
+  const untilDoor = useUntil(resuming ? null : info.opens_at, info.server_time, receivedAt), untilStart = useUntil(resuming ? null : info.starts_at, info.server_time, receivedAt)
   return (
     <>
       <h1>{resuming ? `Welcome back, ${first}` : `Hello ${first}, this is your interview for ${info.job.title}`}</h1>
@@ -83,6 +85,7 @@ function Welcome({ token, info, onAgree, onResume }: { token: string; info: Invi
           : info.practice ? `The AI interviewer will talk with you for about ${info.duration_minutes} minutes in ${info.language}, as in a real interview. Your feedback is ready shortly after. Only you can see it.`
             : `An AI interviewer will talk with you for about ${info.duration_minutes} minutes in ${info.language}. A person at ${info.organisation} reviews the conversation and makes the decision.`}
       </p>
+      {info.starts_at && !resuming && <Appointment token={token} startsAt={info.starts_at} late={info.late_minutes} untilDoor={untilDoor} untilStart={untilStart} />}
       <ul className="needs">
         <li><Camera aria-hidden />A camera and good light on your face</li>
         <li><Mic aria-hidden />A microphone, best with headphones</li>
@@ -122,10 +125,10 @@ function Welcome({ token, info, onAgree, onResume }: { token: string; info: Invi
       </section>
       {error && <Note tone="bad">{error.message}</Note>}
       <div className="actions">
-        <Button kind="ink" size="l" disabled={!ok} busy={busy} onClick={() => needsResume ? onResume() : void run(() => agree(token, info.consent_version)).then((c) => c && onAgree(c))}>
+        <Button kind="ink" size="l" disabled={!ok || (untilDoor > 0 && !needsResume)} busy={busy} onClick={() => needsResume ? onResume() : void run(() => agree(token, info.consent_version)).then((c) => c && onAgree(c))}>
           {needsResume ? 'Continue to your resume' : 'Continue to the camera check'}
         </Button>
-        {!resuming && <p className="muted">Open until {date(info.expires_at)}</p>}
+        {!resuming && <p className="muted">{untilDoor > 0 ? `Come back to this page. The door opens in ${wait(untilDoor)}.` : info.starts_at ? '' : `Open until ${date(info.expires_at)}`}</p>}
       </div>
     </>
   )

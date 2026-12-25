@@ -19,6 +19,7 @@ from typing import Awaitable, Callable
 from django.conf import settings
 
 from api import metrics
+from llm.providers import KEY_REFUSED
 
 logger = logging.getLogger(__name__)
 RECONNECT_BUFFER_CHUNKS = 40              # about 4 s of microphone audio
@@ -37,6 +38,10 @@ TOOLS = {
 
 class VoiceUnavailable(RuntimeError):
     """The model could not be reached after all retries, or its quota is used up."""
+
+
+class VoiceKeyRefused(VoiceUnavailable):
+    """The provider does not accept the key any more."""
 
 
 _NO_QUOTA = re.compile(r'exceeded your current quota|insufficient_quota', re.I)      # retrying will not help
@@ -132,8 +137,10 @@ class VoiceBridge(abc.ABC):
             except Exception as exc:      # noqa: BLE001 - every SDK raises its own types
                 logger.warning('voice connection failed: %s %s', type(exc).__name__, str(exc)[:200])
                 metrics.VOICE_CONNECTS.labels('error').inc()
+                if KEY_REFUSED.search(str(exc)) or getattr(getattr(exc, 'response', None), 'status_code', None) == 401:
+                    raise VoiceKeyRefused('the key was refused') from None
                 if _NO_QUOTA.search(str(exc)):
-                    raise VoiceUnavailable('out of quota') from exc
+                    raise VoiceUnavailable('out of quota') from None
             finally:
                 self.session = None
             # a connection that lasted counts as success, so only consecutive failures use up the budget

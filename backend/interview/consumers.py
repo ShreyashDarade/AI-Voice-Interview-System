@@ -25,6 +25,7 @@ from django.db import transaction
 from django.db.models import Max
 from django.utils import timezone
 
+from accounts import usage_services
 from api import metrics
 from core.models import CodeSubmission, Interview, Recording, TranscriptTurn
 from llm import LLMUnavailable
@@ -36,7 +37,7 @@ from . import interviewer_prompts
 from .audio_recorder import Recorder
 from .speaker_check import SpeakerCheck
 from .speech_detector import SpeechDetector
-from .voice_bridge import END_TOOL, EXERCISE_TOOL, OUTPUT_RATE, VoiceBridge, VoiceEvents, VoiceUnavailable, build_bridge
+from .voice_bridge import END_TOOL, EXERCISE_TOOL, OUTPUT_RATE, VoiceBridge, VoiceEvents, VoiceKeyRefused, VoiceUnavailable, build_bridge
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,7 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
     _bridge: VoiceBridge | None = None
     _recorder: Recorder | None = None
     _speaker_task: asyncio.Task | None = None
+    _voice_since: float | None = None
 
     # -- lifecycle ----------------------------------------------------------------
     async def connect(self):
@@ -93,8 +95,14 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
             return
         self._voice_task = asyncio.create_task(self._run_voice())
 
+    async def _count_voice(self) -> None:
+        """Book the time the current voice model was in use on its key."""
+        since, self._voice_since = self._voice_since, None
+        if since is not None:
+            await db(usage_services.record)(self.interview.tenant_id, self._voices[0].provider, 'voice', seconds=round(time.monotonic() - since))
+
     def _open_bridge(self, *, handle: str, resuming: bool) -> VoiceBridge:
-        choice = self._voices[0]
+        choice, self._voice_since = self._voices[0], time.monotonic()
         return build_bridge(
                 choice.provider, api_key=choice.api_key, model=choice.model, language=self.interview.language,
                 system_prompt=interviewer_prompts.system_prompt(self.interview), handle=handle,
@@ -109,6 +117,7 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
             self._speaker_task.cancel()
         if self._voice_task:
             self._voice_task.cancel()
+            await self._count_voice()
         if self.interview is not None and hasattr(self, '_turn'):
             await self._flush_turn()
         if self._recorder is not None:
@@ -122,6 +131,9 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
                 try:
                     await self._bridge.run(interviewer_prompts.OPENING)
                 except VoiceUnavailable as exc:
+                    await self._count_voice()
+                    if isinstance(exc, VoiceKeyRefused):
+                        await db(usage_services.key_refused)(self.interview.tenant_id, self._voices[0].provider)
                     if len(self._voices) < 2:
                         raise
                     failed = self._voices.pop(0)

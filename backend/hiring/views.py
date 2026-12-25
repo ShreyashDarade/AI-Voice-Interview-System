@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from django.db.models import Count, Exists, OuterRef, Q
+from django.http import HttpResponse
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema
 from rest_framework import mixins, serializers, status, viewsets
@@ -11,7 +12,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from accounts.services import audit
-from api.serializers import (DraftPlanSerializer, InviteCreateSerializer, InviteSerializer, JobSerializer, ResumeUploadSerializer)
+from api.serializers import (DraftPlanSerializer, InviteCreateSerializer, InviteTimeSerializer, InviteSerializer, JobSerializer, ResumeUploadSerializer)
 from api.throttling import WriteScopedThrottle
 from core import resume_ingestion
 from core.models import FairnessAnswer, HumanReview, Interview
@@ -21,6 +22,7 @@ from llm.providers import PROVIDERS
 from proctoring import services as proctor
 from resume import ResumeParseError
 
+from . import schedule_services as schedule
 from . import services
 from .models import Invite, Job
 
@@ -136,7 +138,8 @@ class InviteViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.G
         user = request.user if hasattr(request.user, 'email') else None
         inv, url = services.create_invite(
             job, name=d['candidate_name'], email=d['candidate_email'], days=d['expires_in_days'], user=user, language=d['language'],
-            accommodations=d['accommodations'], external_ref=d['external_ref'], send_email=d['send_email'])
+            accommodations=d['accommodations'], external_ref=d['external_ref'], send_email=d['send_email'],
+            starts_at=d['starts_at'], late_minutes=d['late_minutes'], timezone_name=d['timezone'])
         audit(request, 'invite.created', inv, email=inv.candidate_email)
         return Response({**InviteSerializer(inv).data, 'url': url}, status=status.HTTP_201_CREATED)
 
@@ -146,6 +149,17 @@ class InviteViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.G
         url = services.renew_invite(inv, days=7)
         audit(request, 'invite.renewed', inv)
         return Response({**InviteSerializer(inv).data, 'url': url})
+
+    @extend_schema(request=InviteTimeSerializer)
+    @action(detail=True, methods=['post'])
+    def reschedule(self, request, pk=None):
+        """Set another time, or remove it with ``{"starts_at": null}``. The link stays valid."""
+        ser = InviteTimeSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        d = ser.validated_data
+        inv = services.reschedule(self.get_object(), starts_at=d['starts_at'], late_minutes=d['late_minutes'], timezone_name=d['timezone'], days=d['expires_in_days'])
+        audit(request, 'invite.rescheduled', inv, starts_at=inv.starts_at and inv.starts_at.isoformat())
+        return Response(InviteSerializer(inv).data)
 
     @action(detail=True, methods=['post'])
     def revoke(self, request, pk=None):
@@ -185,6 +199,7 @@ class CandidateInviteView(CandidateView):
             'require_screen_share': policy.require_screen_share if policy else job.require_screen_share,
             'require_id': policy.require_id if policy else job.require_id,
             'require_side_camera': policy.require_side_camera if policy else job.require_side_camera,
+            'starts_at': inv.starts_at, 'opens_at': inv.starts_at and schedule.door_opens(inv.starts_at), 'late_minutes': inv.late_minutes, 'server_time': timezone.now(),
             'expires_at': inv.expires_at, 'status': interview.status if interview else 'not_started',
             'accommodations': inv.accommodations, 'recording': settings.RECORDING_ENABLED,
             'retention': {'evidence_days': settings.PROCTOR['EVIDENCE_RETENTION_DAYS'],
@@ -192,6 +207,18 @@ class CandidateInviteView(CandidateView):
             # the consent text names who receives the voice; the choice is fixed when the interview is created
             'voice_provider': _voice_providers(inv.tenant, interview),
             'consent_version': settings.PROCTOR['CONSENT_VERSION']})
+
+
+class CandidateCalendarView(CandidateView):
+    """The appointment as a calendar file."""
+
+    def get(self, request, token):
+        inv = services.find_invite(token)
+        if inv.starts_at is None:
+            return Response({'error': 'no_fixed_time', 'detail': 'This interview can be held at any time.'}, status=404)
+        body = schedule.calendar_file(uid=f'{inv.id}@ai-voice-interview', title=f'Interview: {inv.job.title}, {inv.tenant.name}', starts_at=inv.starts_at,
+                                      minutes=inv.job.duration_minutes, description=f'Open this link up to {schedule.DOOR_MINUTES} minutes before: {services.invite_url(token)}')
+        return HttpResponse(body, content_type='text/calendar; charset=utf-8', headers={'Content-Disposition': 'attachment; filename="interview.ics"', 'Cache-Control': 'no-store'})
 
 
 class CandidateResumeView(CandidateView):

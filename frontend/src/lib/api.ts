@@ -1,4 +1,4 @@
-import type { Me } from './types'
+import type { Me, Space } from './types'
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number, readonly code: string, readonly fields: Record<string, string> = {}) {
@@ -8,6 +8,14 @@ export class ApiError extends Error {
 
 const cookie = (name: string) =>
   document.cookie.split('; ').find((c) => c.startsWith(`${name}=`))?.slice(name.length + 1) ?? ''
+
+/** Which of the person's two spaces this page belongs to. The server checks that they have it. */
+export const space = (): Space => (location.pathname.startsWith('/practice') ? 'practice' : 'company')
+const elsewhere = () => !/^\/(app|practice)(\/|$)/.test(location.pathname)
+
+type Ask = () => Promise<boolean>
+let askPassword: Ask | null = null
+export const onPasswordNeeded = (ask: Ask) => { askPassword = ask; return () => { askPassword = null } }
 
 /** First readable message in a nested DRF error. */
 const flat = (v: unknown): string => (typeof v === 'string' ? v : v && typeof v === 'object' ? flat(Object.values(v)[0]) : '')
@@ -22,6 +30,7 @@ export async function request<T>(method: string, path: string, body?: unknown, h
       headers: {
         Accept: 'application/json',
         ...(body !== undefined && !form ? { 'Content-Type': 'application/json' } : {}),
+        ...(elsewhere() ? {} : { 'X-Space': space() }),
         ...(method === 'GET' ? {} : { 'X-CSRFToken': cookie('csrftoken') }),
         ...headers,
       },
@@ -36,6 +45,7 @@ export async function request<T>(method: string, path: string, body?: unknown, h
     const fields = Object.fromEntries(data.errors.filter((e: { param?: string }) => e.param).map((e: { param: string; message: string }) => [e.param, e.message]))
     throw new ApiError(data.errors[0]?.message ?? 'That did not work.', r.status, data.errors[0]?.code ?? 'error', fields)
   }
+  if (data?.error === 'confirm_password' && askPassword && await askPassword()) return request<T>(method, path, body, headers)
   const fields = data?.fields ? Object.fromEntries(Object.entries(data.fields).map(([k, v]) => [k, flat(v)])) : {}
   throw new ApiError(data?.detail || `The server answered with an error (${r.status}).`, r.status, data?.error ?? 'error', fields)
 }
@@ -62,7 +72,7 @@ async function authStep(method: string, path: string, body?: unknown): Promise<'
   if (r.status === 401 && flows.some((f) => f.id === 'verify_email' && f.is_pending)) return 'verify_email'
   if (r.status === 401 && method === 'DELETE') return 'done'
   if (r.status === 401 && path === '/password/reset') return 'done'
-  if (r.status === 409) throw new ApiError('You are already signed in with another account in this browser. Reload this page to switch.', 409, 'signed_in')
+  if (r.status === 409) throw new ApiError('You are already signed in. Reload this page to continue.', 409, 'signed_in')
   const e = data?.errors ?? []
   throw new ApiError(e[0]?.message ?? 'That did not work. Try again.', r.status, e[0]?.code ?? 'error',
     Object.fromEntries(e.filter((x: { param?: string }) => x.param).map((x: { param: string; message: string }) => [x.param, x.message])))
@@ -72,6 +82,7 @@ export const auth = {
   me: () => api.get<Me>('/api/me/'),
   login: (email: string, password: string) => authStep('POST', '/login', { email, password }),
   signup: (email: string, password: string) => authStep('POST', '/signup', { email, password }),
+  confirm: (password: string) => authStep('POST', '/reauthenticate', { password }),
   logout: () => authStep('DELETE', '/session'),
   requestReset: (email: string) => authStep('POST', '/password/request', { email }),
   reset: (key: string, password: string) => authStep('POST', '/password/reset', { key, password }),

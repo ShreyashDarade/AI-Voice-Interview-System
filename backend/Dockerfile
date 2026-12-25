@@ -17,12 +17,13 @@ RUN mkdir -p models media staticfiles && chown -R app:app /app
 USER app
 
 # Values that only satisfy settings.py while building; nothing connects.
-ENV SECRET_KEY=build DATABASE_URL=postgres://build:build@127.0.0.1/build
+ENV SECRET_KEY=build STORED_SECRETS_KEY=only-while-building-the-image-0000 DATABASE_URL=postgres://build:build@127.0.0.1/build
 # the models are part of the repository; this verifies their checksums
 RUN python manage.py fetch_models && python manage.py collectstatic --noinput
-ENV SECRET_KEY= DATABASE_URL=
+ENV SECRET_KEY= STORED_SECRETS_KEY= DATABASE_URL=
 
 EXPOSE 8000
 HEALTHCHECK --interval=10s --timeout=5s --start-period=60s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/ready/', timeout=4)"
-CMD ["daphne", "-b", "0.0.0.0", "-p", "8000", "config.asgi:application"]
+# -v 0: Daphne's own access log would write candidates' links; the application logs requests without them
+CMD ["daphne", "-v", "0", "-b", "0.0.0.0", "-p", "8000", "config.asgi:application"]

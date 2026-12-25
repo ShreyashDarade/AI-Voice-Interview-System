@@ -3,9 +3,10 @@ import { ArrowDown, ArrowLeft, ArrowUp, Code2, PenLine, Plus, Trash2, UserPlus }
 import { useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { api } from '../lib/api'
-import { ACCOMMODATIONS, date, LEVELS, plural, POLICIES } from '../lib/format'
+import { ACCOMMODATIONS, date, dateTime, dateTimeLong, LEVELS, plural, POLICIES } from '../lib/format'
 import { useMe } from '../lib/session'
 import { ImportCandidates } from './AtsConnections'
+import { Reschedule, useWhen, WhenFields } from './InviteTime'
 import { ExerciseEditor } from './ExerciseEditor'
 import type { Competency, Invite, Job, Page, Question } from '../lib/types'
 import { btn, Button, Checkbox, CopyField, Dialog, Failed, Input, Loading, Note, onSubmit, Select, Tag, TextArea, useAction, useTitle } from '../ui'
@@ -156,6 +157,8 @@ function Invites({ job }: { job: Job }) {
   const [open, setOpen] = useState(false)
   const [link, setLink] = useState<Invite | null>(null)
   const [adjust, setAdjust] = useState<string[]>([])
+  const [moving, setMoving] = useState<Invite | null>(null)
+  const when = useWhen()
   const ready = job.status === 'open' && job.competencies.length > 0
   /** Whatever still stands between this job and its first candidate. */
   const getReady = () => void prepare.run(async () => {
@@ -172,20 +175,22 @@ function Invites({ job }: { job: Job }) {
       {act.error && !open && <Note tone="bad">{act.error.message}</Note>}
       {q.isPending ? <Loading /> : q.error ? <Failed error={q.error} /> : q.data.results.length > 0 && (
         <div className="scroll-x"><table className="table">
-          <thead><tr><th>Candidate</th><th>Status</th><th>Link valid until</th><th><span className="sr">Actions</span></th></tr></thead>
+          <thead><tr><th>Candidate</th><th>Status</th><th>When</th><th><span className="sr">Actions</span></th></tr></thead>
           <tbody>{q.data.results.map((i) => (
             <tr key={i.id}>
               <td>{i.interview ? <Link className="go" to={`/app/interviews/${i.interview}`}>{i.candidate_name}</Link> : <strong>{i.candidate_name}</strong>}<br /><span className="muted">{i.candidate_email}</span></td>
-              <td><Tag tone={i.status === 'finished' ? 'good' : i.expired ? 'warn' : 'plain'}>{i.expired && i.status !== 'revoked' ? 'Link expired' : INVITE_STATUS[i.status]}</Tag></td>
-              <td className="num">{i.interview ? '' : date(i.expires_at)}</td>
+              <td><Tag tone={i.status === 'finished' ? 'good' : i.expired ? 'warn' : 'plain'}>{i.expired && i.status !== 'revoked' ? (i.starts_at ? 'Did not come' : 'Link expired') : INVITE_STATUS[i.status]}</Tag></td>
+              <td className="num">{i.interview ? '' : i.starts_at ? dateTime(i.starts_at) : `Any time until ${date(i.expires_at)}`}</td>
               <td><div className="actions" style={{ position: 'relative', zIndex: 1, justifyContent: 'flex-end' }}>
-                {!i.interview && <Button size="s" onClick={() => void act.run(() => api.post<Invite>(`/api/invites/${i.id}/renew/`)).then((r) => { if (r) { setLink(r); setOpen(true) } })}>New link</Button>}
+                {!i.interview && i.status !== 'revoked' && <Button size="s" onClick={() => setMoving(i)}>Change time</Button>}
+                {!i.interview && !(i.starts_at && i.expired) && <Button size="s" onClick={() => void act.run(() => api.post<Invite>(`/api/invites/${i.id}/renew/`)).then((r) => { if (r) { setLink(r); setOpen(true) } })}>New link</Button>}
                 {!i.interview && i.status !== 'revoked' && <Button size="s" kind="plain" onClick={() => void act.run(() => api.post(`/api/invites/${i.id}/revoke/`), 'Invitation withdrawn')}>Withdraw</Button>}
               </div></td>
             </tr>
           ))}</tbody>
         </table></div>
       )}
+      {moving && <Reschedule key={moving.id} invite={moving} mail={mail} onClose={() => setMoving(null)} />}
       <Dialog open={open} onClose={close} title={link ? `Link for ${link.candidate_name}` : ready ? 'Invite a candidate' : 'One step before you invite'} description={link ? (mail ? 'We e-mailed it to them. You can also send it yourself.' : 'Send it to the candidate yourself; this server is not set up for e-mail.') : undefined}>
         {!ready && !link ? (
           <div className="stack">
@@ -194,12 +199,12 @@ function Invites({ job }: { job: Job }) {
             <div className="actions"><Button kind="ink" busy={prepare.busy} onClick={getReady}><PenLine size={18} aria-hidden />{job.competencies.length ? 'Open the job' : 'Write the questions'}</Button><Button kind="plain" onClick={close}>Not now</Button></div>
             {prepare.busy && !job.competencies.length && <p className="hint" role="status">Writing questions. This takes about ten seconds.</p>}
           </div>
-        ) : link ? <div className="stack"><CopyField label="Interview link" value={link.url ?? ''} /><div><a className={btn('tonal')} href={link.url} target="_blank" rel="noreferrer">See what the candidate sees</a></div><p className="hint">For security the link is shown only now. If it gets lost, create a new one.</p></div> : (
-          <form className="stack" onSubmit={onSubmit((d) => void act.run(() => api.post<Invite>('/api/invites/', { job: job.id, candidate_name: d.name, candidate_email: d.email, expires_in_days: Number(d.days), language: d.language, accommodations: adjust })).then((r) => r && setLink(r)))}>
+        ) : link ? <div className="stack"><CopyField label="Interview link" value={link.url ?? ''} /><div><a className={btn('tonal')} href={link.url} target="_blank" rel="noreferrer">See what the candidate sees</a></div>{link.starts_at && <p><strong>{dateTimeLong(link.starts_at)}</strong>, in your time zone</p>}<p className="hint">For security the link is shown only now. If it gets lost, create a new one.</p></div> : (
+          <form className="stack" onSubmit={onSubmit((d) => void act.run(() => api.post<Invite>('/api/invites/', { job: job.id, candidate_name: d.name, candidate_email: d.email, ...when.value, language: d.language, accommodations: adjust })).then((r) => r && setLink(r)))}>
             <Input label="Name" name="name" required maxLength={255} autoFocus error={act.field('candidate_name')} />
             <Input label="E-mail" name="email" type="email" required error={act.field('candidate_email')} />
-            <div className="two">
-              <Select label="Link valid for" name="days" defaultValue="7" options={[['3', '3 days'], ['7', '7 days'], ['14', '14 days'], ['30', '30 days']]} />
+            <WhenFields w={when} error={act.field('starts_at')} />
+            <div>
               <Select label="Language" name="language" options={[['', `As in the job (${me.data?.languages[job.language] ?? job.language})`], ...Object.entries(me.data?.languages ?? {})]} />
             </div>
             <fieldset className="stack-s"><legend className="label">Adjustments the candidate asked for</legend>{Object.entries(ACCOMMODATIONS).map(([k, l]) => <Checkbox key={k} checked={adjust.includes(k)} onChange={(e) => setAdjust(e.target.checked ? [...adjust, k] : adjust.filter((a) => a !== k))}>{l}</Checkbox>)}</fieldset>

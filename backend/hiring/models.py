@@ -91,6 +91,9 @@ class Invite(models.Model):
     token_hash = models.CharField(max_length=64, unique=True)
     status = models.CharField(max_length=8, choices=Status.choices, default=Status.CREATED)
     expires_at = models.DateTimeField()
+    starts_at = models.DateTimeField(null=True, blank=True)        # a fixed time; blank means any time before expires_at
+    late_minutes = models.PositiveSmallIntegerField(default=15)
+    timezone = models.CharField(max_length=64, blank=True)         # of whoever set the time, for e-mails
     resume = models.ForeignKey('core.Resume', null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     interview = models.OneToOneField('core.Interview', null=True, blank=True, on_delete=models.SET_NULL, related_name='invite')
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name='+')

@@ -1,3 +1,4 @@
+from django.utils import timezone
 from django.core.management.base import BaseCommand, CommandError
 
 from accounts.encryption import encrypt
@@ -33,6 +34,6 @@ class Command(BaseCommand):
                     raise CommandError(f'{provider}: {exc}')
         t, key = Tenant.create_with_key(name, default_policy=policy, webhook_url=webhook_url)
         for provider, (secret, found) in models.items():
-            AiKey.objects.create(tenant=t, provider=provider, key_encrypted=encrypt(secret), ends_with=secret[-4:], models=found)
+            AiKey.objects.create(tenant=t, provider=provider, key_encrypted=encrypt(secret, t.pk, f'ai:{provider}'), ends_with=secret[-4:], models=found, checked_at=timezone.now())
             self.stdout.write(f'{provider}: {len(found)} usable models')
         self.stdout.write(f'tenant   {t.id}\napi key  {key}\nwebhook secret  {t.webhook_secret}')

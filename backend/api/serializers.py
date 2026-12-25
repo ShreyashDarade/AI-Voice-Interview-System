@@ -127,21 +127,39 @@ class InviteSerializer(serializers.ModelSerializer):
     class Meta:
         model = Invite
         fields = ['id', 'job', 'job_title', 'candidate_name', 'candidate_email', 'language', 'accommodations', 'external_ref',
-                  'status', 'expired', 'expires_at', 'interview', 'emailed_at', 'opened_at', 'created_at']
+                  'status', 'expired', 'expires_at', 'starts_at', 'late_minutes', 'timezone', 'interview', 'emailed_at', 'opened_at', 'created_at']
 
     def get_expired(self, inv) -> bool:
         from django.utils import timezone
         return inv.interview_id is None and inv.expires_at < timezone.now()
 
 
-class InviteCreateSerializer(serializers.Serializer):
+class InviteTimeSerializer(serializers.Serializer):
+    starts_at = serializers.DateTimeField(allow_null=True, default=None)
+    late_minutes = serializers.IntegerField(min_value=0, max_value=120, default=15)
+    timezone = serializers.CharField(max_length=64, allow_blank=True, default='')
+    expires_in_days = serializers.IntegerField(min_value=1, max_value=60, default=7)
+
+    def validate_starts_at(self, v):
+        from django.utils import timezone
+        if v is not None and not timezone.now() < v < timezone.now() + timezone.timedelta(days=180):
+            raise serializers.ValidationError('Choose a time in the future, at most 180 days ahead.')
+        return v
+
+    def validate_timezone(self, v):
+        from hiring.schedule_services import zone
+        if v and str(zone(v)) != v:
+            raise serializers.ValidationError('Unknown time zone.')
+        return v
+
+
+class InviteCreateSerializer(InviteTimeSerializer):
     job = serializers.UUIDField()
     candidate_name = serializers.CharField(max_length=255)
     candidate_email = serializers.EmailField()
     language = serializers.ChoiceField(choices=LANGUAGE_CHOICES, required=False, allow_blank=True, default='')
     accommodations = serializers.ListField(child=serializers.ChoiceField(choices=sorted(ACCOMMODATIONS)), default=list)
     external_ref = serializers.CharField(max_length=128, allow_blank=True, default='')
-    expires_in_days = serializers.IntegerField(min_value=1, max_value=60, default=7)
     send_email = serializers.BooleanField(default=True)
 
 

@@ -14,11 +14,19 @@ class Role(models.TextChoices):
 
 
 class Membership(models.Model):
-    """A user belongs to exactly one organisation."""
-    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='membership')
+    """A person can have two spaces: one hiring team and one of their own to practise in."""
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='memberships', db_index=False)
     tenant = models.ForeignKey('proctoring.Tenant', on_delete=models.CASCADE, related_name='memberships')
     role = models.CharField(max_length=12, choices=Role.choices, default=Role.RECRUITER)
+    kind = models.CharField(max_length=8)                          # copy of tenant.kind, so that the database allows one of each
     created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['user', 'kind'], name='membership_user_kind_uniq')]
+
+    def save(self, *args, **kwargs):
+        self.kind = self.tenant.kind
+        super().save(*args, **kwargs)
 
 
 class MemberInvite(models.Model):
@@ -43,7 +51,9 @@ class AiKey(models.Model):
     provider = models.CharField(max_length=20)
     key_encrypted = models.TextField()
     ends_with = models.CharField(max_length=4)
-    checked_at = models.DateTimeField(auto_now=True)
+    checked_at = models.DateTimeField()
+    rejected_at = models.DateTimeField(null=True, blank=True)      # the provider refused it; not used until checked again
+    last_used_at = models.DateTimeField(null=True, blank=True)
     models = models.JSONField(default=list)          # see llm.providers.check_key; last, because it hides the module
 
     class Meta:
@@ -56,6 +66,22 @@ class AiChoice(models.Model):
     voice_model = models.CharField(max_length=120, blank=True)
     scoring_model = models.CharField(max_length=120, blank=True)
     drafting_model = models.CharField(max_length=120, blank=True)
+    daily_interview_minutes = models.PositiveIntegerField(null=True, blank=True)       # protects the owner's bill
+
+
+class AiUsage(models.Model):
+    """One row per day, provider and purpose. Counts only, never content."""
+    tenant = models.ForeignKey('proctoring.Tenant', on_delete=models.CASCADE, related_name='ai_usage', db_index=False)
+    day = models.DateField()
+    provider = models.CharField(max_length=20)
+    purpose = models.CharField(max_length=12)
+    calls = models.PositiveIntegerField(default=0)
+    input_tokens = models.PositiveBigIntegerField(default=0)
+    output_tokens = models.PositiveBigIntegerField(default=0)
+    seconds = models.PositiveIntegerField(default=0)               # of live voice
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['tenant', 'day', 'provider', 'purpose'], name='aiusage_tenant_day_uniq')]
 
 
 class AuditLog(models.Model):

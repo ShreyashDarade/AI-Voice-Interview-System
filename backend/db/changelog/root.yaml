@@ -13,3 +13,4 @@ databaseChangeLog:
   - include: {file: 010-exercises-cameras-fairness.sql, relativeToChangelogFile: true}
   - include: {file: 011-integrations.sql, relativeToChangelogFile: true}
   - include: {file: 012-practice.sql, relativeToChangelogFile: true}
+  - include: {file: 013-spaces-keys-schedule.sql, relativeToChangelogFile: true}

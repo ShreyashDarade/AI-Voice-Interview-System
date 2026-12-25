@@ -178,6 +178,18 @@
 
 @layer page {
   .ex-edit { grid-column: 1 / -1; display: grid; gap: 18px; padding: 20px; border-radius: var(--r-l); background: var(--desk); }
+  .switch { display: flex; gap: 8px; align-items: center; margin-top: auto; padding: 10px 12px; border-radius: var(--r); color: var(--ink-2); font-size: .9375rem; text-decoration: none; }
+  .switch:hover { background: var(--sheet); color: var(--biro); }
+  .switch + .who { margin-top: 0; }
+  .linkish { padding: 0; border: 0; background: none; color: var(--biro); text-decoration: underline; cursor: pointer; font: inherit; }
+  .plans { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 16px; }
+  .plans article { display: grid; gap: 14px; align-content: start; grid-template-rows: auto auto 1fr auto; padding: 22px; border: 1px solid var(--rule); border-radius: var(--r-l); transition: border-color .2s, translate .25s var(--ease); }
+  .plans article:hover { border-color: var(--biro); translate: 0 -2px; }
+  .plans [data-now=true] { background: var(--desk); }
+  .plans li { display: grid; grid-template-columns: 18px 1fr; gap: 8px; align-items: start; padding: 3px 0; }
+  .plans li svg { margin-top: 4px; color: var(--green); }
+  .usage td:not(:first-child), .usage th:not(:first-child) { text-align: right; }
+  .when { display: grid; gap: 14px; }
   .code-error { font-family: ui-monospace, Consolas, monospace; font-size: .875rem; white-space: pre-wrap; }
   .ex-test { display: grid; grid-template-columns: 1fr 1fr 44px; gap: 12px; align-items: start; }
   .ex-test > .btn { margin-top: 29px; }

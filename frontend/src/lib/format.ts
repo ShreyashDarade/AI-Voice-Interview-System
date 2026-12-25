@@ -48,5 +48,12 @@ const day = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short',
 const full = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })
 export const date = (iso: string | null | undefined) => (iso ? day.format(new Date(iso)) : '')
 export const dateTime = (iso: string | null | undefined) => (iso ? full.format(new Date(iso)) : '')
+const long = new Intl.DateTimeFormat(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: 'numeric', minute: '2-digit' })
+export const dateTimeLong = (iso: string | null | undefined) => (iso ? long.format(new Date(iso)) : '')
+/** "2 days 3 hours", "14 minutes", "40 seconds" */
+export const wait = (ms: number) => {
+  const s = Math.round(ms / 1000), m = Math.round(s / 60), h = Math.floor(m / 60), d = Math.floor(h / 24)
+  return d ? [plural(d, 'day'), h % 24 && plural(h % 24, 'hour')].filter(Boolean).join(' ') : h ? [plural(h, 'hour'), m % 60 && plural(m % 60, 'minute')].filter(Boolean).join(' ') : s >= 60 ? plural(m, 'minute') : plural(s, 'second')
+}
 export const minutes = (s: number | null) => (s === null ? '' : `${Math.max(1, Math.round(s / 60))} min`)
 export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`

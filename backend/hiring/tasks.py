@@ -15,6 +15,7 @@ from api import metrics
 from core.models import CompetencyScore, Interview, Scorecard
 from llm import LLMUnavailable
 
+from . import schedule_services as schedule
 from . import services
 from .models import Invite
 
@@ -96,15 +97,38 @@ def send_invite_email(invite_id: str, url: str):
             or services.hash_token(url.rsplit('/', 1)[-1]) != inv.token_hash:
         return                                   # withdrawn, or replaced by a newer link
     job, org = inv.job, inv.tenant.name
-    EmailMessage(
+    when = (f'It takes place on {schedule.spoken(inv.starts_at, inv.timezone)}. You can come in {schedule.DOOR_MINUTES} minutes before to check your camera, and at most '
+            f'{inv.late_minutes} minutes late.\n\nUse this link:\n{url}\n\nThe appointment is attached for your calendar.\n\n' if inv.starts_at
+            else f'Start here, any time before {inv.expires_at:%d %B %Y}:\n{url}\n\n')
+    mail = EmailMessage(
         subject=f'{org}: your interview for {job.title}',
         body=(f'Hi {inv.candidate_name},\n\n{org} invites you to a voice interview for the {job.title} role. An AI interviewer '
               f'leads the conversation and a person at {org} reviews it.\n\n'
-              f'It takes about {job.duration_minutes} minutes. You need a computer with a camera and microphone, and a quiet room.\n\n'
-              f'Start here, any time before {inv.expires_at:%d %B %Y}:\n{url}\n\n'
+              f'It takes about {job.duration_minutes} minutes. You need a computer with a camera and microphone, and a quiet room.\n\n{when}'
               f'If you need an adjustment, or prefer not to be interviewed by AI, reply to this e-mail before you start.\n'),
-        to=[inv.candidate_email]).send()
+        to=[inv.candidate_email])
+    if inv.starts_at:
+        mail.attach('interview.ics', _calendar(inv, f'Join here: {url}'), 'text/calendar')
+    mail.send()
     Invite.objects.filter(pk=inv.pk).update(emailed_at=timezone.now())
+
+
+def _calendar(inv: Invite, description: str) -> bytes:
+    return schedule.calendar_file(uid=f'{inv.id}@ai-voice-interview', title=f'Interview: {inv.job.title}, {inv.tenant.name}', starts_at=inv.starts_at,
+                                  minutes=inv.job.duration_minutes, description=description)
+
+
+@app.task(name='invites.time_changed', queue='default', retry=RetryStrategy(max_attempts=5, exponential_wait=6))
+def send_time_changed_email(invite_id: str):
+    inv = Invite.objects.select_related('job', 'tenant').filter(pk=invite_id).first()
+    if inv is None or inv.status == Invite.Status.REVOKED or inv.interview_id:
+        return
+    when = f'on {schedule.spoken(inv.starts_at, inv.timezone)}' if inv.starts_at else f'at any time before {inv.expires_at:%d %B %Y}'
+    mail = EmailMessage(subject=f'New time for your {inv.job.title} interview', to=[inv.candidate_email],
+                        body=f'Hi {inv.candidate_name},\n\nyour interview with {inv.tenant.name} now takes place {when}.\n\nThe link you already have stays the same.\n')
+    if inv.starts_at:
+        mail.attach('interview.ics', _calendar(inv, 'Use the link from your invitation.'), 'text/calendar')
+    mail.send()
 
 
 @app.periodic(cron='0 * * * *')

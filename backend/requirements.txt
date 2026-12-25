@@ -47,3 +47,4 @@ email-validator>=2.3,<3
 # --- AI: voice (Gemini Live) and typed text generation ------------------------
 google-genai>=3.12,<4
 pydantic-ai-slim[google,openai,anthropic]>=2.84,<3   # typed LLM output across providers
+tzdata>=2026.1                    # time zones for fixed interview times; slim Linux images have none

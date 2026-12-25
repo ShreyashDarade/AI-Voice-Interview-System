@@ -33,6 +33,15 @@ class Principal:
         self.pk = pk
 
 
+def membership(request, kinds) -> Membership | None:
+    """The space this request is about: named by the page (``X-Space``, or ``?space=`` where a header is impossible), else the first that fits."""
+    mine = {m.kind: m for m in Membership.objects.select_related('tenant').filter(user_id=request.user.pk, tenant__is_active=True)}
+    wanted = request.headers.get('X-Space') or request.GET.get('space') or ''
+    if wanted:
+        return mine.get(wanted) if wanted in kinds else None
+    return next((mine[k] for k in kinds if k in mine), None)
+
+
 def _bearer(request) -> str:
     header = authentication.get_authorization_header(request).decode('latin-1')
     return header[7:].strip() if header.startswith('Bearer ') else ''
@@ -83,9 +92,9 @@ class HasTenant(permissions.BasePermission):
             user = request.user
             if not user or not user.is_authenticated or isinstance(user, Principal):
                 return False
-            m = Membership.objects.select_related('tenant').filter(user_id=user.pk, tenant__is_active=True).first()
+            m = membership(request, getattr(view, 'tenant_kinds', self.default_kinds))
             if m is None:
-                self.message = 'Create or join an organisation first.'
+                self.message = 'Open a space for this first.'
                 return False
             tenant, role = m.tenant, m.role
         request.tenant, request.role = tenant, role

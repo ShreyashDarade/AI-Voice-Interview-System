@@ -7,15 +7,16 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from django.conf import settings
 from pydantic import ValidationError
 
+from accounts import usage_services
 from accounts.encryption import UnreadableSecret, decrypt
 
 from . import LLMUnavailable
-from .providers import PROVIDERS
+from .providers import KEY_REFUSED, PROVIDERS
 
 logger = logging.getLogger(__name__)
 PURPOSES = {'voice': 'voice', 'scoring': 'text', 'drafting': 'text'}       # purpose -> kind of model
@@ -34,7 +35,7 @@ _SMALL = re.compile(r'mini|nano|lite|flash|haiku|small|luna')          # a stand
 class VoiceChoice:
     provider: str
     model: str
-    api_key: str
+    api_key: str = field(repr=False)              # must not show up when this object is logged
 
 
 
@@ -50,8 +51,14 @@ def _shape_errors(exc: BaseException | None) -> list:
 class ModelFactory:
     def __init__(self, tenant):
         from accounts.models import AiChoice, AiKey
-        self._keys = {k.provider: k for k in AiKey.objects.filter(tenant=tenant)}
+        self.tenant_id = tenant.pk
+        # a key the provider refused is left out until its owner checks it again
+        self._keys = {k.provider: k for k in AiKey.objects.filter(tenant=tenant, rejected_at=None)}
         self._choice = AiChoice.objects.filter(tenant=tenant).first() or AiChoice(tenant=tenant)
+
+    @property
+    def daily_minutes(self) -> int | None:
+        return self._choice.daily_interview_minutes
 
     # -- what is available ----------------------------------------------------------
     def available(self, kind: str) -> list[dict]:
@@ -88,7 +95,7 @@ class ModelFactory:
         if row is None:
             raise LLMUnavailable(f'no {PROVIDERS[provider].label} key is saved')
         try:
-            return decrypt(row.key_encrypted)
+            return decrypt(row.key_encrypted, self.tenant_id, f'ai:{provider}')
         except UnreadableSecret as exc:
             raise LLMUnavailable(str(exc)) from exc
 
@@ -136,9 +143,11 @@ class ModelFactory:
         from pydantic_ai.models.fallback import FallbackModel
         from pydantic_ai.settings import ModelSettings
         built = [self._build(m) for m in chain]
+        owner = {m.partition(':')[2]: m.partition(':')[0] for m in chain}
 
         def try_next(exc: Exception) -> bool:
             if again := isinstance(exc, ModelAPIError):
+                self._note_refusal(exc, owner)
                 logger.warning('%s: %s failed (%s), trying the next model', purpose, exc.model_name, getattr(exc, 'status_code', None) or type(exc).__name__)
             return again
         agent = Agent(FallbackModel(*built, fallback_on=try_next) if len(built) > 1 else built[0], output_type=NativeOutput(output_type),
@@ -147,9 +156,21 @@ class ModelFactory:
         if validator:
             agent.output_validator(validator)
         try:
-            return agent.run_sync(prompt, deps=deps)
+            result = agent.run_sync(prompt, deps=deps)
         except (AgentRunError, UserError, ExceptionGroup) as exc:      # a group when every model in the chain failed
             # provider errors can quote candidate text, so only their type leaves this function
             kinds = {type(e).__name__ for e in exc.exceptions} if isinstance(exc, ExceptionGroup) else {type(exc).__name__}
             logger.warning('%s failed: %s %s', purpose, ', '.join(sorted(kinds)), _shape_errors(exc))
+            for e in exc.exceptions if isinstance(exc, ExceptionGroup) else [exc]:
+                self._note_refusal(e, owner)
             raise LLMUnavailable(f"model call failed ({', '.join(sorted(kinds))})") from None
+        name = result.response.model_name or ''
+        provider = next((p for m, p in owner.items() if name.startswith(m)), chain[0].partition(':')[0])
+        usage_services.record(self.tenant_id, provider, purpose, input_tokens=result.usage.input_tokens, output_tokens=result.usage.output_tokens)
+        return result
+
+    def _note_refusal(self, exc: Exception, owner: dict[str, str]) -> None:
+        provider = owner.get(getattr(exc, 'model_name', ''))
+        if provider and (getattr(exc, 'status_code', None) == 401 or KEY_REFUSED.search(str(exc))):
+            logger.warning('%s no longer accepts the key', provider)
+            usage_services.key_refused(self.tenant_id, provider)

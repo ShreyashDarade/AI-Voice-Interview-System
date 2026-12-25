@@ -14,6 +14,8 @@ import structlog
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
+from api.log_redaction import Scrubbed, sentry_event
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / '.env')
 
@@ -26,8 +28,15 @@ def env_list(name: str, default: str = '') -> list[str]:
     return [v.strip() for v in os.getenv(name, default).split(',') if v.strip()]
 
 
+def env_secret(name: str) -> str:
+    """From the environment, or from the file named by ``<name>_FILE`` (Docker and Kubernetes secrets)."""
+    if path := os.getenv(f'{name}_FILE'):
+        return Path(path).read_text(encoding='utf-8').strip()
+    return os.getenv(name, '').strip()
+
+
 def env_required(name: str) -> str:
-    value = os.getenv(name, '').strip()
+    value = env_secret(name)
     if not value:
         raise ImproperlyConfigured(f'{name} must be set (see .env.example)')
     return value
@@ -113,6 +122,7 @@ if not DEBUG:
     # Probes and scrapers reach the container over plain HTTP; redirecting them marks healthy replicas as down.
     SECURE_REDIRECT_EXEMPT = [r'^api/health/', r'^metrics$']
     SESSION_COOKIE_SECURE = CSRF_COOKIE_SECURE = SECURE_SSL_REDIRECT
+    SECURE_HSTS_SECONDS = int(os.getenv('SECURE_HSTS_SECONDS', '31536000')) if SECURE_SSL_REDIRECT else 0
     SECURE_HSTS_SECONDS = 31536000 if SECURE_SSL_REDIRECT else 0
     SECURE_HSTS_INCLUDE_SUBDOMAINS = SECURE_HSTS_PRELOAD = SECURE_SSL_REDIRECT
 
@@ -193,6 +203,7 @@ DEFAULT_FROM_EMAIL = os.getenv('DEFAULT_FROM_EMAIL', EMAIL_HOST_USER or 'no-repl
 EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
 
 ACCOUNT_LOGIN_METHODS = {'email'}
+ACCOUNT_REAUTHENTICATION_TIMEOUT = 15 * 60               # changing keys or access after this asks for the password again
 ACCOUNT_SIGNUP_FIELDS = ['email*', 'password1*']
 ACCOUNT_EMAIL_VERIFICATION = 'mandatory' if EMAIL_ENABLED else 'none'
 ACCOUNT_EMAIL_NOTIFICATIONS = EMAIL_ENABLED
@@ -234,8 +245,13 @@ SPECTACULAR_SETTINGS = {'TITLE': 'AI interview API', 'VERSION': APP_VERSION, 'SE
 VOICE_CONNECT_TIMEOUT_S = float(os.getenv('VOICE_CONNECT_TIMEOUT_S', '15'))
 VOICE_MAX_RETRIES = int(os.getenv('VOICE_MAX_RETRIES', '4'))
 LLM_TIMEOUT_S = float(os.getenv('LLM_TIMEOUT_S', '60'))
-#: Encrypts keys that organisations store. Changing it makes them enter their keys again.
-STORED_SECRETS_KEY = os.getenv('STORED_SECRETS_KEY') or SECRET_KEY
+#: Master key for what customers store (accounts/encryption.py). Of its own, so that a leaked SECRET_KEY does not open their keys.
+STORED_SECRETS_KEY = env_secret('STORED_SECRETS_KEY')
+STORED_SECRETS_PREVIOUS = [v for v in env_secret('STORED_SECRETS_PREVIOUS').split(',') if v]
+if not DEBUG and (len(STORED_SECRETS_KEY) < 32 or STORED_SECRETS_KEY == SECRET_KEY):
+    raise ImproperlyConfigured('STORED_SECRETS_KEY must be set, at least 32 characters long and different from SECRET_KEY')
+if not STORED_SECRETS_KEY:                  # only on a developer's machine
+    STORED_SECRETS_KEY = SECRET_KEY
 MAX_CONCURRENT_INTERVIEWS = int(os.getenv('MAX_CONCURRENT_INTERVIEWS', '20'))     # sockets per process
 INTERVIEW_HARD_LIMIT_EXTRA_MINUTES = int(os.getenv('INTERVIEW_HARD_LIMIT_EXTRA_MINUTES', '5'))
 RECORDING_ENABLED = env_bool('RECORDING_ENABLED', True)
@@ -273,13 +289,16 @@ LOGGING = {
     'formatters': {'main': {
         '()': structlog.stdlib.ProcessorFormatter,
         'processors': [structlog.stdlib.ProcessorFormatter.remove_processors_meta]
-        + ([structlog.dev.ConsoleRenderer(colors=False)] if DEBUG
-           else [structlog.processors.format_exc_info, structlog.processors.JSONRenderer()]),
+        + ([Scrubbed(structlog.dev.ConsoleRenderer(colors=False))] if DEBUG
+           else [structlog.processors.format_exc_info, Scrubbed(structlog.processors.JSONRenderer())]),
         'foreign_pre_chain': _shared}},
     'handlers': {'console': {'class': 'logging.StreamHandler', 'formatter': 'main'}},
     'root': {'handlers': ['console'], 'level': LOG_LEVEL},
-    'loggers': {'httpx': {'level': 'WARNING'}, 'httpx2': {'level': 'WARNING'}, 'google_genai': {'level': 'WARNING'},
-                'procrastinate': {'level': 'WARNING'}},
+    # without its own console handler, which would print addresses past the filter above
+    'loggers': {'django': {'handlers': [], 'level': 'INFO', 'propagate': True},
+                'httpx': {'level': 'WARNING'}, 'httpx2': {'level': 'WARNING'}, 'google_genai': {'level': 'WARNING'},
+                'procrastinate': {'level': 'WARNING'}, 'websockets': {'level': 'WARNING'}, 'openai': {'level': 'WARNING'},
+                'httpcore': {'level': 'WARNING'}},
 }
 structlog.configure(
     processors=[structlog.stdlib.filter_by_level, *_shared, structlog.stdlib.PositionalArgumentsFormatter(),
@@ -289,7 +308,9 @@ structlog.configure(
 if os.getenv('SENTRY_DSN'):
     import sentry_sdk
     sentry_sdk.init(dsn=os.environ['SENTRY_DSN'], environment=ENVIRONMENT, release=APP_VERSION,
-                    traces_sample_rate=float(os.getenv('SENTRY_TRACES_SAMPLE_RATE', '0.05')), send_default_pii=False)
+                    traces_sample_rate=float(os.getenv('SENTRY_TRACES_SAMPLE_RATE', '0.05')), send_default_pii=False,
+                    # variables in a traceback can hold a customer's key or a candidate's words
+                    include_local_variables=False, max_request_body_size='never', before_send=sentry_event, before_send_transaction=sentry_event)
 
 LANGUAGE_CODE = 'en-us'
 TIME_ZONE = 'UTC'

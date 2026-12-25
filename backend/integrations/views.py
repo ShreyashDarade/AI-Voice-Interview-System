@@ -10,6 +10,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from accounts.recent_login import require_recent_login
 from accounts.models import Role
 from accounts.services import audit
 from api.throttling import PrincipalThrottle, WriteScopedThrottle
@@ -62,6 +63,7 @@ class ConnectionView(APIView):
         """Connect, or replace the credentials. They are checked with the vendor before they are stored."""
         if not isinstance(request.data, dict):
             raise serializers.ValidationError('Send a JSON object.')
+        require_recent_login(request)
         conn = connection_services.connect(request.tenant, provider, request.data)
         audit(request, 'ats.connected', conn, provider=provider)
         return Response(_provider_state(provider, conn, True))

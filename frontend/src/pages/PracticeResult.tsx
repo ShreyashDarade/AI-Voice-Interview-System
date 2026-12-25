@@ -8,7 +8,7 @@ import type { InterviewDetail, Recording, Report } from '../lib/types'
 import { btn, Button, Dialog, Failed, Loading, Note, Score, Tag, useAction, useTitle } from '../ui'
 import { PlayerBar, ScoreRows, Transcript, usePlayer } from './ReviewSheet'
 
-const url = (r: Recording) => `/api/recordings/${r.id}/`
+const url = (r: Recording) => `/api/recordings/${r.id}/?space=practice`
 const NONE: Recording[] = []
 /** Facts only the student knows are written as [what is missing]. */
 const gaps = (t: string) => t.split(/(\[[^\]]+\])/).map((x, i) => (i % 2 ? <mark key={i}>{x.slice(1, -1)}</mark> : x))

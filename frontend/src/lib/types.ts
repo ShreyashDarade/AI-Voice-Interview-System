@@ -1,3 +1,4 @@
+export type Space = 'company' | 'practice'
 export type Role = 'owner' | 'recruiter' | 'reviewer'
 export type InterviewStatus = 'pending' | 'in_progress' | 'completed' | 'terminated' | 'expired'
 export type Verdict = 'pending' | 'clear' | 'review' | 'fail'
@@ -5,7 +6,9 @@ export type Decision = 'advance' | 'hold' | 'decline'
 
 export interface Me {
   user: { email: string } | null
-  organisation: { id: string; name: string; role: Role; kind: 'company' | 'practice' } | null
+  organisation: { id: string; name: string; role: Role; kind: Space } | null
+  /** The same account can have a hiring team and a practice space. */
+  spaces: Record<Space, { name: string; role: Role } | null>
   features: { email: boolean }
   /** Purposes (voice, scoring, drafting) that no saved key can serve. Empty means interviews can run. */
   ai_missing: string[]
@@ -17,8 +20,9 @@ export interface Me {
 export interface AiModel { id: string; name: string; kind: 'voice' | 'text'; status: 'ready' | 'busy' | 'used_up' }
 export interface AiState {
   providers: { id: string; label: string; keys_url: string; voice: boolean }[]
-  keys: { provider: string; ends_with: string; checked_at: string; models: AiModel[] }[]
-  choices: Record<string, string>; missing: string[]
+  keys: { provider: string; ends_with: string; checked_at: string; rejected_at: string | null; last_used_at: string | null; models: AiModel[] }[]
+  choices: Record<string, string>; missing: string[]; daily_interview_minutes: number | null
+  usage: { provider: string; purpose: string; calls: number; input_tokens: number; output_tokens: number; minutes: number }[]
 }
 
 export interface Page<T> { count: number; next: string | null; previous: string | null; results: T[] }
@@ -40,7 +44,7 @@ export interface Job {
 
 export interface Invite {
   id: string; job: string; job_title: string; candidate_name: string; candidate_email: string; status: string
-  expired: boolean; expires_at: string; interview: string | null; emailed_at: string | null; opened_at: string | null
+  expired: boolean; expires_at: string; starts_at: string | null; late_minutes: number; timezone: string; interview: string | null; emailed_at: string | null; opened_at: string | null
   created_at: string; url?: string
 }
 

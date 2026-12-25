@@ -15,6 +15,8 @@ from dataclasses import asdict, dataclass
 import httpx
 
 logger = logging.getLogger(__name__)
+#: how providers say that the key itself is revoked, expired or reported as leaked (not that one model is out of reach)
+KEY_REFUSED = re.compile(r'API key (not valid|expired|not found)|API_KEY_INVALID|invalid_api_key|Incorrect API key|reported as leaked|invalid x-api-key', re.I)
 PROBE_TIMEOUT_S = 20
 PARALLEL = 10
 

@@ -8,6 +8,7 @@ import { ApiError } from './lib/api'
 import { followPointer } from './lib/ink'
 import './styles.css'
 import { btn, Loading, Toasts, useTitle } from './ui'
+import { ConfirmPassword } from './ui/ConfirmPassword'
 
 const client = new QueryClient({
   defaultOptions: { queries: { staleTime: 10_000, retry: (n, e) => !(e instanceof ApiError && e.status >= 400 && e.status < 500) && n < 2 } },
@@ -29,13 +30,16 @@ const Setup = lazy(() => import('./pages/Setup'))
 const Settings = lazy(() => import('./pages/Settings'))
 const authPages = () => import('./pages/Auth')
 const page = (name: keyof Awaited<ReturnType<typeof authPages>>) => lazy(() => authPages().then((m) => ({ default: m[name] })))
-const [Login, Signup, Forgot, Reset, Verify, Welcome, Join] = [page('Login'), page('Signup'), page('Forgot'), page('Reset'), page('Verify'), page('Welcome'), page('Join')]
+const [Login, Signup, Forgot, Reset, Verify, Join] = [page('Login'), page('Signup'), page('Forgot'), page('Reset'), page('Verify'), page('Join')]
+const Start = lazy(() => import('./pages/Start'))
+const Plans = lazy(() => import('./pages/Plans'))
 
 function Root() {
   return (
     <>
       <a className="skip" href="#main">Skip to content</a>
       <Suspense fallback={<div style={{ padding: 40 }}><Loading /></div>}><Outlet /></Suspense>
+      <ConfirmPassword />
       <ScrollRestoration />
     </>
   )
@@ -64,7 +68,7 @@ const router = createBrowserRouter([{
     { path: '/forgot-password', element: <Forgot /> },
     { path: '/reset-password/:key', element: <Reset /> },
     { path: '/verify-email/:key', element: <Verify /> },
-    { path: '/welcome', element: <Welcome /> },
+    { path: '/start', element: <Start /> },
     { path: '/join/:token', element: <Join /> },
     {
       path: '/app', element: <AppShell />, children: [
@@ -76,6 +80,7 @@ const router = createBrowserRouter([{
         { path: 'jobs/:id', element: <JobPage /> },
         { path: 'analytics', element: <Analytics /> },
         { path: 'setup', element: <Setup /> },
+        { path: 'plans', element: <Plans space="company" /> },
         { path: 'settings', element: <Settings /> },
       ],
     },
@@ -83,6 +88,7 @@ const router = createBrowserRouter([{
       path: '/practice', element: <PracticeShell />, children: [
         { index: true, element: <Practice /> },
         { path: 'key', element: <Setup practice /> },
+        { path: 'plans', element: <Plans space="practice" /> },
         { path: ':id', element: <PracticeResult /> },
       ],
     },

@@ -7,14 +7,17 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 
+from accounts import usage_services
 from core.models import Interview, Resume
 from llm.model_factory import ModelFactory
 from proctoring import services as proctor
 from proctoring import webhooks
 from proctoring.models import ProctorSession, Tenant
 
+from . import schedule_services as schedule
 from .models import Competency, Invite, Job, JobQuestion
 
 
@@ -58,8 +61,8 @@ def invite_url(token: str) -> str:
 
 @transaction.atomic
 def create_invite(job: Job, *, name: str, email: str, days: int, user=None, language: str = '', accommodations=(),
-                  external_ref: str = '', send_email: bool = True) -> tuple[Invite, str]:
-    """Returns (invite, link). The link is only available now; the database keeps a hash of its token."""
+                  external_ref: str = '', send_email: bool = True, starts_at=None, late_minutes: int = 15, timezone_name: str = '') -> tuple[Invite, str]:
+    """Returns (invite, link). With ``starts_at`` the interview can only be held then; otherwise any time within ``days``. The link is only available now; the database keeps a hash of its token."""
     if job.status != Job.Status.OPEN:
         raise HiringError('job_not_open', 'Open the job before inviting candidates.')
     if not job.competencies.exists():
@@ -68,7 +71,8 @@ def create_invite(job: Job, *, name: str, email: str, days: int, user=None, lang
     token = secrets.token_urlsafe(24)
     inv = Invite.objects.create(tenant=job.tenant, job=job, candidate_name=name, candidate_email=email, language=language,
                                 accommodations=sorted(set(accommodations)), external_ref=external_ref, created_by=user,
-                                token_hash=hash_token(token), expires_at=timezone.now() + timedelta(days=days))
+                                token_hash=hash_token(token), starts_at=starts_at, late_minutes=late_minutes, timezone=timezone_name,
+                                expires_at=schedule.closes(starts_at, late_minutes) if starts_at else timezone.now() + timedelta(days=days))
     if send_email:
         _email(inv, token)
     return inv, invite_url(token)
@@ -79,13 +83,34 @@ def renew_invite(inv: Invite, days: int, send_email: bool = True) -> str:
     """New link for the same invite; the previous link stops working."""
     if inv.interview_id:
         raise HiringError('already_started', 'This candidate has already started.')
+    if inv.starts_at and inv.expires_at < timezone.now():
+        raise HiringError('time_passed', 'The agreed time has passed. Choose a new time first.')
     token = secrets.token_urlsafe(24)
-    inv.token_hash, inv.expires_at = hash_token(token), timezone.now() + timedelta(days=days)
+    inv.token_hash = hash_token(token)
+    if not inv.starts_at:
+        inv.expires_at = timezone.now() + timedelta(days=days)
     inv.status = Invite.Status.CREATED
     inv.save()
     if send_email:
         _email(inv, token)
     return invite_url(token)
+
+
+@transaction.atomic
+def reschedule(inv: Invite, *, starts_at, late_minutes: int, timezone_name: str, days: int) -> Invite:
+    """Another time, or none (``starts_at`` empty). The candidate's link stays the same."""
+    inv = Invite.objects.select_for_update().get(pk=inv.pk)
+    if inv.interview_id:
+        raise HiringError('already_started', 'This candidate has already started.')
+    if inv.status == Invite.Status.REVOKED:
+        raise HiringError('invite_revoked', 'This invitation was withdrawn. Create a new one.')
+    inv.starts_at, inv.late_minutes, inv.timezone, inv.reminded_at = starts_at, late_minutes, timezone_name, None
+    inv.expires_at = schedule.closes(starts_at, late_minutes) if starts_at else timezone.now() + timedelta(days=days)
+    inv.save()
+    if settings.EMAIL_ENABLED and inv.emailed_at:
+        from .tasks import send_time_changed_email
+        send_time_changed_email.defer(invite_id=str(inv.id))
+    return inv
 
 
 def _email(inv: Invite, token: str) -> None:
@@ -102,7 +127,8 @@ def find_invite(token: str) -> Invite:
     if inv.status == Invite.Status.REVOKED:
         raise HiringError('invite_revoked', 'This invitation was withdrawn.', 410)
     if inv.interview_id is None and inv.expires_at < timezone.now():
-        raise HiringError('invite_expired', 'This link has expired. Ask the hiring team for a new one.', 410)
+        raise HiringError('invite_expired', 'The time for this interview has passed. Ask the hiring team for a new one.' if inv.starts_at
+                          else 'This link has expired. Ask the hiring team for a new one.', 410)
     return inv
 
 
@@ -116,12 +142,15 @@ def begin(token: str) -> tuple[Interview, ProctorSession]:
         if interview.status in Interview.ENDED:
             raise HiringError('interview_ended', 'This interview is finished.', 410)
         return interview, interview.proctor_session
+    if inv.starts_at and timezone.now() < schedule.door_opens(inv.starts_at):
+        raise HiringError('too_early', f'Your interview starts on {schedule.spoken(inv.starts_at, inv.timezone)}. You can come in {schedule.DOOR_MINUTES} minutes before.')
     job = inv.job
     if job.require_resume and inv.resume_id is None:
         raise HiringError('resume_required', 'Upload your resume first.', 412)
     interview, session = create_interview(
         tenant=inv.tenant, job=job, resume=inv.resume, name=inv.candidate_name, email=inv.candidate_email,
-        language=inv.language or job.language, accommodations=inv.accommodations, external_ref=inv.external_ref)
+        language=inv.language or job.language, accommodations=inv.accommodations, external_ref=inv.external_ref,
+        starts_at=inv.starts_at, start_by=inv.expires_at + timedelta(minutes=schedule.DOOR_MINUTES) if inv.starts_at else None)
     inv.interview = interview
     inv.save(update_fields=['interview'])
     return interview, session
@@ -130,7 +159,7 @@ def begin(token: str) -> tuple[Interview, ProctorSession]:
 @transaction.atomic
 def create_interview(*, tenant: Tenant, job: Job | None, resume: Resume | None, name: str, email: str, language: str,
                      level: str = '', minutes: int | None = None, policy: str | None = None, overrides: dict | None = None,
-                     accommodations=(), external_ref: str = '') -> tuple[Interview, ProctorSession]:
+                     accommodations=(), external_ref: str = '', starts_at=None, start_by=None) -> tuple[Interview, ProctorSession]:
     overrides = dict(overrides or {})
     if job is not None and job.require_screen_share:
         overrides.setdefault('require_screen_share', True)
@@ -139,9 +168,11 @@ def create_interview(*, tenant: Tenant, job: Job | None, resume: Resume | None, 
     if job is not None and job.require_id:
         overrides.setdefault('require_id', True)
     require_ai(tenant)
+    _keep_daily_limit(tenant, minutes or (job.duration_minutes if job else 30))
     voices = ModelFactory(tenant).voices()
     plan = {**(snapshot(job) if job else {}), **({'practice': True} if tenant.kind == Tenant.Kind.PRACTICE else {}), 'voice_model': f'{voices[0].provider}:{voices[0].model}',
-            'voice_providers': list(dict.fromkeys(v.provider for v in voices))}
+            'voice_providers': list(dict.fromkeys(v.provider for v in voices)),
+            **({'starts_at': starts_at.isoformat(), 'start_by': start_by.isoformat()} if starts_at else {})}
     interview = Interview.objects.create(
         tenant=tenant, job=job, resume=resume, candidate_name=name or (resume.candidate_name if resume else ''),
         candidate_email=email or (resume.email if resume else ''), language=language,
@@ -150,6 +181,17 @@ def create_interview(*, tenant: Tenant, job: Job | None, resume: Resume | None, 
     session = proctor.create_session(interview=interview, tenant=tenant, policy_name=policy or (job.policy_name if job else None),
                                      overrides=overrides, accommodations=accommodations, external_ref=external_ref)
     return interview, session
+
+
+def _keep_daily_limit(tenant: Tenant, minutes: int) -> None:
+    """The owner's cap on interview minutes a day. Interviews that are open now count with their full length."""
+    if ModelFactory(tenant).daily_minutes is None:
+        return
+    Tenant.objects.select_for_update().get(pk=tenant.pk)                # two candidates cannot both take the last minutes
+    running = Interview.objects.filter(tenant=tenant, status__in=[Interview.Status.PENDING, Interview.Status.IN_PROGRESS],
+                                       created_at__gte=timezone.now() - timedelta(hours=4)).aggregate(m=Sum('duration_minutes'))['m'] or 0
+    if usage_services.minutes_left(tenant.pk) - running < minutes:
+        raise HiringError('daily_limit', 'No more interviews can start today. Please try again tomorrow, or contact whoever invited you.', 429)
 
 
 def notify_scored(interview: Interview, status: str, overall: float | None) -> None:

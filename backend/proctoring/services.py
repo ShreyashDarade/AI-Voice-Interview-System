@@ -220,6 +220,18 @@ def side_camera_seen(session_id) -> bool:
     return bool(ProctorSession.objects.filter(pk=session_id).exclude(state__in=ProctorSession.TERMINAL).update(side_camera_at=timezone.now()))
 
 
+def _keep_to_time(s: ProctorSession) -> None:
+    """An interview with a fixed time starts then, by this server's clock, and not long after."""
+    plan = s.interview.plan or {}
+    if s.interview.status != Interview.Status.PENDING or not plan.get('starts_at'):
+        return
+    now = timezone.now()
+    if now < datetime.fromisoformat(plan['starts_at']):
+        raise ProctorError('too_early', 'The interview has not begun yet. It starts at the agreed time.')
+    if now > datetime.fromisoformat(plan['start_by']):
+        raise ProctorError('too_late', 'The time for this interview has passed. Ask the hiring team for a new one.', 410)
+
+
 @transaction.atomic
 def start_session(session_id, *, ip: str | None, user_agent: str = '') -> ProctorSession:
     s = _lock(session_id)
@@ -229,6 +241,7 @@ def start_session(session_id, *, ip: str | None, user_agent: str = '') -> Procto
         raise ProctorError('session_ended', 'Session already ended')
     if not s.consent_at:
         raise ProctorError('consent_required', 'Candidate consent is required before starting', 412)
+    _keep_to_time(s)
     policy = policy_for(s)
     if policy.require_identity_reference and s.reference_embedding is None:
         raise ProctorError('reference_required', 'This policy requires a reference photo', 412)

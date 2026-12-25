@@ -40,7 +40,7 @@ def connect(tenant, provider: str, credentials: dict) -> AtsConnection:
     with cls(values) as adapter:
         adapter.verify()
     conn, _ = AtsConnection.objects.update_or_create(tenant=tenant, provider=provider, defaults={
-        'credentials': encryption.encrypt(json.dumps(values)), 'status': AtsConnection.Status.CONNECTED, 'last_error': ''})
+        'credentials': encryption.encrypt(json.dumps(values), tenant.pk, f'ats:{provider}'), 'status': AtsConnection.Status.CONNECTED, 'last_error': ''})
     return conn
 
 
@@ -64,7 +64,7 @@ def credentials_of(conn: AtsConnection) -> dict:
     if conn.status == AtsConnection.Status.DISCONNECTED or not conn.credentials:
         raise AtsRejected(f'Connect {conn.get_provider_display()} first.', 'ats_not_connected', 409)
     try:
-        return json.loads(encryption.decrypt(conn.credentials))
+        return json.loads(encryption.decrypt(conn.credentials, conn.tenant_id, f'ats:{conn.provider}'))
     except encryption.UnreadableSecret as exc:
         raise AtsRejected(str(exc), 'ats_credentials_unreadable', 409) from exc
 

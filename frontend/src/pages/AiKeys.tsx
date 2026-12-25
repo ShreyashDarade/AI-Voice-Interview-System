@@ -1,8 +1,9 @@
 import { useQuery } from '@tanstack/react-query'
 import { AudioLines, ExternalLink, KeyRound, RefreshCw, Trash2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { api } from '../lib/api'
-import { plural } from '../lib/format'
+import { Link } from 'react-router'
+import { api, space } from '../lib/api'
+import { dateTime, plural } from '../lib/format'
 import type { AiState } from '../lib/types'
 import { Button, Failed, Input, Loading, Note, onSubmit, Select, Tag, useAction } from '../ui'
 
@@ -20,6 +21,7 @@ export function AiKeys() {
       <AddKey state={q.data} />
       {q.data.keys.map((k) => <SavedKey key={k.provider} state={q.data} provider={k.provider} />)}
       {q.data.keys.length > 0 && <Choices state={q.data} />}
+      {q.data.keys.length > 0 && <Usage state={q.data} />}
     </div>
   )
 }
@@ -45,7 +47,7 @@ function AddKey({ state }: { state: AiState }) {
         <Button type="submit" kind="ink" busy={busy}><KeyRound size={17} aria-hidden />Check key</Button>
       </div>
       {busy ? <p className="hint" role="status">Trying the key on each {p.label} model, so only the ones that work are listed. {seconds} s</p>
-        : <p className="hint"><a href={p.keys_url} target="_blank" rel="noreferrer">Get a key from {p.label} <ExternalLink size={14} aria-hidden style={{ display: 'inline' }} /></a>. It is stored encrypted, and its use is billed to your account.</p>}
+        : <p className="hint"><a href={p.keys_url} target="_blank" rel="noreferrer">Get a key from {p.label} <ExternalLink size={14} aria-hidden style={{ display: 'inline' }} /></a>. It is stored encrypted, never shown again, and billed to your own account. No key? <Link to={space() === 'practice' ? '/practice/plans' : '/app/plans'}>Plans with AI included are coming soon.</Link></p>}
       {error && !field('api_key') && <Note tone="bad">{error.message}</Note>}
     </form>
   )
@@ -76,9 +78,33 @@ function SavedKey({ state, provider }: { state: AiState; provider: string }) {
         </div>
       </div>
       {error && <Note tone="bad">{error.message}</Note>}
+      {k.rejected_at && <Note tone="bad">{label} has not accepted this key since {dateTime(k.rejected_at)}. It is not used any more. Enter a new one above, or check it again.</Note>}
       <p className="hint">{plural(k.models.length, 'model')} can be used with this key.</p>
       {k.models.some((m) => m.status === 'used_up') && <Note tone="warn">Some models have used up what this key allows for now. Free keys allow only a few requests a day: use a paid one for real interviews.</Note>}
       <ul className="models">{k.models.map((m) => <li key={m.kind + m.id} data-kind={m.kind}>{m.kind === 'voice' && <AudioLines size={14} aria-label="Voice" />}{m.id.slice(provider.length + 1)}{STATE[m.status] && <em>{STATE[m.status]}</em>}</li>)}</ul>
+    </section>
+  )
+}
+
+const WHAT: Record<string, string> = { voice: 'Talking to candidates', scoring: 'Scorecards and feedback', drafting: 'Drafts and resumes' }
+
+/** What the keys were used for, and a cap that protects their owner's bill. */
+function Usage({ state }: { state: AiState }) {
+  const { run, busy, error } = useAction(['ai'])
+  const name = (id: string) => state.providers.find((p) => p.id === id)?.label ?? id
+  const count = new Intl.NumberFormat()
+  return (
+    <section className="stack">
+      <h3>Use in the last 30 days</h3>
+      {state.usage.length === 0 ? <p className="muted">Your keys have not been used yet.</p> : (
+        <div className="scroll-x"><table className="table usage"><thead><tr><th>For</th><th>Times</th><th>Amount</th></tr></thead>
+          <tbody>{state.usage.map((u) => <tr key={u.provider + u.purpose}><td>{WHAT[u.purpose] ?? u.purpose}<br /><span className="muted">{name(u.provider)}</span></td><td className="num">{count.format(u.calls)}</td><td className="num">{u.purpose === 'voice' ? `${count.format(u.minutes)} min` : `${count.format(u.input_tokens + u.output_tokens)} tokens`}</td></tr>)}</tbody></table></div>
+      )}
+      <form key={state.daily_interview_minutes ?? 'none'} className="inline" onSubmit={onSubmit((d) => void run(() => api.patch('/api/organisation/ai/', { daily_interview_minutes: d.limit ? Number(d.limit) : null }), 'Limit saved'))}>
+        <Input label="Most interview minutes a day" name="limit" type="number" min={5} max={100000} defaultValue={state.daily_interview_minutes ?? ''} placeholder="No limit" hint="No new interview starts beyond this, so nobody can run up your bill." />
+        <Button type="submit" busy={busy}>Save limit</Button>
+      </form>
+      {error && <Note tone="bad">{error.message}</Note>}
     </section>
   )
 }

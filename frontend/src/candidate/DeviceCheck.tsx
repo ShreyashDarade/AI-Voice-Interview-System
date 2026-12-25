@@ -1,14 +1,16 @@
 import { Check, MonitorUp } from 'lucide-react'
 import QRCode from 'qrcode'
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { wait } from '../lib/format'
 import { Button, Note, Select, useAction } from '../ui'
+import { useUntil } from './Countdown'
 import { candidateApi, Connection, type Credentials } from './connection'
 import { cameraProblem, loudness, openCamera, Stills } from './media'
 
 export interface Devices { stream: MediaStream; ctx: AudioContext; screen: MediaStream | null }
 
 /** Tells people what to fix while they can still fix it, and lets the analysis learn how they normally sit. */
-export function DeviceCheck({ token, cred, needScreen, needPhone, onReady }: { token: string; cred: Credentials; needScreen: boolean; needPhone: boolean; onReady: (d: Devices) => void }) {
+export function DeviceCheck({ token, cred, needScreen, needPhone, startsAt, serverTime, receivedAt, onReady }: { token: string; cred: Credentials; needScreen: boolean; needPhone: boolean; startsAt: string | null; serverTime: string; receivedAt: number; onReady: (d: Devices) => void }) {
   const video = useRef<HTMLVideoElement>(null)
   const meter = useRef<HTMLDivElement>(null)
   const link = useRef<Connection | null>(null)
@@ -23,6 +25,7 @@ export function DeviceCheck({ token, cred, needScreen, needPhone, onReady }: { t
   const [screen, setScreen] = useState<MediaStream | null>(null)
   const [phone, setPhone] = useState(false)
   const start = useAction()
+  const early = useUntil(startsAt, serverTime, receivedAt)
 
   const open = useCallback(async () => {
     setProblem('')
@@ -141,9 +144,9 @@ export function DeviceCheck({ token, cred, needScreen, needPhone, onReady }: { t
       {advice && <Note tone="warn"><strong>This would make the interview go better:</strong><ul className="bullets">{advice.map((a) => <li key={a}>{a}</li>)}</ul></Note>}
       {start.error && <Note tone="bad">{start.error.message}</Note>}
       <div className="actions">
-        <Button kind="ink" size="l" busy={start.busy} disabled={!stream || !heard || (needScreen && !screen) || (needPhone && !phone)} onClick={() => void go(false)}>{advice ? 'Check again and start' : 'Start the interview'}</Button>
-        {advice && <Button size="l" kind="plain" disabled={start.busy} onClick={() => void go(true)}>Start anyway</Button>}
-        <p className="muted">The page switches to full screen and the interviewer speaks first.</p>
+        <Button kind="ink" size="l" busy={start.busy} disabled={!stream || !heard || (needScreen && !screen) || (needPhone && !phone) || early > 0} onClick={() => void go(false)}>{advice ? 'Check again and start' : 'Start the interview'}</Button>
+        {advice && <Button size="l" kind="plain" disabled={start.busy || early > 0} onClick={() => void go(true)}>Start anyway</Button>}
+        <p className="muted" role="status">{early > 0 ? `You are early. You can start in ${wait(early)}; keep this page open.` : 'The page switches to full screen and the interviewer speaks first.'}</p>
       </div>
     </>
   )

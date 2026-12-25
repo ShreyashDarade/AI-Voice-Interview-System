@@ -23,6 +23,7 @@ urlpatterns = [
     path('practice/<uuid:pk>/', p.PracticeRoundView.as_view()),
     path('candidate/<str:token>/', h.CandidateInviteView.as_view()),
     path('candidate/<str:token>/resume/', h.CandidateResumeView.as_view()),
+    path('candidate/<str:token>/calendar.ics', h.CandidateCalendarView.as_view()),
     path('candidate/<str:token>/begin/', h.CandidateBeginView.as_view()),
     path('candidate/<str:token>/feedback/', h.CandidateFeedbackView.as_view()),
     path('candidate/<str:token>/fairness/', h.CandidateFairnessView.as_view()),
