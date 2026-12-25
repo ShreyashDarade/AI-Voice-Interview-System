@@ -9,6 +9,12 @@ export class ApiError extends Error {
 const cookie = (name: string) =>
   document.cookie.split('; ').find((c) => c.startsWith(`${name}=`))?.slice(name.length + 1) ?? ''
 
+/** The token every change needs. A form can be sent before the page's first answer has brought it, for example by a password manager. */
+async function csrf(): Promise<string> {
+  if (!cookie('csrftoken')) await fetch('/api/me/', { credentials: 'same-origin' }).catch(() => undefined)
+  return cookie('csrftoken')
+}
+
 /** Which of the person's two spaces this page belongs to. The server checks that they have it. */
 export const space = (): Space => (location.pathname.startsWith('/practice') ? 'practice' : 'company')
 const elsewhere = () => !/^\/(app|practice)(\/|$)/.test(location.pathname)
@@ -27,6 +33,7 @@ export async function request<T>(method: string, path: string, body?: unknown, h
   // the browser would resolve these before sending; no page of ours writes them
   if (/(^|\/)\.{1,2}(\/|$)|\\|%2e|%2f|%5c/i.test(path.split('?')[0]!)) throw new ApiError('This link is not valid.', 404, 'invalid_link')
   const form = body instanceof FormData
+  const token = method === 'GET' ? '' : await csrf()
   let r: Response
   try {
     r = await fetch(path, {
@@ -36,7 +43,7 @@ export async function request<T>(method: string, path: string, body?: unknown, h
         Accept: 'application/json',
         ...(body !== undefined && !form ? { 'Content-Type': 'application/json' } : {}),
         ...(elsewhere() ? {} : { 'X-Space': space() }),
-        ...(method === 'GET' ? {} : { 'X-CSRFToken': cookie('csrftoken') }),
+        ...(token ? { 'X-CSRFToken': token } : {}),
         ...headers,
       },
       body: body === undefined ? undefined : form ? body : JSON.stringify(body),
@@ -68,7 +75,7 @@ const AUTH = '/_allauth/browser/v1'
 async function authStep(method: string, path: string, body?: unknown): Promise<'done' | 'verify_email'> {
   const r = await fetch(AUTH + path, {
     method, credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRFToken': cookie('csrftoken') },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRFToken': await csrf() },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   const data = await r.json().catch(() => null)
