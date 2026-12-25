@@ -24,6 +24,7 @@ export default function Candidates() {
         <div className="scroll-x"><table className="table"><thead><tr><th>Candidate</th><th>Latest score</th><th>Interviews</th><th>Latest job</th><th>Last seen</th></tr></thead>
           <tbody>{list.data.map((p) => <tr key={p.email}><td><Link className="go" to={`/app/candidates/profile?email=${encodeURIComponent(p.email)}`}>{p.name || p.email}</Link><br /><span className="muted">{p.email}</span></td><td><Score value={p.overall && Math.round(p.overall * 10) / 10} /></td><td className="num">{p.interviews}</td><td>{p.job}</td><td className="num">{dateTime(p.last)}</td></tr>)}</tbody></table></div>
       )}
+      {list.data?.length === 200 && <p className="hint">Only the 200 seen most recently are listed. Search by name or e-mail to find anyone else.</p>}
     </>
   )
 }

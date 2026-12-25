@@ -35,7 +35,8 @@ _FORCE_BOLD = 1 << 18                       # font descriptor flag "ForceBold"
 _BOLD_NAMES = ("bold", "black", "heavy", "semibold", "demi")
 _FILLING_MODES = (0, 2, 4, 6)               # text render modes that paint the glyph interior
 _STROKING_MODES = (1, 5)
-_BACKDROP_SCALE = 1.5                        # ~108 dpi is enough to see what lies behind a glyph
+_BACKDROP_SCALE = 1.5                        # ~108 dpi is enough to see what is on the page where a word should be
+_FLAT = 20                                   # of 255: a box that varies no more than this has nothing written in it
 _DARK_LEVEL = 0.85 * 255
 _CATALOG_RE = re.compile(rb"/Type\s{0,8}/Catalog(?![A-Za-z0-9])")
 _OBJECT_RE = re.compile(rb"(?<!\d)(\d{1,10})\s{1,8}(\d{1,5})\s{1,8}obj(?![A-Za-z])")
@@ -72,6 +73,7 @@ class Page:
     paths: int = 0
     ocr_text_layer: bool = False
     truncated: bool = False
+    shaded: bool = False                                            # has a shading, which paints like a path or a picture
 
 
 # --------------------------------------------------------------------------- document
@@ -316,33 +318,47 @@ def _near_white(color: int) -> bool:
 
 
 class _Backdrop:
-    """What the reader sees behind near-white text.  Rendered only when such text exists, so
-    gradients, patterns, images and drawing order are all taken into account."""
+    """What the reader sees where text should be.  The page is rendered once and only when needed, so gradients, patterns,
+    images and drawing order are all taken into account."""
 
     def __init__(self, page: Any):
         self._page = page
         self._image: Any = None
+        self._grey: Any = None
 
-    def is_dark(self, box: Box) -> bool:
+    def _crop(self, box: Box, inset: float = 0.0, grey: bool = False) -> Any:
         if self._image is None:
             width, height = self._page.get_size()
-            scale = min(_BACKDROP_SCALE, _MAX_RENDER_PX / max(width, height, 1.0))
-            bitmap = self._page.render(scale=scale, grayscale=True)
-            self._image, self._scale = bitmap.to_pil().copy(), scale
+            self._scale = min(_BACKDROP_SCALE, _MAX_RENDER_PX / max(width, height, 1.0))
+            bitmap = self._page.render(scale=self._scale)
+            self._image = bitmap.to_pil().convert("RGB")
             bitmap.close()
-        s, image = self._scale, self._image
-        x0, y0 = max(int(box[0] * s), 0), max(int(box[1] * s), 0)
-        x1, y1 = min(math.ceil(box[2] * s), image.width), min(math.ceil(box[3] * s), image.height)
-        if x1 <= x0 or y1 <= y0:
+        if grey and self._grey is None:
+            self._grey = self._image.convert("L")
+        image = self._grey if grey else self._image
+        s, dx, dy = self._scale, (box[2] - box[0]) * inset, (box[3] - box[1]) * inset
+        x0, y0 = max(int((box[0] + dx) * s), 0), max(int((box[1] + dy) * s), 0)
+        x1, y1 = min(math.ceil((box[2] - dx) * s), image.width), min(math.ceil((box[3] - dy) * s), image.height)
+        return image.crop((x0, y0, x1, y1)) if x1 > x0 and y1 > y0 else None
+
+    def is_dark(self, box: Box) -> bool:
+        crop = self._crop(box, grey=True)
+        if crop is None:
             return False
-        histogram = image.crop((x0, y0, x1, y1)).histogram()
         # the white glyph itself stays light: at least a quarter of the box must be darker
-        quarter, seen = (x1 - x0) * (y1 - y0) / 4, 0
-        for level, pixels in enumerate(histogram):
+        quarter, seen = crop.width * crop.height / 4, 0
+        for level, pixels in enumerate(crop.histogram()):
             seen += pixels
             if seen >= quarter:
                 return level < _DARK_LEVEL
         return False
+
+    def left_no_trace(self, box: Box) -> bool:
+        """True when the words are not there: painted over, or in the colour of what is behind them.  The colour that the
+        file gives the text is not asked: thin strokes come out far paler than it, and a pattern paints something else."""
+        # the edges of the box are left out: the rim of a covering shape or of the next line is not this word
+        crop = self._crop(box, inset=0.2)
+        return crop is not None and all(high - low <= _FLAT for low, high in crop.getextrema())
 
 
 def _hidden_reason(style: _Style, box: Box, page: Page, backdrop: _Backdrop) -> Optional[str]:
@@ -391,6 +407,38 @@ def _read_text(textpage: Any, view: _View, page: Page, backdrop: _Backdrop, dead
             page.hidden.append({"text": text, "reason": hidden_reason})
         hidden_parts.clear()
         hidden_reason = None
+
+    word: List[Tuple[str, _Style, float, float, Box, bool, float]] = []       # glyphs waiting until their word is whole
+    covered: List[_Run] = []                      # words that the rendered page does not show
+    # nothing can be painted over, or lie behind the text, on a page that holds nothing but text
+    painted = bool(page.paths or page.images or page.shaded)
+
+    def show(ch: str, style: _Style, start: float, end: float, box: Box, spaced: bool, baseline: float) -> None:
+        nonlocal run, visible_chars
+        flush_hidden()
+        if run is None or not run.accepts(style, start, baseline):
+            flush_run()
+            run = _Run(style, baseline)
+        run.add(ch, style, start, end, box, spaced)
+        visible_chars += 1
+
+    def flush_word() -> None:
+        if not word:
+            return
+        glyphs = list(word)
+        word.clear()
+        style = glyphs[0][1]
+        boxes = [g[4] for g in glyphs]
+        box = (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))
+        # punctuation and lone characters fill too little, or too much, of their box to be judged
+        if painted and sum(g[0].isalnum() for g in glyphs) >= 2 and backdrop.left_no_trace(box):
+            if not covered or not covered[-1].accepts(style, glyphs[0][2], glyphs[0][6]):
+                covered.append(_Run(style, glyphs[0][6]))
+            for ch, st, start, end, b, spaced, _ in glyphs:
+                covered[-1].add(ch, st, start, end, b, spaced)
+            return
+        for glyph in glyphs:
+            show(*glyph)
 
     for i in range(count):
         if not i % 2000:
@@ -446,9 +494,11 @@ def _read_text(textpage: Any, view: _View, page: Page, backdrop: _Backdrop, dead
             spaced = False
             continue
         if ch.isspace():
+            flush_word()
             spaced = True
             continue
         if reason:
+            flush_word()
             if hidden_reason != reason:
                 flush_hidden()
                 hidden_reason = reason
@@ -458,18 +508,20 @@ def _read_text(textpage: Any, view: _View, page: Page, backdrop: _Backdrop, dead
             spaced = False
             continue
 
-        flush_hidden()
-        if run is None or not run.accepts(style, start, baseline):
-            flush_run()
-            run = _Run(style, baseline)
-        run.add(ch, style, start, end, box, spaced)
-        visible_chars += 1
+        if word:
+            last = word[-1]
+            if (spaced or style.color != last[1].color or abs(baseline - last[6]) > 0.5 * max(style.size, 1.0)
+                    or abs(start - last[3]) > 0.15 * max(style.size, 1.0)):
+                flush_word()
+        word.append((ch, style, start, end, box, spaced, baseline))
         spaced = False
 
+    flush_word()
     flush_run()
     flush_hidden()
 
-    segments = [s for s in (r.segment() for r in invisible) if s is not None]
+    unseen = [(r.segment(), reason) for runs, reason in ((invisible, "invisible_text"), (covered, "covered_text")) for r in runs]
+    segments = [s for s, _ in unseen if s is not None]
     if not segments:
         return
     # A scan with a searchable text layer: invisible text over a page-sized picture and (almost) nothing else.
@@ -479,7 +531,7 @@ def _read_text(textpage: Any, view: _View, page: Page, backdrop: _Backdrop, dead
         page.segments.extend(segments)
         page.ocr_text_layer = True
     else:
-        page.hidden.extend({"text": s.text, "reason": "invisible_text"} for s in segments)
+        page.hidden.extend({"text": s.text, "reason": reason} for s, reason in unseen if s is not None)
 
 
 # --------------------------------------------------------------------------- graphics
@@ -539,6 +591,7 @@ def _read_graphics(page_raw: Any, view: _View, page: Page, deadline: Deadline) -
         if not seen % 1000:
             deadline.check("pdf-graphics")
         kind = raw.FPDFPageObj_GetType(obj)
+        page.shaded = page.shaded or kind == raw.FPDF_PAGEOBJ_SHADING
         if kind == raw.FPDF_PAGEOBJ_FORM and depth < _MAX_FORM_DEPTH:
             matrix = _compose(_matrix_of(obj), parent)
             children = min(raw.FPDFFormObj_CountObjects(obj), _MAX_OBJECTS_PER_PAGE)

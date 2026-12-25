@@ -94,7 +94,7 @@ function Group({ rounds }: { rounds: PracticeRound[] }) {
         <li key={r.id}>
           <Score value={r.overall && Math.round(r.overall * 10) / 10} />
           <span>{dateTime(r.at)}</span>
-          {r.state === 'finished' ? <Link className="go" to={`/practice/${r.interview}`}>{r.scoring === 'pending' ? 'Feedback is being written' : 'See your feedback'}</Link>
+          {r.state === 'finished' ? <Link className="go" to={`/practice/${r.interview}`}>{r.scoring === 'pending' ? 'Feedback is being written' : r.scoring === 'failed' ? 'Feedback could not be written. Try again' : 'See your feedback'}</Link>
             : <span className="actions"><Button size="s" busy={busy} onClick={() => open(r, false)}>{r.state === 'running' ? 'Continue' : 'Start'}</Button>
               {!r.interview && <AskButton size="icon" kind="plain" busy={busy} aria-label="Remove this round" title="Remove this round?" text="You have not started it yet, so only its questions are lost." yes="Remove" no="Keep it" onYes={() => run(async () => { await api.delete(`/api/practice/${r.id}/`) })}><Trash2 size={17} aria-hidden /></AskButton>}</span>}
         </li>))}

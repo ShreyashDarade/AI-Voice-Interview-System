@@ -214,10 +214,15 @@ class IdCheckView(CandidateView):
 
     def post(self, request, session_id):
         from .vision.id_document import check_id_document
+        s = ProctorSession.objects.select_related('interview').get(pk=session_id)
+        # refused before the pictures are read: nothing of a face is looked at without consent, or once the interview has begun
+        if not s.consent_at:
+            return Response({'error': 'consent_required', 'detail': 'Agree to the checks first.'}, status=409)
+        if s.started_at or s.is_terminal:
+            return Response({'error': 'too_late', 'detail': 'The ID check happens before the interview.'}, status=409)
         files = [request.FILES.get(n) for n in ('document', 'face')]
         if any(f is None or f.size > 4_000_000 for f in files):
             return Response({'error': 'two_pictures_required', 'detail': 'Send a picture of the document and one of your face.'}, status=400)
-        s = ProctorSession.objects.select_related('interview').get(pk=session_id)
         if not (settings.PROCTOR['ENABLE_IDENTITY'] and services.policy_for(s).require_id):
             return Response({'error': 'not_asked', 'detail': 'This interview does not ask for an identity document.'}, status=409)
         try:

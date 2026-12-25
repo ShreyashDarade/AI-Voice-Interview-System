@@ -90,25 +90,27 @@ def run_candidate_import(link_id: str) -> dict | None:
     def skip(person, reason):
         summary['skipped'] += 1
         if len(summary['skipped_people']) < NAMED_SKIPS:
-            summary['skipped_people'].append({'name': person.name, 'reason': reason})
+            summary['skipped_people'].append({'name': hiring.one_line(person.name) if person else 'Somebody', 'reason': reason})
 
     for person in people:
         with transaction.atomic():
             row = AtsJobLink.objects.select_for_update().get(pk=link.pk)      # two imports cannot invite the same person
             if erased_mark(link, person.application_id) in row.erased:
-                skip(person, 'was erased here on request; invite them by hand if they want that')
+                skip(None, 'was erased here on request; invite them by hand if they want that')
                 continue
             if AtsCandidateLink.objects.filter(job_link=link, external_application_id=person.application_id).exists():
                 summary['already_invited'] += 1
                 continue
             try:
                 validate_email(person.email)
+                if len(person.email) > 254:
+                    raise ValidationError('too long')
             except ValidationError:
                 skip(person, 'no usable e-mail address')
                 continue
             try:
                 invite, _ = hiring.create_invite(
-                    link.job, name=(person.name or person.email)[:255], email=person.email, days=link.invite_days,
+                    link.job, name=hiring.one_line(person.name) or person.email.split('@')[0][:80], email=person.email, days=link.invite_days,
                     user=link.imported_by, external_ref=f'{link.connection.provider}:{person.application_id}'[:128],
                     send_email=link.send_email)
             except hiring.HiringError as exc:

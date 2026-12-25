@@ -18,6 +18,9 @@ import { PlayerBar, ScoreRows, Transcript, usePlayer } from './ReviewSheet'
 const CodeEditor = lazy(() => import('../ui/CodeEditor'))
 const recordingUrl = (r: Recording) => `/api/recordings/${r.id}/`
 const NONE: Recording[] = []
+const ENDED = ['completed', 'terminated', 'expired']
+/** The interview is over and has something to score, but the score is not there yet. */
+const scoreComing = (i: InterviewDetail) => i.scorecard?.status === 'pending' || (!i.scorecard && ENDED.includes(i.status) && Boolean(i.plan.competencies?.length))
 /** Evidence taken from submitted code uses turn numbers from here (llm/transcript_scoring.py). */
 const CODE_TURN = 10_000
 
@@ -25,7 +28,7 @@ export default function InterviewPage() {
   const id = part(useParams().id ?? '')
   const q = useQuery({
     queryKey: ['interview', id], queryFn: () => api.get<InterviewDetail>(`/api/interviews/${id}/`),
-    refetchInterval: (s) => (s.state.data?.status === 'in_progress' ? 4000 : s.state.data?.scorecard?.status === 'pending' ? 3000 : false),
+    refetchInterval: (s) => (s.state.data?.status === 'in_progress' ? 4000 : s.state.data && scoreComing(s.state.data) ? 3000 : false),
   })
   useTitle(q.data?.candidate_name || 'Interview')
   const player = usePlayer(q.data?.recordings ?? NONE, recordingUrl)
@@ -115,7 +118,7 @@ function Sheet({ interview: i, writes, saved, onQuote, onLight }: { interview: I
   const [notes, setNotes] = useState('')
   const [decision, setDecision] = useState<Decision | null>(null)
   const [decided, setDecided] = useState(false)
-  const ended = ['completed', 'terminated', 'expired'].includes(i.status)
+  const ended = ENDED.includes(i.status)
   const onScore = useCallback((c: string, v: number | null) => setMine((m) => { const n = { ...m }; if (v === null) delete n[c]; else n[c] = v; return n }), [])
   const rescore = () => void run(() => api.post(`/api/interviews/${i.id}/rescore/`), 'Scoring started')
 
@@ -127,8 +130,8 @@ function Sheet({ interview: i, writes, saved, onQuote, onLight }: { interview: I
     <section className="sheet stack" aria-labelledby="sheet">
       <div className="row between"><h2 id="sheet">Scorecard</h2>{card?.status === 'ready' && <Tag tone="pencil">Drafted by AI</Tag>}</div>
       {!ended ? <p className="muted">The scorecard is drafted when the interview has ended.</p>
-        : !card ? <p className="muted">This interview has no rubric, so nothing was scored.</p>
-          : card.status === 'pending' ? <Loading label="Reading the conversation" />
+        : scoreComing(i) ? <Loading label="The score is being written. It appears here by itself." />
+          : !card ? <p className="muted">This interview has no rubric, so nothing was scored.</p>
             : card.status === 'insufficient' ? <Note>The candidate said too little to score. Read the conversation and decide yourself.</Note>
               : card.status === 'failed' ? <Note tone="bad">The draft could not be made: {card.error} {writes && <Button size="s" busy={busy} onClick={rescore}>Try again</Button>}</Note>
                 : (

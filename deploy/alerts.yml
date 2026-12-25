@@ -1,10 +1,12 @@
 groups:
   - name: interviews
     rules:
+      # A removed replica drops out of DNS discovery and leaves no `up` series, so the ones that answer are counted.
+      # 2 is `deploy.replicas` of the api service: change both together.
       - alert: ApiReplicaDown
-        expr: up{job="api"} == 0
-        for: 1m
-        annotations: {summary: "An API replica is not answering"}
+        expr: (count(up{job="api"} == 1) or vector(0)) < 2
+        for: 2m
+        annotations: {summary: "Fewer than 2 API replicas are answering"}
       - alert: ServerErrors
         expr: sum(rate(http_request_seconds_count{status=~"5.."}[5m])) / sum(rate(http_request_seconds_count[5m])) > 0.02
         for: 5m
@@ -21,9 +23,9 @@ groups:
         for: 2m
         annotations: {summary: "Most connections to the voice model fail. Check quota, key and provider status."}
       - alert: SlowInterviewer
-        expr: histogram_quantile(0.95, sum by (le) (rate(voice_response_seconds_bucket[10m]))) > 3
+        expr: histogram_quantile(0.95, sum by (le) (rate(voice_response_seconds_bucket[10m]))) > 2
         for: 10m
-        annotations: {summary: "Candidates wait more than 3 seconds for a reply"}
+        annotations: {summary: "Candidates wait more than 2 seconds for a reply (the target, p95)"}
       - alert: DatabaseDown
         expr: min(database_up) == 0
         for: 1m
@@ -35,6 +37,27 @@ groups:
       - alert: ScoringFailed
         expr: max(scorecards_last_hour{status="failed"}) > 0
         annotations: {summary: "A scorecard could not be made after all retries. Check the AI key of that organisation."}
+      # Target: a scorecard within 5 minutes of the end.
+      - alert: ScorecardLate
+        expr: max(scorecard_oldest_pending_seconds) > 300
+        for: 1m
+        annotations: {summary: "A scorecard has been waiting for more than 5 minutes"}
       - alert: JobsGivingUp
         expr: sum(max by (task) (jobs_failed_last_hour)) > 5
         annotations: {summary: "Several background jobs gave up in the last hour"}
+  # Target: 99.9% a month, so 0.1% of requests may fail. Only requests that reached a replica are counted (health probes
+  # left out): an outage in front of the replicas needs a check from outside.
+  - name: availability
+    rules:
+      - record: api:errors:ratio_1h
+        expr: sum(rate(http_request_seconds_count{status=~"5..",route!~"api/health/.*"}[1h])) / sum(rate(http_request_seconds_count{route!~"api/health/.*"}[1h]))
+      - record: api:errors:ratio_30d
+        expr: sum(rate(http_request_seconds_count{status=~"5..",route!~"api/health/.*"}[30d])) / sum(rate(http_request_seconds_count{route!~"api/health/.*"}[30d]))
+      - alert: ErrorBudgetBurning
+        expr: api:errors:ratio_1h > 14.4 * 0.001
+        for: 5m
+        annotations: {summary: "At this error rate the month's 0.1% is gone in about two days"}
+      - alert: AvailabilityBelowTarget
+        expr: api:errors:ratio_30d > 0.001
+        for: 1h
+        annotations: {summary: "More than 0.1% of API requests failed over 30 days"}

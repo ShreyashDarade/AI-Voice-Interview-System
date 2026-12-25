@@ -5,7 +5,7 @@
     python deploy/publish.py --local         a rehearsal without the tunnel, on http://localhost:8080
 
     visitor -> Cloudflare (HTTPS) -> cloudflared -> Caddy (127.0.0.1:8080) -> two API processes -> PostgreSQL
-                                                                              one worker, one database dump an hour
+                                                                three job workers, a database dump and a file copy an hour
 
 Needs backend/.env, `caddy` and `cloudflared` (on PATH, or in CADDY and CLOUDFLARED), and the Python environment of the backend.
 Nothing listens on the network: every port is on 127.0.0.1, and only the tunnel leads there.
@@ -142,10 +142,58 @@ def run(cmd: list, cwd: Path, env: dict | None = None) -> None:
         sys.exit(f'This step failed: {" ".join(map(str, cmd))}')
 
 
+def setting(name: str) -> str:
+    """As the server reads it: the environment first, then backend/.env."""
+    from dotenv import dotenv_values
+    return os.getenv(name) or dotenv_values(BACKEND / '.env').get(name) or ''
+
+
+def copy_media() -> None:
+    """
+    Recordings, stills and resumes, next to the dumps; only what is new is copied. A file deleted at the source is set
+    aside and removed after the same days as the dumps, so that an erased person does not live on in a backup.
+    """
+    if setting('S3_BUCKET'):
+        return                                   # the bucket needs its own versioning
+    media = BACKEND / (setting('MEDIA_ROOT') or 'media')         # an absolute MEDIA_ROOT replaces BACKEND
+    if not media.is_dir():
+        return say(f'warning: {media} is not there, so files are NOT backed up')
+    copy, gone = BACKUPS / 'media', BACKUPS / 'media-deleted'
+    failed = 0
+    for source in media.rglob('*'):
+        target = copy / source.relative_to(media)
+        try:
+            # a size that differs: the file was still being written last time
+            if not source.is_file() or target.is_file() and target.stat().st_size == source.stat().st_size:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            part = target.with_name(target.name + '.part')
+            shutil.copyfile(source, part)
+            part.replace(target)
+        except OSError:
+            failed += 1
+    for kept in list(copy.rglob('*')):
+        name = kept.relative_to(copy)
+        if kept.is_file() and kept.suffix != '.part' and not (media / name).is_file():
+            try:
+                (gone / name).parent.mkdir(parents=True, exist_ok=True)
+                kept.replace(gone / name)
+                os.utime(gone / name)            # the days start now
+            except OSError:
+                failed += 1
+    for old in list(gone.rglob('*')):
+        try:
+            if old.is_file() and time.time() - old.stat().st_mtime > KEEP_DAYS * 86400:
+                old.unlink()
+        except OSError:                          # held open by another program: next hour. It must not end the site.
+            failed += 1
+    if failed:
+        say(f'warning: {failed} files could not be backed up')
+
+
 def dump(env: dict) -> None:
     """An hourly dump, kept for 7 days (RPO 1 h). Copy the folder to another computer as well."""
-    from dotenv import dotenv_values
-    url = os.getenv('DATABASE_URL') or dotenv_values(BACKEND / '.env').get('DATABASE_URL')
+    url = setting('DATABASE_URL')
     pg = Path(os.getenv('PG_BIN', '')) / 'pg_dump' if os.getenv('PG_BIN') else shutil.which('pg_dump')
     if not pg:
         say('warning: no pg_dump found (set PG_BIN), so the database is NOT backed up')
@@ -206,10 +254,13 @@ def main() -> None:
     run([py, 'manage.py', 'liquibase', 'update'], BACKEND, env)
     # -v 0: Daphne's own log would contain candidates' links
     apis = [Service(f'api-{p}', [py, '-m', 'daphne', '-v', '0', '-b', '127.0.0.1', '-p', p, 'config.asgi:application'], BACKEND, env) for p in API]
-    worker = Service('worker', [py, 'manage.py', 'procrastinate', 'worker', '--concurrency', '8'], BACKEND, env)
+    # Slow webhook receivers and slow models each have a worker they cannot take from the 10 s sweep. Every queue named in
+    # the code must be listed. Finished jobs are deleted: their arguments carry invitation links (encrypted).
+    workers = [Service(name, [py, 'manage.py', 'procrastinate', 'worker', '--queues', queues, '--concurrency', n, '--delete-jobs', 'successful'], BACKEND, env)
+               for name, queues, n in (('worker', 'default,ai,maintenance', 8), ('worker-webhooks', 'webhooks', 4), ('worker-realtime', 'realtime', 2))]
     web = Service('caddy', [caddy, 'run', '--config', ROOT / 'deploy/Caddyfile', '--adapter', 'caddyfile'], ROOT, {
         **clean, 'WEB_PORT': str(PORT), 'WEB_ROOT': str(WEB / 'dist'), 'LOG_DIR': str(LOGS), 'API_1': f'127.0.0.1:{API[0]}', 'API_2': f'127.0.0.1:{API[-1]}'})
-    services = [*apis, worker, web]
+    services = [*apis, *workers, web]
     try:
         for s in services:
             s.start()
@@ -230,6 +281,7 @@ def main() -> None:
             if time.monotonic() >= next_dump:
                 next_dump = time.monotonic() + DUMP_EVERY_S
                 dump(clean)
+                copy_media()
             if time.monotonic() >= next_look:
                 next_look = time.monotonic() + 300
                 if not answers(f'{url}/api/health/ready/', 15):
@@ -238,7 +290,7 @@ def main() -> None:
     except KeyboardInterrupt:
         say('stopping')
     finally:
-        for s in [tunnel, web, *apis, worker]:
+        for s in [tunnel, web, *apis, *workers]:
             s.stop()
         (HOME / 'state.json').unlink(missing_ok=True)
 

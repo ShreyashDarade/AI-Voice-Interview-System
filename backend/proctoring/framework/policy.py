@@ -71,7 +71,7 @@ BASE_RULES: dict[str, Rule] = {
     # ---- identity ---------------------------------------------------------
     'identity_changed':    _r(C.IDENTITY, S.CRITICAL, 60, cooldown_s=60, min_confidence=0.7,
                               strike=True, action=A.FLAG, hint=_H_PRESENCE),
-    'identity_mismatch':   _r(C.IDENTITY, S.CRITICAL, 45, cooldown_s=120, min_confidence=0.7,
+    'identity_mismatch':   _r(C.IDENTITY, S.CRITICAL, 45, cooldown_s=1800, min_confidence=0.7,
                               strike=True, action=A.FLAG, hint=_H_PRESENCE),
     # ---- tampering --------------------------------------------------------
     'frozen_feed':         _r(C.TAMPERING, S.HIGH, 25, cooldown_s=30, strike=True, hint=_H_FEED),
@@ -369,7 +369,10 @@ def check_overrides(overrides: Mapping[str, Any]) -> None:
                 for key, value in conf.items():
                     if not isinstance(value, bool):
                         _number(f'detector_config.{str(d)[:40]}.{str(key)[:40]}', value, 0, 120)
-        elif name != 'accommodations':
+        elif name == 'accommodations':
+            # they switch checks off, so they come in their own field, where they are validated, stored and shown in the report
+            raise ValueError('accommodations are not a policy override; send them as `accommodations`')
+        else:
             raise ValueError(f'Unknown override {str(name)[:60]!r}')
 
 

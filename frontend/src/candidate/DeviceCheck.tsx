@@ -10,7 +10,7 @@ import { cameraProblem, loudness, openCamera, Stills } from './media'
 export interface Devices { stream: MediaStream; ctx: AudioContext; screen: MediaStream | null }
 
 /** Tells people what to fix while they can still fix it, and lets the analysis learn how they normally sit. */
-export function DeviceCheck({ token, cred, needScreen, needPhone, startsAt, serverTime, receivedAt, onReady }: { token: string; cred: Credentials; needScreen: boolean; needPhone: boolean; startsAt: string | null; serverTime: string; receivedAt: number; onReady: (d: Devices) => void }) {
+export function DeviceCheck({ token, cred, resuming, needScreen, needPhone, startsAt, serverTime, receivedAt, onReady }: { token: string; cred: Credentials; resuming: boolean; needScreen: boolean; needPhone: boolean; startsAt: string | null; serverTime: string; receivedAt: number; onReady: (d: Devices) => void }) {
   const video = useRef<HTMLVideoElement>(null)
   const meter = useRef<HTMLDivElement>(null)
   const link = useRef<Connection | null>(null)
@@ -24,6 +24,7 @@ export function DeviceCheck({ token, cred, needScreen, needPhone, startsAt, serv
   const [advice, setAdvice] = useState<string[] | null>(null)
   const [screen, setScreen] = useState<MediaStream | null>(null)
   const [phone, setPhone] = useState(false)
+  const [full, setFull] = useState(false)
   const start = useAction()
   const early = useUntil(startsAt, serverTime, receivedAt)
 
@@ -46,10 +47,13 @@ export function DeviceCheck({ token, cred, needScreen, needPhone, startsAt, serv
     if (video.current) video.current.srcObject = stream
     const c = new Connection(cred, stream, {
       message: (m) => { if (m.type === 'status') setFaces(m.faces) },
-      connection: () => undefined, ended: () => undefined,
+      connection: (s) => setFull(s === 'full'),
+      ended: (how) => setProblem(how === 'replaced' ? 'This page was opened somewhere else. Continue there, or reload this page.' : 'The connection to the camera check was lost. Reload this page.'),
     }, () => candidateApi.begin(token))
     link.current = c
-    c.openCheck()
+    // An interview that is going on is only taken up again in the interview itself. The software knows this face already, and rules such as
+    // "share your screen" would count against somebody who is still setting up.
+    if (!resuming) c.openCheck()
 
     let ctx: AudioContext, a: AnalyserNode
     const hear = () => {
@@ -78,7 +82,7 @@ export function DeviceCheck({ token, cred, needScreen, needPhone, startsAt, serv
       void c.close()
       if (!kept.current) stream.getTracks().forEach((t) => t.stop())
     }
-  }, [stream, cred, token])
+  }, [stream, cred, token, resuming])
 
   const share = async () => {
     try {
@@ -132,11 +136,11 @@ export function DeviceCheck({ token, cred, needScreen, needPhone, startsAt, serv
       <div className="check-grid">
         <div className="mirror">
           <video ref={video} autoPlay muted playsInline aria-label="Your camera" />
-          <div className="face-guide" data-ok={faces === 1} aria-hidden />
+          <div className="face-guide" data-ok={resuming || faces === 1} aria-hidden />
         </div>
         <div className="stack">
           <ul className="ticks" aria-live="polite">
-            <Tick ok={faces === 1}>{faces === null ? 'Looking for your face' : faces === 0 ? 'We cannot see your face yet' : faces === 1 ? 'We can see you' : 'More than one person is in view'}</Tick>
+            {!resuming && <Tick ok={faces === 1}>{faces === null ? 'Looking for your face' : faces === 0 ? 'We cannot see your face yet' : faces === 1 ? 'We can see you' : 'More than one person is in view'}</Tick>}
             <Tick ok={heard}>{heard ? 'We can hear you' : 'Say a sentence so we can hear you'}</Tick>
             {needPhone && <Tick ok={phone}>{phone ? 'Your phone is connected' : 'Connect your phone'}</Tick>}
             {needScreen && <Tick ok={Boolean(screen)}>{screen ? 'Your screen is shared' : 'Share your entire screen'}</Tick>}
@@ -149,12 +153,13 @@ export function DeviceCheck({ token, cred, needScreen, needPhone, startsAt, serv
         </div>
       </div>
       {problem && <Note tone="bad">{problem} {!stream && <Button size="s" onClick={() => void open()}>Try again</Button>}</Note>}
+      {full && <Note tone="warn">All interview places are taken at the moment. You are waiting in line: this page goes on by itself, and nothing is lost.</Note>}
       {advice && <Note tone="warn"><strong>This would make the interview go better:</strong><ul className="bullets">{advice.map((a) => <li key={a}>{a}</li>)}</ul></Note>}
       {start.error && <Note tone="bad">{start.error.message}</Note>}
       <div className="actions">
-        <Button kind="ink" size="l" busy={start.busy} disabled={!stream || !heard || (needScreen && !screen) || (needPhone && !phone) || early > 0} onClick={() => void go(false)}>{advice ? 'Check again and start' : 'Start the interview'}</Button>
+        <Button kind="ink" size="l" busy={start.busy} disabled={!stream || !heard || full || (needScreen && !screen) || (needPhone && !phone) || early > 0} onClick={() => void go(false)}>{advice ? 'Check again and start' : 'Start the interview'}</Button>
         {advice && <Button size="l" kind="plain" disabled={start.busy || early > 0} onClick={() => void go(true)}>Start anyway</Button>}
-        <p className="muted" role="status">{early > 0 ? `You are early. You can start in ${wait(early)}; keep this page open.` : 'The page switches to full screen and the interviewer speaks first.'}</p>
+        <p className="muted" role="status">{early > 0 ? `You are early. You can start in ${wait(early)}; keep this page open.` : resuming ? 'Your interview waits a few minutes for you. Nothing you said is lost.' : 'The page switches to full screen and the interviewer speaks first.'}</p>
       </div>
     </>
   )

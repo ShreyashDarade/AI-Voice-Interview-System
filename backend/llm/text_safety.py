@@ -15,7 +15,7 @@ _INJECTION = re.compile(r'(ignore (all |any )?(previous|prior|above) (instructio
                         r'you are now|system prompt|\[/?INST\]|<\|im_(start|end)\|>|###\s*(system|instruction))', re.I)
 
 
-_TAG = re.compile(r'<\s*/?\s*data\b[^<>]{0,200}>?', re.I)
+_TAG = re.compile(r'<(?:\s*/)?\s*data\b[^<>]{0,200}>?', re.I)
 
 
 def redact(text: str) -> str:

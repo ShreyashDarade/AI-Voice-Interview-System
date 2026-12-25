@@ -33,7 +33,7 @@ export type Message =
 export type Ending = 'completed' | 'terminated' | 'replaced' | 'lost' | 'full' | 'expired' | 'voice'
 export interface Handlers {
   message: (m: Message) => void
-  connection: (state: 'open' | 'reconnecting') => void
+  connection: (state: 'open' | 'reconnecting' | 'full') => void
   ended: (how: Ending, message?: string) => void
   /** The sound is ready, or ready again after the sound device had failed. */
   sound?: (mic: AnalyserNode, speaker: AnalyserNode) => void
@@ -41,8 +41,9 @@ export interface Handlers {
 
 const TAG_AUDIO = 1, TAG_CAMERA = 2, TAG_SCREEN = 3
 const RETRY_FOR_MS = 80_000                  // the server keeps an interrupted interview open for 90 s
+const FULL = 4429, WAIT_FOR_PLACE_MS = 600_000      // no place free: the server gives the time back, so the page waits in line
 const NO_VOICE = 4002                         // the interviewer (the voice model) cannot be reached
-const FINAL: Record<number, Ending> = { 1000: 'completed', 4003: 'terminated', 4009: 'replaced', 4010: 'completed', 4429: 'full' }
+const FINAL: Record<number, Ending> = { 1000: 'completed', 4003: 'terminated', 4009: 'replaced', 4010: 'completed' }
 
 export class Connection {
   private ws: WebSocket | null = null
@@ -54,6 +55,7 @@ export class Connection {
   private firstDrop = 0
   private wait = 500
   private voiceFailed = false
+  private noPlace = false
   private leaving = false
   private screen: MediaStreamTrack | null = null
   private endMessage: string | undefined
@@ -176,7 +178,7 @@ export class Connection {
       if (path === this.cred.voice_ws_path ? m.type === 'voice' && m.status === 'connected' : m.type === 'ready') {
         this.firstDrop = 0
         this.wait = 500
-        this.voiceFailed = false
+        this.voiceFailed = this.noPlace = false
       }
       if (m.type === 'interrupted') this.speaker?.stop()
       if (m.type === 'terminated') this.endMessage = m.message
@@ -187,6 +189,7 @@ export class Connection {
       const final = FINAL[e.code]
       if (final) return this.end(final)
       this.voiceFailed = e.code === NO_VOICE
+      this.noPlace = e.code === FULL
       void this.reconnect(path)
     }
   }
@@ -194,9 +197,10 @@ export class Connection {
   private async reconnect(path: string) {
     this.speaker?.stop()
     this.firstDrop ||= Date.now()
-    this.on.connection('reconnecting')
+    this.on.connection(this.noPlace ? 'full' : 'reconnecting')
+    if (this.noPlace) this.wait = Math.max(this.wait, 3000)
     for (; !this.closed; ) {
-      if (Date.now() - this.firstDrop > RETRY_FOR_MS) return this.end(this.voiceFailed ? 'voice' : 'lost')
+      if (Date.now() - this.firstDrop > (this.noPlace ? WAIT_FOR_PLACE_MS : RETRY_FOR_MS)) return this.end(this.noPlace ? 'full' : this.voiceFailed ? 'voice' : 'lost')
       await new Promise((ok) => setTimeout(ok, this.wait))
       this.wait = Math.min(this.wait * 2, 6000)
       try {

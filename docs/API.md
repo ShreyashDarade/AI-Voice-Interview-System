@@ -22,7 +22,16 @@ as `provider:model`, or with `{provider}` to move everything to one provider. Un
    fixed time add `{starts_at, late_minutes, timezone}`; `POST /api/invites/<id>/reschedule/` changes it and keeps the link.
 4. Webhook `interview.scored` arrives; `GET /api/interviews/<id>/` has transcript, scorecard, recordings and decisions.
 
-`DELETE /api/interviews/<id>/erase/`, `DELETE /api/invites/<id>/` (never started) and `DELETE /api/candidates/profile/?email=` (one person, everywhere) erase for good.
+Send `Idempotency-Key: <your own unique text>` with `POST /api/invites/` and `POST /api/interviews/`. When no answer arrives, send the same request
+again with the same key: you get the first answer (header `Idempotent-Replayed: true`) and nobody is invited twice. Keys are kept for a day; the same
+key with a different request is answered with 422 `key_reused`.
+
+`PATCH /api/jobs/<id>/` may carry the `updated_at` you have read. When somebody else saved in between, the answer is 409 `changed_meanwhile`.
+
+An invite's `begun` is false until the interview really starts. Until then it can be renewed, moved and revoked, also after the candidate agreed.
+`email_status` is `queued`, `sent`, `failed`, or empty when no letter was asked for.
+
+`DELETE /api/interviews/<id>/erase/`, `DELETE /api/invites/<id>/` (never started), `DELETE /api/resumes/<id>/` (never used) and `DELETE /api/candidates/profile/?email=` (one person, everywhere) erase for good.
 Ending an interview (`POST /api/interviews/<id>/end/`) keeps the verdict that was reached until then; it never becomes `fail` because you ended it.
 
 `GET /api/interviews/` filters by `status`, `job`, `decision` (`none`, `advance`, `hold`, `decline`), `verdict`, `q`; `order=score`.
@@ -63,13 +72,13 @@ From the server: binary is 24 kHz PCM16 to play. JSON: `ready`, `status`, `voice
 |---|---|---|
 | 1000 | finished | stop |
 | 4001 | token invalid or expired | get new credentials |
-| 4002 | voice model unavailable | reconnect with backoff |
+| 4002 | voice model unavailable | reconnect with backoff; the interview waits half an hour and gets the time back |
 | 4003 | ended by policy or the hiring team | stop |
 | 4004, 4010 | unknown or already ended | stop |
 | 4009 | opened somewhere else | stop |
 | 4012 | not started yet | call `/start/` first |
-| 4429 | server full | try again later |
-| other | connection lost | reconnect within 90 s |
+| 4429 | server full | try again every few seconds; a started interview waits half an hour and gets the time back |
+| other | connection lost | reconnect within 90 s. Opening the candidate's link again gives three minutes more, at most a quarter of an hour in all |
 
 ## Read integrity results
 
@@ -91,7 +100,8 @@ resume. `POST /api/interviews/<id>/feedback-letter/` drafts a letter for the can
 
 ## Fairness and applicant tracking systems
 
-`GET /api/analytics/fairness/` gives selection rates and impact ratios per group; groups under 5 decided candidates are withheld.
+`GET /api/analytics/fairness/` gives selection rates and impact ratios per group; groups under 5 decided candidates are withheld. Only interviews
+held to the end count, and the figures change at most once a week.
 `/api/integrations/` connects Greenhouse, Lever and Ashby: `PUT` a connection, link jobs under `job-links/`, `preview/` and `import/` candidates,
 and `candidates/<id>/push/` the result.
 

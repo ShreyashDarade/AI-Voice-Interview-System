@@ -53,6 +53,41 @@ def _not_shown(el) -> bool:
         or el.get(_q(_TABLE, "display")) == "false"
 
 
+def _hidden_paragraph(el) -> bool:
+    """A text:hidden-paragraph field switches off the whole paragraph that holds it, wherever it stands in it.  It counts as active
+    unless the file says it is not; a condition that is plainly true wins over that."""
+    for mark in el.iter(_q(_TEXT, "hidden-paragraph")):
+        if next(mark.iterancestors(_q(_TEXT, "p"), _q(_TEXT, "h")), None) != el:
+            continue                                                     # belongs to a paragraph inside a frame in this one
+        condition = (mark.get(_q(_TEXT, "condition")) or "").rpartition(":")[2].strip().lower()
+        if mark.get(_q(_TEXT, "is-hidden")) != "false" or condition in ("true", "1", "1==1"):
+            return True
+    return False
+
+
+def _used_masters(sroot, croot, body) -> set:
+    """Names of the master pages that the text reaches: the others' headers are on no page."""
+    masters = {m.get(_q(_STYLE, "name")): m.get(_q(_STYLE, "next-style-name"))
+               for m in sroot.iter(_q(_STYLE, "master-page"))}
+    named = {st.get(_q(_STYLE, "name")): st.get(_q(_STYLE, "master-page-name"))
+             for root in (sroot, croot) for st in root.iter(_q(_STYLE, "style")) if st.get(_q(_STYLE, "master-page-name"))}
+
+    def master_of(el):
+        return named.get(el.get(_q(_TEXT, "style-name")) or el.get(_q(_TABLE, "style-name")))
+
+    used = {master_of(el) for el in body.iter()} - {None}
+    first = next(body.iter(_q(_TEXT, "p"), _q(_TEXT, "h"), _q(_TABLE, "table")), None)
+    if first is None or master_of(first) not in masters:               # the first page is then the standard one
+        used.add("Standard" if "Standard" in masters else next(iter(masters), None))
+    todo = list(used)
+    while todo:
+        following = masters.get(todo.pop())
+        if following and following not in used:
+            used.add(following)
+            todo.append(following)
+    return used
+
+
 class _Walker:
     def __init__(self, styles: Dict[str, Dict[str, Any]], b: Builder):
         self.styles = styles
@@ -104,6 +139,9 @@ class _Walker:
             put(child.tail or "", st)
 
     def paragraph(self, el, bullet: bool, source: str, depth: int) -> None:
+        if _hidden_paragraph(el):
+            self.b.hide("".join(el.itertext()), "hidden_run")
+            return
         st = self.style(el.get(_q(_TEXT, "style-name")), {})
         segs: List[Seg] = []
         frames: list = []
@@ -174,15 +212,18 @@ def extract_odt(data: bytes, limits: Limits, deadline: Deadline) -> ExtractedDoc
             raise ResumeParseError("ODT has no content.xml") from exc
         if sroot is not None:
             _load_styles(sroot, styles)
-            headers = list(sroot.iter(_q(_STYLE, "header")))[:4]
         _load_styles(croot, styles)
         deadline.check("odt-styles")
         walker = _Walker(styles, b)
-        for header in headers:
-            walker.blocks(header, False, "header")
         body = croot.find(f"{_q(_OFFICE, 'body')}/{_q(_OFFICE, 'text')}")
         if body is None:
             raise ResumeParseError("ODT is not a text document")
+        if sroot is not None:
+            used = _used_masters(sroot, croot, body)
+            headers = [h for m in sroot.iter(_q(_STYLE, "master-page")) if m.get(_q(_STYLE, "name")) in used
+                       for h in m.findall(_q(_STYLE, "header")) if h.get(_q(_STYLE, "display")) != "false"][:4]
+        for header in headers:
+            walker.blocks(header, False, "header")
         walker.blocks(body, False, "body")
         if any(n.startswith(("Basic/", "Scripts/")) for n in zf.namelist()):
             b.flag("embedded_macros", "medium", "The document carries macros (not run).")

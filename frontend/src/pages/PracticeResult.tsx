@@ -19,7 +19,7 @@ export default function PracticeResult() {
   const id = part(useParams().id ?? '')
   const q = useQuery({
     queryKey: ['interview', id], queryFn: () => api.get<InterviewDetail>(`/api/interviews/${id}/`),
-    refetchInterval: (s) => { const i = s.state.data, c = i?.scorecard; return i && (i.status === 'in_progress' || !c || c.status === 'pending' || (c.status === 'ready' && !c.coaching)) ? 3000 : false },
+    refetchInterval: (s) => { const i = s.state.data, c = i?.scorecard; return i && (i.status === 'in_progress' || (c ? c.status === 'pending' || (c.status === 'ready' && !c.coaching) : i.plan.competencies?.length)) ? 3000 : false },
   })
   useTitle('Your feedback')
   const player = usePlayer(q.data?.recordings ?? NONE, url)
@@ -28,12 +28,15 @@ export default function PracticeResult() {
   if (q.isPending) return <Loading />
   if (q.error) return <Failed error={q.error} back={<Link to="/practice" className="back"><ArrowLeft size={18} aria-hidden />Practise</Link>} />
   const i = q.data, card = i.scorecard, advice = card?.coaching
+  // nothing to score means nothing to wait for
+  const none = !card && i.status !== 'in_progress' && !i.plan.competencies?.length
   const hear = (seq: number) => { const t = i.turns.find((x) => x.seq === seq); setFocus(seq); if (t && player.ready) player.seek(t.offset_ms) }
   return (
     <div className="result">
       <Link to="/practice" className="back"><ArrowLeft size={18} aria-hidden />Practise</Link>
       <div className="stack-s"><h1>{i.job_title}</h1><p className="muted">{[dateTime(i.start_time ?? i.created_at), minutes(i.duration_seconds)].filter(Boolean).join(', ')}</p></div>
-      {!card || card.status === 'pending' ? <Loading label="Listening to your interview again. The feedback is ready in about a minute." />
+      {none ? <Note>There is no feedback for this round. Start a new one to practise again.</Note>
+        : !card || card.status === 'pending' ? <Loading label="Listening to your interview again. The feedback is ready in about a minute." />
         : card.status === 'insufficient' ? <Note>You said too little for feedback. Try again and answer in a few sentences.</Note>
           : card.status === 'failed' ? <Retry id={i.id} error={card.error} />
             : <div className="overall"><Score value={card.overall} large /><p>{card.summary}</p></div>}
@@ -41,7 +44,7 @@ export default function PracticeResult() {
       {card?.status === 'ready' && (
         <section className="stack" aria-labelledby="advice">
           <h2 id="advice">Your answers, and how to make them stronger</h2>
-          {!advice ? <Loading label="Writing advice for each answer" /> : advice.error ? <Retry id={i.id} error={advice.error} /> : (
+          {!advice ? <Loading label="Writing advice for each answer" /> : advice.error !== undefined ? <Retry id={i.id} error={advice.error} /> : (
             <>
               <ol className="advice">{advice.answers?.map((a, k) => (
                 <li key={k}>
@@ -64,8 +67,8 @@ export default function PracticeResult() {
 }
 
 function Retry({ id, error }: { id: string; error: string }) {
-  const { run, busy } = useAction(['interview'])
-  return <Note tone="bad">The feedback could not be written: {error} <Button size="s" busy={busy} onClick={() => void run(() => api.post(`/api/interviews/${id}/rescore/`), 'Trying again')}>Try again</Button></Note>
+  const again = useAction(['interview', 'practice'])
+  return <Note tone="bad">The feedback could not be written: {error} <Button size="s" busy={again.busy} onClick={() => void again.run(() => api.post(`/api/interviews/${id}/rescore/`), 'Trying again')}>Try again</Button>{again.error && <span className="error" style={{ display: 'block' }}>{again.error.message}</span>}</Note>
 }
 
 /** What a company's camera check would have noted. For a student it is a tip, not a judgement. */

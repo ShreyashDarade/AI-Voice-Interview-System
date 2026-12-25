@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import secrets
 from datetime import timedelta
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import F, Sum
+from django.db.models import F, Q, Sum
 from django.utils import timezone
 
 from accounts import usage_services
+from accounts.encryption import encrypt
 from core.models import Interview, Resume
 from llm.model_factory import ModelFactory
 from proctoring import services as proctor
@@ -18,11 +20,25 @@ from proctoring import webhooks
 from proctoring.models import ProctorSession, Tenant
 
 from . import schedule_services as schedule
-from .models import Competency, Invite, Job, JobQuestion
+from .models import Competency, Invite, Job, JobQuestion, LetterCount
 
 
 class HiringError(proctor.ProctorError):
     pass
+
+
+#: Names end up in letters from this platform's address, so they are one line and hold no web address.
+_ADDRESS = re.compile(r'://|\b[Ww][Ww][Ww]\.|[\w-]{3,}\.[A-Za-z]{2,}|[\w-]+\.[a-z]{2,}')          # "J.R.Smith" and "St.John" are names
+
+
+def has_address(name: str) -> bool:
+    return bool(_ADDRESS.search(name))
+
+
+def one_line(name: str) -> str:
+    """A person's name from another system; empty when it is something else."""
+    text = ' '.join((name or '').split())[:80]
+    return '' if has_address(text) else text
 
 
 def hash_token(token: str) -> str:
@@ -68,8 +84,6 @@ def create_invite(job: Job, *, name: str, email: str, days: int, user=None, lang
     if not job.competencies.exists():
         raise HiringError('no_rubric', 'Add at least one competency to the job first.')
     require_ai(job.tenant)
-    if send_email and settings.EMAIL_ENABLED and Invite.objects.filter(tenant=job.tenant, created_at__gte=timezone.now() - timedelta(days=1)).count() >= LETTERS_A_DAY:
-        raise HiringError('too_many_letters', f'At most {LETTERS_A_DAY} invitations are e-mailed a day. Go on tomorrow, or send the links yourself.', 429)
     token = secrets.token_urlsafe(24)
     inv = Invite.objects.create(tenant=job.tenant, job=job, candidate_name=name, candidate_email=email, language=language,
                                 accommodations=sorted(set(accommodations)), external_ref=external_ref, created_by=user,
@@ -85,8 +99,7 @@ def renew_invite(inv: Invite, days: int | None, send_email: bool = True) -> str:
     """New link for the same invite; the previous link stops working. Without ``days`` it ends when the old one would have."""
     Invite.objects.select_for_update().get(pk=inv.pk)
     inv.refresh_from_db()                          # the caller's copy may be older than the candidate's first click
-    if inv.interview_id:
-        raise HiringError('already_started', 'This candidate has already started.')
+    _take_back(inv)
     if inv.status == Invite.Status.REVOKED:
         raise HiringError('invite_revoked', 'This invitation was withdrawn. Create a new one.')
     if inv.starts_at and inv.expires_at < timezone.now():
@@ -98,7 +111,11 @@ def renew_invite(inv: Invite, days: int | None, send_email: bool = True) -> str:
     inv.status = Invite.Status.CREATED
     inv.save(update_fields=['token_hash', 'resume_uploads', 'expires_at', 'status'])
     if send_email:
-        _email(inv, token)
+        try:
+            _email(inv, token)
+        except HiringError:                        # enough letters: the link itself is still handed out, to be sent by hand
+            inv.email_status = ''
+            inv.save(update_fields=['email_status'])
     return invite_url(token)
 
 
@@ -106,26 +123,65 @@ def renew_invite(inv: Invite, days: int | None, send_email: bool = True) -> str:
 def reschedule(inv: Invite, *, starts_at, late_minutes: int, timezone_name: str, days: int) -> Invite:
     """Another time, or none (``starts_at`` empty). The candidate's link stays the same."""
     inv = Invite.objects.select_for_update().get(pk=inv.pk)
-    if inv.interview_id:
-        raise HiringError('already_started', 'This candidate has already started.')
+    _take_back(inv)
     if inv.status == Invite.Status.REVOKED:
         raise HiringError('invite_revoked', 'This invitation was withdrawn. Create a new one.')
     inv.starts_at, inv.late_minutes, inv.timezone, inv.reminded_at = starts_at, late_minutes, timezone_name, None
     inv.expires_at = schedule.closes(starts_at, late_minutes) if starts_at else timezone.now() + timedelta(days=days)
     inv.save()
     if settings.EMAIL_ENABLED and inv.emailed_at:
+        _count_letter(inv)
         from .tasks import send_time_changed_email
         send_time_changed_email.defer(invite_id=str(inv.id))
     return inv
 
 
+@transaction.atomic
+def revoke(inv: Invite) -> Invite:
+    inv = Invite.objects.select_for_update().get(pk=inv.pk)            # nobody begins in between
+    _take_back(inv)
+    inv.status = Invite.Status.REVOKED
+    inv.save(update_fields=['status'])
+    return inv
+
+
+def _take_back(inv: Invite) -> None:
+    """Somebody who agreed but never got past the camera check has no interview yet: it is thrown away, and the invitation is as it was before."""
+    if inv.interview_id is None:
+        return
+    interview = Interview.objects.select_related('proctor_session').get(pk=inv.interview_id)
+    session = ProctorSession.objects.select_for_update().get(interview=interview)
+    if session.started_at or interview.status != Interview.Status.PENDING:
+        raise HiringError('already_started', 'This candidate has already started.')
+    inv.interview, inv.status = None, Invite.Status.OPENED
+    inv.save(update_fields=['interview', 'status'])
+    proctor.delete_session_data(session)
+
+
 def _email(inv: Invite, token: str) -> None:
     if settings.EMAIL_ENABLED:
-        from .tasks import send_invite_email
-        send_invite_email.defer(invite_id=str(inv.id), url=invite_url(token))
+        _count_letter(inv)
+        inv.email_status = 'queued'
+        inv.save(update_fields=['email_status'])
+        from .tasks import SEALED, send_invite_email
+        # finished jobs stay in the queue's table for a while, so the link is not written there in the clear
+        send_invite_email.defer(invite_id=str(inv.id), sealed=encrypt(token, inv.tenant_id, SEALED))
 
 
-MAX_RESUME_UPLOADS, LETTERS_A_DAY = 6, 500
+def _count_letter(inv: Invite) -> None:
+    """Letters go out from this platform's address. They are counted for good: erasing invitations does not make room for more."""
+    now = timezone.now()
+    if inv.letter_at and now - inv.letter_at < timedelta(seconds=30) or inv.letters >= LETTERS_A_PERSON:
+        raise HiringError('too_many_letters', 'This person was just written to.' if inv.letters < LETTERS_A_PERSON
+                          else f'This person has already had {LETTERS_A_PERSON} letters about this interview. Send them the link yourself.', 429)
+    row, _ = LetterCount.objects.get_or_create(tenant=inv.tenant, day=now.date())
+    if not LetterCount.objects.filter(pk=row.pk, sent__lt=LETTERS_A_DAY).update(sent=F('sent') + 1):
+        raise HiringError('too_many_letters', f'At most {LETTERS_A_DAY} letters are sent a day. Go on tomorrow, or send the links yourself.', 429)
+    inv.letters, inv.letter_at = inv.letters + 1, now
+    inv.save(update_fields=['letters', 'letter_at'])
+
+
+MAX_RESUME_UPLOADS, LETTERS_A_DAY, LETTERS_A_PERSON = 6, 500, 10
 
 
 def count_resume_upload(inv: Invite) -> None:
@@ -180,7 +236,9 @@ def begin(token: str) -> tuple[Interview, ProctorSession]:
         if interview.status in Interview.ENDED:
             raise HiringError('interview_ended', 'This interview is finished.', 410)
         if interview.status == Interview.Status.PENDING and interview.created_at < timezone.now() - timedelta(hours=4):
-            _keep_daily_limit(inv.tenant, interview.duration_minutes)              # agreed on another day: its minutes count today
+            keep_daily_limit(inv.tenant, interview.duration_minutes, exclude=interview.pk)              # agreed on another day: its minutes count today
+        if interview.status == Interview.Status.IN_PROGRESS:
+            proctor.coming_back(interview.proctor_session.pk)
         return interview, interview.proctor_session
     if inv.starts_at and timezone.now() < schedule.door_opens(inv.starts_at):
         raise HiringError('too_early', f'Your interview starts on {schedule.spoken(inv.starts_at, inv.timezone)}. You can come in {schedule.DOOR_MINUTES} minutes before.')
@@ -213,7 +271,7 @@ def create_interview(*, tenant: Tenant, job: Job | None, resume: Resume, name: s
     if job is not None and job.require_id and settings.PROCTOR['ENABLE_IDENTITY']:
         overrides.setdefault('require_id', True)
     require_ai(tenant)
-    _keep_daily_limit(tenant, minutes or (job.duration_minutes if job else 30))
+    keep_daily_limit(tenant, minutes or (job.duration_minutes if job else 30))
     voices = ModelFactory(tenant).voices()
     plan = {**(snapshot(job) if job else {}), **({'practice': True} if tenant.kind == Tenant.Kind.PRACTICE else {}), 'voice_model': f'{voices[0].provider}:{voices[0].model}',
             'voice_providers': list(dict.fromkeys(v.provider for v in voices)),
@@ -228,13 +286,14 @@ def create_interview(*, tenant: Tenant, job: Job | None, resume: Resume, name: s
     return interview, session
 
 
-def _keep_daily_limit(tenant: Tenant, minutes: int) -> None:
+def keep_daily_limit(tenant: Tenant, minutes: int, exclude=None) -> None:
     """The owner's cap on interview minutes a day. Interviews that are open now count with their full length."""
     if ModelFactory(tenant).daily_minutes is None:
         return
     Tenant.objects.select_for_update().get(pk=tenant.pk)                # two candidates cannot both take the last minutes
-    running = Interview.objects.filter(tenant=tenant, status__in=[Interview.Status.PENDING, Interview.Status.IN_PROGRESS],
-                                       created_at__gte=timezone.now() - timedelta(hours=4)).aggregate(m=Sum('duration_minutes'))['m'] or 0
+    running = Interview.objects.filter(tenant=tenant).exclude(pk=exclude).filter(
+        Q(status=Interview.Status.IN_PROGRESS) | Q(status=Interview.Status.PENDING, created_at__gte=timezone.now() - timedelta(hours=4))
+    ).aggregate(m=Sum('duration_minutes'))['m'] or 0
     if usage_services.minutes_left(tenant.pk) - running < minutes:
         raise HiringError('daily_limit', 'No more interviews can start today. Please try again tomorrow, or contact whoever invited you.', 429)
 
@@ -292,10 +351,14 @@ def erase_person(tenant: Tenant, email: str) -> int:
     invites = list(Invite.objects.filter(tenant=tenant, candidate_email__iexact=email).select_related('resume'))
     for inv in invites:
         erase_invite(inv)
-    return len(interviews) + len(invites)
+    loose = [r for r in Resume.objects.filter(tenant=tenant, email__iexact=email) if not r.interviews.exists()]
+    for r in loose:                                # uploaded, and never used for an interview
+        drop_resume(r)
+    return len(interviews) + len(invites) + len(loose)
 
 
 def notify_scored(interview: Interview, status: str, overall: float | None) -> None:
-    webhooks.queue(interview.tenant, 'interview.scored', {'interview_id': str(interview.id), 'external_ref': interview.proctor_session.external_ref, 'status': status, 'overall': overall})
+    webhooks.queue(interview.tenant, 'interview.scored', {'interview_id': str(interview.id), 'external_ref': interview.proctor_session.external_ref, 'status': status, 'overall': overall},
+                   session=interview.proctor_session)              # erased together with the interview
     from integrations.result_push_services import queue_result_push
     queue_result_push(interview)

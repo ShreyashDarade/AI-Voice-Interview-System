@@ -58,6 +58,10 @@ class Pipeline:
     def detector(self, name: str):
         return next((d for d in self.detectors if d.name == name), None)
 
+    def set_reference(self, embedding) -> None:
+        if (ident := self.detector('identity')) is not None:
+            ident.set_reference(embedding)
+
     def _record(self, name: str, dt: float, failed: bool = False):
         s = self.stats.setdefault(name, {'calls': 0, 'ms_total': 0.0, 'ms_max': 0.0, 'errors': 0})
         s['calls'] += 1

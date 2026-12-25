@@ -1,13 +1,13 @@
 import '@fontsource-variable/funnel-display'
 import '@fontsource-variable/funnel-sans'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { lazy, StrictMode, Suspense, useEffect, useRef } from 'react'
+import { lazy, StrictMode, Suspense, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { createBrowserRouter, Navigate, Outlet, RouterProvider, ScrollRestoration, useLocation } from 'react-router'
+import { createBrowserRouter, Navigate, isRouteErrorResponse, Outlet, RouterProvider, ScrollRestoration, useLocation, useRouteError } from 'react-router'
 import { ApiError } from './lib/api'
 import { followPointer } from './lib/ink'
 import './styles.css'
-import { btn, Loading, Toasts, useTitle } from './ui'
+import { btn, Button, Loading, Toasts, useTitle } from './ui'
 import { ConfirmPassword } from './ui/ConfirmPassword'
 
 const client = new QueryClient({
@@ -71,9 +71,43 @@ function Missing() {
   )
 }
 
+/** A part of the app that could not be fetched: usually an old tab after a new version was put online. */
+const STALE = /dynamically imported module|Importing a module script failed|Unable to preload|not a valid JavaScript MIME type/i
+let reloading = false
+/** Reloads by itself, but not twice within five minutes, so that a lasting fault cannot make the page go round for ever. */
+function reloadOnce() {
+  if (reloading) return true
+  try {
+    if (Date.now() - Number(sessionStorage.getItem('reloaded-at')) < 300_000) return false
+    sessionStorage.setItem('reloaded-at', String(Date.now()))
+  } catch { return false }
+  reloading = true
+  location.reload()
+  return true
+}
+
+function Broken() {
+  const error = useRouteError()
+  const missing = isRouteErrorResponse(error) && error.status === 404
+  const [reload] = useState(() => error instanceof Error && STALE.test(error.message) && reloadOnce())
+  if (missing) return <Missing />
+  return reload ? <div style={{ padding: 40 }}><Loading /></div> : <Crashed />
+}
+
+function Crashed() {
+  useTitle('Something went wrong')
+  return (
+    <main id="main" style={{ padding: '18vh 24px', maxWidth: 620, margin: '0 auto' }} className="stack">
+      <h1>Something went wrong</h1>
+      <p className="muted">Reloading usually puts it right; if it does not, check your connection and try again in a few minutes.</p>
+      <div className="actions"><Button kind="ink" onClick={() => location.reload()}>Reload</Button></div>
+    </main>
+  )
+}
+
 const router = createBrowserRouter([{
   element: <Root />,
-  errorElement: <Missing />,
+  errorElement: <Broken />,
   children: [
     { path: '/', element: <Landing /> },
     { path: '/i/:token', element: <Candidate /> },

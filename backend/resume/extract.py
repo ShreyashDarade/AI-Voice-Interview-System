@@ -9,7 +9,7 @@ PDF
     (full-width bands + left/right columns) -> row merging (so
     ``Title ........ Dates`` stays one line) -> header/footer removal ->
     wrapped-line reflow and de-hyphenation.  Hidden text (white on white, render
-    mode 3, fully transparent, tiny fonts, off-page) is *removed* from the lines
+    mode 3, fully transparent, tiny fonts, off-page, painted over) is *removed* from the lines
     and reported separately.
 DOCX
     Direct, defensive XML walk (no DTD / entity resolution): body paragraphs,
@@ -20,6 +20,7 @@ TXT
 """
 from __future__ import annotations
 
+import colorsys
 import io
 import re
 import zipfile
@@ -702,13 +703,20 @@ _R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 _WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
 _PIC = "http://schemas.openxmlformats.org/drawingml/2006/picture"
+_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 
 
 def _q(ns: str, tag: str) -> str:
     return f"{{{ns}}}{tag}"
 
 
+# the tree needs many times the memory of the text, so size, tags and attributes are all limited before it is built.  A long
+# resume has some 20,000 tags and less than 1 MB of XML in a member
+MAX_XML_BYTES = 8 * 1024 * 1024
 MAX_XML_TAGS = 400_000
+MAX_XML_ATTRS = 400_000
+_ENCODING_RE = re.compile(rb"""\sencoding\s*=\s*["']([^"']*)["']""")
+_ATTR_RE = re.compile(rb"""=\s*["']""")
 
 
 def _xml_parser():
@@ -720,14 +728,36 @@ def _xml_parser():
     )
 
 
+def _plain_xml(blob: bytes) -> bytes:
+    """The member as UTF-8, so that the counts below see what the parser will see.  In other encodings (UTF-7, EBCDIC) a tag need
+    not contain the byte "<", and no word processor writes them."""
+    refused = MaliciousFile("Document XML is not in UTF-8 or UTF-16.")
+    wide = blob[:2] in (b"\xff\xfe", b"\xfe\xff")
+    try:
+        text = blob.decode("utf-16" if wide else "utf-8-sig").encode("utf-8")
+    except UnicodeError:
+        raise refused from None
+    if b"\x00" in text or not text.lstrip().startswith(b"<"):
+        raise refused
+    if text.startswith(b"<?xml") and text[5:6].isspace():
+        end = text.find(b"?>", 0, 300)
+        named = _ENCODING_RE.search(text, 0, max(end, 0))
+        allowed = (b"utf-16", b"utf-16le", b"utf-16be") if wide else (b"utf-8", b"us-ascii", b"ascii")
+        if end < 0 or named and named.group(1).lower() not in allowed:
+            raise refused
+    return text
+
+
 def _parse_xml(blob: bytes):
     from lxml import etree  # type: ignore
 
-    # the tree needs many times the memory of the text, so tags are counted before it is built; a long resume has some 20,000
-    if blob.count(b"<") > MAX_XML_TAGS:
+    if len(blob) > MAX_XML_BYTES:
+        raise MaliciousFile("A part of the document is far larger than in any resume.")
+    text = _plain_xml(blob)
+    if text.count(b"<") > MAX_XML_TAGS or sum(1 for _ in _ATTR_RE.finditer(text)) > MAX_XML_ATTRS:
         raise MaliciousFile("The document has far more elements than any resume.")
-    head = blob[:4096].lower()
-    if b"<!doctype" in head or b"<!entity" in head:
+    lower = text.lower()
+    if b"<!doctype" in lower or b"<!entity" in lower:
         raise MaliciousFile("Document XML contains a DTD / entity declaration (no word processor writes one).")
     try:
         return etree.fromstring(blob, _xml_parser())
@@ -771,6 +801,9 @@ class _DocxCtx:
         self.deadline = deadline
         self.styles: Dict[str, Dict[str, Any]] = {}
         self.default_size = 11.0
+        self.defaults: Dict[str, Any] = {}              # docDefaults: what every run starts from
+        self.default_style: Dict[str, str] = {}         # "paragraph"/"character" -> the style of text that names none
+        self.theme: Dict[str, str] = {}                 # theme colour name -> "rrggbb"
         self.hidden: List[Dict[str, Any]] = []
         self.links: List[Dict[str, Any]] = []
         self.has_photo = False
@@ -796,6 +829,23 @@ class _DocxCtx:
                 out[rid] = target.strip()[:2000]
         return out
 
+    def load_theme(self) -> None:
+        name = next((n for n in sorted(self.zf.namelist()) if re.match(r"word/theme/[^/]+\.xml$", n)), None)
+        if name is None:
+            return
+        try:
+            root = _parse_xml(safe_read_member(self.zf, name, self.limits))
+        except MaliciousFile:
+            raise
+        except ResumeParseError:
+            return
+        for scheme in root.iter(_q(_A, "clrScheme")):
+            for slot in scheme:
+                if isinstance(slot.tag, str) and len(slot):
+                    val = (slot[0].get("lastClr") or slot[0].get("val") or "").lower()
+                    if re.fullmatch(r"[0-9a-f]{6}", val):
+                        self.theme[slot.tag.rpartition("}")[2]] = val
+
     def load_styles(self) -> None:
         try:
             root = _parse_xml(safe_read_member(self.zf, "word/styles.xml", self.limits))
@@ -805,7 +855,9 @@ class _DocxCtx:
             raise
         except ResumeParseError:
             return
-        dd = root.find(f"{_q(_W, 'docDefaults')}/{_q(_W, 'rPrDefault')}/{_q(_W, 'rPr')}/{_q(_W, 'sz')}")
+        rpr_d = root.find(f"{_q(_W, 'docDefaults')}/{_q(_W, 'rPrDefault')}/{_q(_W, 'rPr')}")
+        self.defaults = _hiding(rpr_d, self.theme)
+        dd = rpr_d.find(_q(_W, "sz")) if rpr_d is not None else None
         if dd is not None and dd.get(_q(_W, "val")):
             try:
                 self.default_size = int(dd.get(_q(_W, "val"))) / 2
@@ -826,23 +878,47 @@ class _DocxCtx:
             numbered = (ppr_s is not None and ppr_s.find(_q(_W, "numPr")) is not None) or bool(
                 re.match(r"list\s+(?:bullet|number|paragraph|continue)", name.lower()))
             based = st.find(_q(_W, "basedOn"))
+            if (st.get(_q(_W, "default")) or "").lower() in ("1", "true", "on"):
+                self.default_style[st.get(_q(_W, "type")) or "paragraph"] = sid
+            own = _hiding(rpr, self.theme)
+            shd = ppr_s.find(_q(_W, "shd")) if ppr_s is not None else None
+            if shd is not None:
+                own["behind"] = _fill(shd, self.theme)
             self.styles[sid] = {
-                "own": _hiding(rpr), "based": based.get(_q(_W, "val")) if based is not None else None,
+                "own": own, "based": based.get(_q(_W, "val")) if based is not None else None,
                 "name": name, "size": size, "bold": _on(rpr, "b") if rpr is not None else False, "numbered": numbered,
                 "heading": bool(re.match(r"(heading\s*\d|title|subtitle)", name.lower())) or sid.lower().startswith(("heading", "title")),
             }
 
 
-_LIGHT_THEME = {"background1", "light1", "bg1", "lt1", "background2", "light2", "bg2", "lt2"}
-#: extensions that every current word processor shows; for any other it shows the fallback, so the choice is text nobody sees
-_KNOWN_CHOICES = {"wps", "wpg", "wpc", "wpi", "w14", "w15", "w16", "w16cex", "w16cid", "w16se", "wp14", "wp15", "a14", "v2", "cx", "cx1", "am3d", "aink", "p14"}
+#: w:themeColor / w:themeFill value -> the slot of the colour scheme in theme1.xml
+_THEME_SLOTS = {
+    "dark1": "dk1", "text1": "dk1", "light1": "lt1", "background1": "lt1", "dark2": "dk2", "text2": "dk2", "light2": "lt2",
+    "background2": "lt2", "hyperlink": "hlink", "followedhyperlink": "folHlink", **{f"accent{i}": f"accent{i}" for i in range(1, 7)},
+}
+_THEME_FALLBACK = {"lt1": "ffffff", "lt2": "ffffff", "dk1": "000000"}          # for a file without a theme part
+_HIGHLIGHTS = {
+    "black": "000000", "blue": "0000ff", "cyan": "00ffff", "green": "00ff00", "magenta": "ff00ff", "red": "ff0000", "yellow": "ffff00",
+    "white": "ffffff", "darkblue": "000080", "darkcyan": "008080", "darkgreen": "008000", "darkmagenta": "800080",
+    "darkred": "800000", "darkyellow": "808000", "darkgray": "808080", "lightgray": "c0c0c0",
+}
+_MS = "http://schemas.microsoft.com/office/"
+#: namespaces that every current word processor shows; for any other it shows the fallback, so the choice is text nobody sees.
+#: the prefix in ``Requires`` is only a name that the file chooses, so it is the namespace behind it that counts
+_KNOWN_CHOICES = {"urn:schemas-microsoft-com:vml"} | {_MS + tail for tail in (
+    *(f"word/2010/{n}" for n in ("wordprocessingShape", "wordprocessingGroup", "wordprocessingCanvas", "wordprocessingInk",
+                                 "wordml", "wordprocessingDrawing")),
+    "word/2012/wordml", "word/2012/wordprocessingDrawing", "word/2018/wordml", "word/2018/wordml/cex",
+    "word/2016/wordml/cid", "word/2015/wordml/symex", "drawing/2010/main", "drawing/2014/chartex", "drawing/2015/9/8/chartex",
+    "drawing/2016/ink", "drawing/2017/model3d", "powerpoint/2010/main")}
 
 
 def _drop_unseen_choices(root, ctx: "_DocxCtx") -> None:
     for alt in list(root.iter(_q(_MC, "AlternateContent"))):
         shown = False
         for choice in alt.findall(_q(_MC, "Choice")):
-            if shown or not set((choice.get("Requires") or "?").split()) <= _KNOWN_CHOICES:
+            needs = (choice.get("Requires") or "").split()
+            if shown or not needs or not all(choice.nsmap.get(prefix) in _KNOWN_CHOICES for prefix in needs):
                 if text := "".join(t.text or "" for t in choice.iter(_q(_W, "t"))).strip():
                     ctx.hidden.append({"text": text, "reason": "hidden_run", "page": 1})
                 alt.remove(choice)
@@ -852,26 +928,58 @@ def _drop_unseen_choices(root, ctx: "_DocxCtx") -> None:
             fallback.tag = _q(_MC, "Choice")                  # this is what the reader sees
 
 
-def _hiding(rpr) -> Dict[str, bool]:
-    """What these properties say about being invisible. A property that is not mentioned is left out, so that a style below can decide."""
-    out: Dict[str, bool] = {}
+def _colour(el, theme: Dict[str, str], attr: str, themed: str, tint: str, shade: str) -> Optional[str]:
+    """The "rrggbb" a reader sees; None for "automatic" or nothing.  A theme colour wins over the value written beside it."""
+    name = (el.get(_q(_W, themed)) or "").lower()
+    base = None
+    if slot := _THEME_SLOTS.get(name):
+        base = theme.get(slot) or _THEME_FALLBACK.get(slot)
+    if base is None:
+        val = (el.get(_q(_W, attr)) or "").lower().replace("#", "")
+        return val if re.fullmatch(r"[0-9a-f]{6}", val) else None
+    hue, light, sat = colorsys.rgb_to_hls(*(int(base[i:i + 2], 16) / 255 for i in (0, 2, 4)))
+    for key, towards_white in ((tint, True), (shade, False)):
+        try:
+            k = min(max(int(el.get(_q(_W, key)) or "ff", 16) / 255, 0.0), 1.0)
+        except ValueError:
+            continue
+        light = light * k + (1 - k if towards_white else 0.0)
+    return "".join(f"{round(c * 255):02x}" for c in colorsys.hls_to_rgb(hue, light, sat))
+
+
+def _fill(shd, theme: Dict[str, str]) -> Optional[str]:
+    if (shd.get(_q(_W, "val")) or "") == "solid":                        # a solid pattern paints its foreground colour
+        return _colour(shd, theme, "color", "themeColor", "themeTint", "themeShade")
+    return _colour(shd, theme, "fill", "themeFill", "themeFillTint", "themeFillShade")
+
+
+def _unreadable(colour: str, behind: str) -> bool:
+    """Near-white on anything light, or (nearly) the very colour of what is behind it."""
+    if _near_white_hex(colour) and not _dark_hex(behind):
+        return True
+    return all(abs(int(colour[i:i + 2], 16) - int(behind[i:i + 2], 16)) <= 28 for i in (0, 2, 4))
+
+
+def _hiding(rpr, theme: Dict[str, str]) -> Dict[str, Any]:
+    """What these properties say about being visible. A property that is not mentioned is left out, so that a style below can decide."""
+    out: Dict[str, Any] = {}
     if rpr is None:
         return out
     if any(rpr.find(_q(_W, t)) is not None for t in ("vanish", "webHidden")):
         out["vanish"] = _on(rpr, "vanish") or _on(rpr, "webHidden")
-    col, shd, sz = (rpr.find(_q(_W, t)) for t in ("color", "shd", "sz"))
+    col, shd, sz, mark = (rpr.find(_q(_W, t)) for t in ("color", "shd", "sz", "highlight"))
     if col is not None:
-        theme = (col.get(_q(_W, "themeColor")) or "").lower()          # wins over the colour written beside it
-        out["white"] = theme in _LIGHT_THEME if theme else _near_white_hex((col.get(_q(_W, "val")) or "").lower().replace("#", ""))
+        out["colour"] = _colour(col, theme, "val", "themeColor", "themeTint", "themeShade")
     if shd is not None:
-        theme = (shd.get(_q(_W, "themeFill")) or "").lower()
-        out["dark"] = theme not in _LIGHT_THEME if theme else _dark_hex((shd.get(_q(_W, "fill")) or "").lower())
+        out["shade"] = _fill(shd, theme)
+    if mark is not None:
+        out["mark"] = _HIGHLIGHTS.get((mark.get(_q(_W, "val")) or "").lower())
     if sz is not None and (sz.get(_q(_W, "val")) or "").isdecimal():
         out["tiny"] = int(sz.get(_q(_W, "val"))) < 6                 # half points
     return out
 
 
-def _style_hiding(ctx: "_DocxCtx", sid: Optional[str]) -> Dict[str, bool]:
+def _style_hiding(ctx: "_DocxCtx", sid: Optional[str]) -> Dict[str, Any]:
     """A style with everything it is based on."""
     chain = []
     while sid in ctx.styles and len(chain) < 12:
@@ -880,12 +988,16 @@ def _style_hiding(ctx: "_DocxCtx", sid: Optional[str]) -> Dict[str, bool]:
     return {k: v for own in reversed(chain) for k, v in own.items()}
 
 
-def _run_visible_props(r, ctx: _DocxCtx, para_dark: bool, para_style: str = "") -> Tuple[bool, Optional[float], bool]:
+def _run_visible_props(r, ctx: _DocxCtx, behind: Optional[str], para_style: str = "") -> Tuple[bool, Optional[float], bool]:
     """Return (hidden?, size, bold) for a run."""
     rpr = r.find(_q(_W, "rPr"))
     rstyle = rpr.find(_q(_W, "rStyle")) if rpr is not None else None
-    look = {**_style_hiding(ctx, para_style), **_style_hiding(ctx, rstyle.get(_q(_W, "val")) if rstyle is not None else None), **_hiding(rpr)}
-    hidden = bool(look.get("vanish") or look.get("tiny") or look.get("white") and not (para_dark or look.get("dark")))
+    named = rstyle.get(_q(_W, "val")) if rstyle is not None else None
+    para = _style_hiding(ctx, para_style if para_style in ctx.styles else ctx.default_style.get("paragraph"))
+    look = {**ctx.defaults, **para, **_style_hiding(ctx, named if named in ctx.styles else ctx.default_style.get("character")),
+            **_hiding(rpr, ctx.theme)}
+    under = look.get("mark") or look.get("shade") or behind or para.get("behind") or "ffffff"
+    hidden = bool(look.get("vanish") or look.get("tiny") or look.get("colour") and _unreadable(look["colour"], under))
     size = None
     bold = False
     if rpr is not None:
@@ -914,19 +1026,18 @@ def _iter_runs(p):
             stack.extend(reversed(list(el)))
 
 
-def _para_lines(p, ctx: _DocxCtx, source: str, rels: Dict[str, str]) -> List[Line]:
+def _para_lines(p, ctx: _DocxCtx, source: str, rels: Dict[str, str], behind: Optional[str] = None) -> List[Line]:
     ppr = p.find(_q(_W, "pPr"))
     style_id = ""
     bullet = False
-    para_dark = False
     if ppr is not None:
         ps = ppr.find(_q(_W, "pStyle"))
         if ps is not None:
             style_id = ps.get(_q(_W, "val")) or ""
         bullet = ppr.find(_q(_W, "numPr")) is not None
         shd = ppr.find(_q(_W, "shd"))
-        if shd is not None and _dark_hex((shd.get(_q(_W, "fill")) or "").lower()):
-            para_dark = True
+        if shd is not None:
+            behind = _fill(shd, ctx.theme) or behind
     style = ctx.styles.get(style_id, {})
     if style.get("numbered") and (ppr is None or ppr.find(_q(_W, "numPr")) is None) and "continue" not in (style.get("name") or "").lower():
         bullet = True
@@ -948,7 +1059,7 @@ def _para_lines(p, ctx: _DocxCtx, source: str, rels: Dict[str, str]) -> List[Lin
 
     segs: List[List[Tuple[str, Optional[float], bool]]] = [[]]
     for r in _iter_runs(p):
-        hidden, size, bold = _run_visible_props(r, ctx, para_dark, style_id)
+        hidden, size, bold = _run_visible_props(r, ctx, behind, style_id)
         text_parts: List[str] = []
         for child in r:
             t = child.tag
@@ -1031,13 +1142,18 @@ def _top_level_textboxes(p) -> list:
     return found
 
 
-def _table_lines(tbl, ctx: _DocxCtx, source: str, rels: Dict[str, str]) -> List[Line]:
+def _table_lines(tbl, ctx: _DocxCtx, source: str, rels: Dict[str, str], behind: Optional[str] = None) -> List[Line]:
     out: List[Line] = []
+    shd = tbl.find(f"{_q(_W, 'tblPr')}/{_q(_W, 'shd')}")
+    if shd is not None:
+        behind = _fill(shd, ctx.theme) or behind
     for tr in tbl.findall(_q(_W, "tr")):
         cells = tr.findall(_q(_W, "tc"))
         cell_lines: List[List[Line]] = []
         for tc in cells:
-            cell_lines.append(_block_lines(tc, ctx, "table", rels))
+            shd = tc.find(f"{_q(_W, 'tcPr')}/{_q(_W, 'shd')}")
+            cell = _fill(shd, ctx.theme) if shd is not None else None
+            cell_lines.append(_block_lines(tc, ctx, "table", rels, cell or behind))
         non_empty = [c for c in cell_lines if c]
         if 2 <= len(non_empty) <= 4 and all(len(c) == 1 and not c[0].is_bullet for c in non_empty):
             joined = "\t".join(c[0].text for c in non_empty)
@@ -1050,22 +1166,22 @@ def _table_lines(tbl, ctx: _DocxCtx, source: str, rels: Dict[str, str]) -> List[
     return out
 
 
-def _block_lines(container, ctx: _DocxCtx, source: str, rels: Dict[str, str]) -> List[Line]:
+def _block_lines(container, ctx: _DocxCtx, source: str, rels: Dict[str, str], behind: Optional[str] = None) -> List[Line]:
     out: List[Line] = []
     for child in container:
         tag = child.tag
         if tag == _q(_W, "p"):
-            out.extend(_para_lines(child, ctx, source, rels))
+            out.extend(_para_lines(child, ctx, source, rels, behind))
         elif tag == _q(_W, "tbl"):
-            out.extend(_table_lines(child, ctx, source, rels))
+            out.extend(_table_lines(child, ctx, source, rels, behind))
         elif tag == _q(_W, "sdt"):
             content = child.find(_q(_W, "sdtContent"))
             if content is not None:
-                out.extend(_block_lines(content, ctx, source, rels))
+                out.extend(_block_lines(content, ctx, source, rels, behind))
         elif tag == _q(_MC, "AlternateContent"):
             choice = child.find(_q(_MC, "Choice"))
             if choice is not None:
-                out.extend(_block_lines(choice, ctx, source, rels))
+                out.extend(_block_lines(choice, ctx, source, rels, behind))
     return out
 
 
@@ -1073,13 +1189,12 @@ def _refuse_active_content(zf: zipfile.ZipFile, limits: Limits) -> None:
     """A recruiter opens this file in Word. Programs, embedded objects and templates that Word would load from elsewhere have no place in it."""
     if any(re.search(r"vbaproject|vbadata|activex|embeddings/|\.bin$", n, re.I) for n in zf.namelist()):
         raise MaliciousFile("The document contains macros or embedded objects. Save it as a plain document or as PDF.")
-    for name in ("word/_rels/settings.xml.rels", "word/_rels/document.xml.rels"):
-        try:
-            root = _parse_xml(safe_read_member(zf, name, limits))
-        except KeyError:
+    # Word follows the relationships of whichever part it opens, under any name, so every one of them is read
+    for name in zf.namelist():
+        if not name.lower().endswith(".rels"):
             continue
-        for rel in root:
-            if rel.get("TargetMode") == "External" and re.search(r"attachedTemplate|oleObject|frame|subDocument", rel.get("Type") or "", re.I):
+        for rel in _parse_xml(safe_read_member(zf, name, limits)):
+            if (rel.get("TargetMode") or "").lower() == "external" and re.search(r"attachedTemplate|oleObject|frame|subDocument", rel.get("Type") or "", re.I):
                 raise MaliciousFile("The document loads parts from another place. Save it as a plain document or as PDF.")
 
 
@@ -1091,6 +1206,7 @@ def extract_docx(data: bytes, limits: Limits, deadline: Deadline) -> ExtractedDo
     with zf:
         _refuse_active_content(zf, limits)
         ctx = _DocxCtx(zf, limits, deadline)
+        ctx.load_theme()
         ctx.load_styles()
         deadline.check("docx-styles")
         try:
@@ -1117,6 +1233,7 @@ def extract_docx(data: bytes, limits: Limits, deadline: Deadline) -> ExtractedDo
             except (KeyError, ResumeParseError):
                 continue
             hrels = ctx.load_rels(n)
+            _drop_unseen_choices(root, ctx)
             is_header = "/header" in n
             for ln in _block_lines(root, ctx, "header" if is_header else "footer", hrels):
                 k = ln.text.strip().lower()

@@ -50,7 +50,7 @@ export default function CandidateFlow() {
         : step === 'welcome' ? <Welcome token={token} info={info} receivedAt={receivedAt} onAgree={(c) => { setCred(c); setStep(info.require_id && info.status !== 'in_progress' ? 'id' : 'check') }} onResume={() => setStep('resume')} />
           : step === 'resume' ? <ResumeStep token={token} info={info} receivedAt={receivedAt} onBack={() => { void invite.refetch(); setStep('welcome') }} onDone={(c) => { setCred(c); setStep(info.require_id ? 'id' : 'check') }} />
             : step === 'id' && cred ? <IdStep cred={cred} onDone={() => setStep('check')} />
-            : cred && <DeviceCheck token={token} cred={cred} needScreen={info.require_screen_share} needPhone={info.require_side_camera} startsAt={info.status === 'in_progress' ? null : info.starts_at} serverTime={info.server_time} receivedAt={receivedAt} onReady={(d) => { setDevices(d); setStep('room') }} />}
+            : cred && <DeviceCheck token={token} cred={cred} resuming={info.status === 'in_progress'} needScreen={info.require_screen_share} needPhone={info.require_side_camera} startsAt={info.status === 'in_progress' ? null : info.starts_at} serverTime={info.server_time} receivedAt={receivedAt} onReady={(d) => { setDevices(d); setStep('room') }} />}
     </Shell>
   )
 }
@@ -174,16 +174,16 @@ function ResumeStep({ token, info, receivedAt, onBack, onDone }: { token: string
 const PRACTICE: Partial<Record<Ending, string>> = {
   completed: '', terminated: 'It was ended before the last question.', expired: 'You were away for too long, so this round was closed.',
   lost: 'We could not reconnect in time. Reload this page, or open the round again from your practice page.',
-  voice: 'Your AI provider does not answer right now, or your key has used up what it allows. Nothing is lost: try again later, or check your key.',
+  voice: 'Your AI provider does not answer right now, or your key has used up what it allows. Nothing is lost: this round waits half an hour for you. Check your key, then reload this page.',
 }
 const ENDINGS: Record<Ending, (org: string) => [string, string]> = {
   completed: (org) => ['That was your interview. Thank you.', `${org} now has the conversation. A person will review it and get back to you.`],
   terminated: (org) => ['The interview has ended', `It was ended before the last question. ${org} will look at what happened; you can contact them if you think this was a mistake.`],
   expired: (org) => ['This interview is closed', `You were away for too long. ${org} has everything that was said until then, and a person decides how to go on. Contact them if something went wrong.`],
-  voice: (org) => ['The interviewer cannot be reached', `This is not your fault, and nothing you said is lost. Reload this page to try again, or tell ${org} if it stays like this.`],
+  voice: (org) => ['The interviewer cannot be reached', `This is not your fault, and nothing you said is lost. Your interview waits half an hour, and you get the time back. Reload this page to try again, or tell ${org} if it stays like this.`],
   replaced: () => ['The interview is open somewhere else', 'You opened it in another tab or on another device. Continue there, or reload this page to take it back.'],
-  lost: () => ['The connection was lost', 'We could not reconnect in time. Reload this page to try again. If the interview has closed, contact the hiring team.'],
-  full: () => ['All interview places are taken right now', 'Nothing is lost. Reload this page in a few minutes.'],
+  lost: () => ['The connection was lost', 'We could not reconnect. Reload this page soon: your interview waits only a few minutes. If it has closed, contact the hiring team.'],
+  full: () => ['All interview places are taken right now', 'Nothing is lost. Your interview waits half an hour, and you get the time back. Reload this page in a few minutes.'],
 }
 
 const PracticeEnd = ({ id }: { id?: string | null }) => (

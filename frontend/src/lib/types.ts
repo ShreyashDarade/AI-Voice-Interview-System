@@ -46,7 +46,7 @@ export interface Job {
 
 export interface Invite {
   id: string; job: string; job_title: string; candidate_name: string; candidate_email: string; status: string
-  expired: boolean; expires_at: string; starts_at: string | null; late_minutes: number; timezone: string; interview: string | null; emailed_at: string | null; opened_at: string | null
+  expired: boolean; expires_at: string; starts_at: string | null; late_minutes: number; timezone: string; interview: string | null; email_status: '' | 'queued' | 'sent' | 'failed'; emailed_at: string | null; begun: boolean; opened_at: string | null
   created_at: string; url?: string
 }
 

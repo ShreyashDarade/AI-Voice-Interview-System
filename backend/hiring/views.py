@@ -1,6 +1,7 @@
 """Jobs and invites (recruiters), and the public invite endpoints (candidates)."""
 from __future__ import annotations
 
+from django.db import transaction
 from django.db.models import Count, Exists, OuterRef, Q
 from django.http import HttpResponse
 from django.utils import timezone
@@ -14,6 +15,7 @@ from accounts.auth import API, HasTenant
 from accounts.models import Role
 from accounts.services import audit
 from api.serializers import (DraftPlanSerializer, InviteCreateSerializer, InviteTimeSerializer, InviteSerializer, JobSerializer, ResumeUploadSerializer)
+from api.idempotency import idempotent
 from api.throttling import WriteScopedThrottle
 from core import resume_ingestion
 from core.models import FairnessAnswer, HumanReview, Interview
@@ -26,6 +28,9 @@ from resume import ResumeParseError
 from . import schedule_services as schedule
 from . import services
 from .models import Invite, Job
+
+
+MAX_JOBS = 1000
 
 
 class JobViewSet(viewsets.ModelViewSet):
@@ -41,21 +46,34 @@ class JobViewSet(viewsets.ModelViewSet):
             n_finished=Count('interviews', filter=Q(interviews__status__in=Interview.ENDED), distinct=True),
             n_to_review=_count(waiting))
         wanted = self.request.query_params.get('status')
-        return qs.filter(status=wanted) if wanted in Job.Status.values else qs
+        if wanted in Job.Status.values:
+            qs = qs.filter(status=wanted)
+        if q := self.request.query_params.get('q', '').strip()[:100]:
+            qs = qs.filter(Q(title__icontains=q) | Q(department__icontains=q) | Q(location__icontains=q))
+        return qs
 
     def perform_create(self, serializer):
+        if Job.objects.filter(tenant=self.request.tenant).count() >= MAX_JOBS:
+            raise services.HiringError('too_many_jobs', f'There is room for {MAX_JOBS} jobs. Delete some that are closed.', 409)
         user = self.request.user if hasattr(self.request.user, 'email') else None
         job = serializer.save(tenant=self.request.tenant, created_by=user)
         audit(self.request, 'job.created', job, title=job.title)
 
     def perform_update(self, serializer):
-        job = serializer.save()
+        known = self.request.data.get('updated_at')
+        with transaction.atomic():
+            job = Job.objects.select_for_update().get(pk=serializer.instance.pk)
+            if known and serializers.DateTimeField().run_validation(known) != job.updated_at:
+                raise services.HiringError('changed_meanwhile', 'Somebody else has changed this job since you opened it. Load the newer version, then make your changes again.', 409)
+            job = serializer.save()
         audit(self.request, 'job.updated', job, fields=sorted(set(self.request.data) & set(serializer.fields)))
 
     def destroy(self, request, *args, **kwargs):
         job = self.get_object()
         if job.interviews.exists():
             return Response({'error': 'has_interviews', 'detail': 'Close the job instead; it already has interviews.'}, status=409)
+        if job.invites.exists() and getattr(request, 'role', None) not in (Role.OWNER, API):
+            return Response({'error': 'has_invites', 'detail': 'People were invited to this job, and deleting it erases their data. Ask an owner to do that, or close the job.'}, status=403)
         audit(request, 'job.deleted', job, title=job.title)
         for inv in job.invites.select_related('resume'):
             services.erase_invite(inv)                  # with the resumes of people who never began
@@ -130,13 +148,14 @@ class InviteViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Des
         services.erase_invite(inv)
 
     def get_queryset(self):
-        qs = Invite.objects.filter(tenant=self.request.tenant).select_related('job')
+        qs = Invite.objects.filter(tenant=self.request.tenant).select_related('job', 'interview')
         if job := self.request.query_params.get('job'):
             qs = qs.filter(job_id=serializers.UUIDField().run_validation(job))
         if q := self.request.query_params.get('q', '').strip():
             qs = qs.filter(Q(candidate_name__icontains=q) | Q(candidate_email__icontains=q))
         return qs
 
+    @idempotent
     def create(self, request):
         """Returns the invite and its link. The link is shown only once."""
         ser = InviteCreateSerializer(data=request.data)
@@ -172,10 +191,7 @@ class InviteViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Des
 
     @action(detail=True, methods=['post'])
     def revoke(self, request, pk=None):
-        inv = self.get_object()
-        if not Invite.objects.filter(pk=inv.pk, interview=None).update(status=Invite.Status.REVOKED):         # one step, so nobody begins in between
-            return Response({'error': 'already_started', 'detail': 'End the interview instead.'}, status=409)
-        inv.refresh_from_db()
+        inv = services.revoke(self.get_object())
         audit(request, 'invite.revoked', inv)
         return Response(InviteSerializer(inv).data)
 

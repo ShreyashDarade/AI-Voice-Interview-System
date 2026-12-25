@@ -171,7 +171,7 @@ export function useAction(refresh: string[] = []) {
       setBusy(false)
     }
   }
-  return { run, busy, error, field: (name: string) => error?.fields[name] }
+  return { run, busy, error, reset: () => setError(null), field: (name: string) => error?.fields[name] }
 }
 
 export const onSubmit = (fn: (data: Record<string, string>) => void) => (e: FormEvent<HTMLFormElement>) => {

@@ -43,7 +43,7 @@ class IdentityDetector(FrameDetector):
         self._recent: deque = deque(maxlen=6)
         self._low = 0
         self._last_embed_ts = -1e9
-        self._mismatch_sent = False
+        self._unlike = 0                    # views in a row that do not look like the reference
         self.last_similarity: float | None = None
 
     # -- extractor hint: only compute embeddings at our cadence ---------------
@@ -53,20 +53,21 @@ class IdentityDetector(FrameDetector):
 
     def set_reference(self, embedding) -> None:
         self.reference = None if embedding is None else np.asarray(embedding, np.float32)
+        self._unlike = 0
 
     def reset(self):
         self._recent.clear()
         self._low = 0
+        self._unlike = 0
 
     def export_state(self):
         if self.template is None:
             return None
-        return {'template': self.template.tolist(), 'mismatch_sent': self._mismatch_sent}
+        return {'template': self.template.tolist()}
 
     def import_state(self, state):
         if state and state.get('template'):
             self.template = np.asarray(state['template'], np.float32)
-            self._mismatch_sent = bool(state.get('mismatch_sent'))
 
     # -- main -------------------------------------------------------------------
     def process(self, ctx: FrameContext):
@@ -96,17 +97,19 @@ class IdentityDetector(FrameDetector):
                 t = np.mean(self._enroll, axis=0)
                 self.template = t / (np.linalg.norm(t) + 1e-9)
                 self._enroll.clear()
-                if self.reference is not None and not self._mismatch_sent:
-                    s = cosine(self.template, self.reference)
-                    self.last_similarity = s
+                if self.reference is not None:
+                    self.last_similarity = s = cosine(self.template, self.reference)
                     if s < self.reference_thr:
-                        self._mismatch_sent = True
-                        out.append(Signal(kind='identity_mismatch', category=Category.IDENTITY,
-                                          severity=Severity.CRITICAL,
-                                          confidence=clamp01(0.7 + (self.reference_thr - s)), source=Source.VISION,
-                                          details={'similarity': round(s, 3), 'threshold': self.reference_thr},
-                                          ts=ts, capture_evidence=True))
+                        self._unlike = self.confirm
+                        out.append(self._mismatch(s, ts))
             return out
+
+        # asked again every time, never latched: what is found during the camera check does not count yet (the rule's cooldown limits repeats)
+        if self.reference is not None:
+            r = cosine(emb, self.reference)
+            self._unlike = self._unlike + 1 if r < self.reference_thr else 0
+            if self._unlike >= self.confirm:
+                out.append(self._mismatch(r, ts))
 
         s = cosine(emb, self.template)
         self.last_similarity = s
@@ -119,3 +122,8 @@ class IdentityDetector(FrameDetector):
                               details={'similarity': round(med, 3), 'threshold': self.change_thr,
                                        'consecutive': self._low}, ts=ts, capture_evidence=True))
         return out
+
+    def _mismatch(self, s: float, ts: float) -> Signal:
+        return Signal(kind='identity_mismatch', category=Category.IDENTITY, severity=Severity.CRITICAL,
+                      confidence=clamp01(0.7 + (self.reference_thr - s)), source=Source.VISION,
+                      details={'similarity': round(s, 3), 'threshold': self.reference_thr}, ts=ts, capture_evidence=True)

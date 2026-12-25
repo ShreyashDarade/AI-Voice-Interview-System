@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import time
 from collections import Counter, OrderedDict
@@ -23,7 +24,7 @@ from channels.generic.websocket import AsyncWebsocketConsumer
 from django.conf import settings
 from django.core.files import File
 from django.db import transaction
-from django.db.models import Max
+from django.db.models import F, Max
 from django.utils import timezone
 
 from accounts import usage_services
@@ -31,6 +32,7 @@ from api import metrics
 from core.models import CodeSubmission, Interview, Recording, TranscriptTurn
 from llm import LLMUnavailable
 from llm.model_factory import ModelFactory
+from proctoring import services as proctor_services
 from proctoring.consumers import CLOSE_NOT_STARTED, TAG_AUDIO, ProctorMixin, db
 from proctoring.models import ProctorSession
 
@@ -53,13 +55,15 @@ CLOSE_VOICE_UNAVAILABLE = 4002
 
 
 _speakers: OrderedDict[str, tuple[float, SpeakerCheck]] = OrderedDict()
+_sound: OrderedDict[str, tuple[float, float]] = OrderedDict()         # sound a session may still send, and since when
+_closing: set[asyncio.Task] = set()
 
 
 def speaker_for(session: str) -> SpeakerCheck:
     """Coming back within a quarter of an hour goes on with the voice learned before, so reconnecting does not introduce somebody new.
     In memory only: a voice is never written down."""
     now = time.monotonic()
-    for old in [k for k, (at, _) in _speakers.items() if now - at > 900 and k != session] + list(_speakers)[:-200]:
+    for old in [k for k, (at, _) in list(_speakers.items()) if now - at > 900 and k != session] + list(_speakers)[:-200]:
         _speakers.pop(old, None)
     check = _speakers[session][1] if session in _speakers else SpeakerCheck()
     _speakers[session] = (now, check)
@@ -85,16 +89,18 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
             return
         self.interview = await db(Interview.objects.select_related('resume', 'tenant').get)(pk=s.interview_id)
         # A new connection opens a paid voice session, so the time limit and the number of returns are checked before, not only while it runs.
-        limit = timedelta(minutes=self.interview.duration_minutes + settings.INTERVIEW_HARD_LIMIT_EXTRA_MINUTES)
-        if s.reconnect_count > MAX_RETURNS or self.interview.start_time and timezone.now() - self.interview.start_time > limit:
-            return await self.complete('time_limit' if s.reconnect_count <= MAX_RETURNS else 'too_many_reconnects')
+        # Every connection counts, also one that replaces another without a break.
+        limit = timedelta(minutes=self.interview.duration_minutes + settings.INTERVIEW_HARD_LIMIT_EXTRA_MINUTES, seconds=s.held_s)
+        opens = await db(self._count_open)()
+        if opens > MAX_RETURNS or self.interview.start_time and timezone.now() - self.interview.start_time > limit:
+            return await self.complete('time_limit' if opens <= MAX_RETURNS else 'too_many_reconnects')
         self._turn: dict | None = None
         self._wrapped_up = self._ending = False
         self._code_runs, self._code_finals = await db(self._code_so_far)()              # a reconnect does not start the count again
         self._coding = False                         # an exercise is open: silence is expected
         self._exercise_seen = False                  # opened, or the interviewer was reminded of it
         self._last_speech, self._check_ins = time.time(), 0
-        self._sound_left, self._sound_at = SOUND_BURST_S, time.monotonic()
+        self._sound_left, self._sound_at = _sound.pop(str(s.id), (SOUND_BURST_S, time.monotonic()))         # a new connection brings no new allowance
         self._voiced, self._words = 0.0, 0           # seconds of candidate speech, and words made of it, since the last question
         self._speech_ended: float | None = None
         self._play_until = 0.0
@@ -112,7 +118,9 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
             self._recording_offset = self._offset_ms()
         past = await db(self._past_turns)()
         self._opening = not past
-        await self.proctor_ready(s, started_at=self.interview.start_time, duration_minutes=self.interview.duration_minutes,
+        if past and str(s.id) not in _speakers:
+            await db(proctor_services.note)(s.id, 'voice_reference_renewed', {'turns_before': len(past)})
+        await self.proctor_ready(s, started_at=self.interview.start_time and self.interview.start_time + timedelta(seconds=s.held_s), duration_minutes=self.interview.duration_minutes,
                                  server_time=timezone.now(), turns=past)
         if (index := (self.interview.plan or {}).get('open_exercise')) in self._exercises():
             await self._show_exercise(index)                 # the page was reloaded in the middle of it
@@ -123,7 +131,7 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
         except (LLMUnavailable, VoiceUnavailable) as exc:
             logger.error('voice is not configured: %s', exc)
             await self.send_json({'type': 'voice', 'status': 'unavailable'})
-            await self.close(code=CLOSE_VOICE_UNAVAILABLE)
+            await self._wait_for_us()
             return
         self._voice_task = asyncio.create_task(self._run_voice())
 
@@ -131,7 +139,8 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
         """Book the time the current voice model was in use on its key."""
         since, self._voice_since = self._voice_since, None
         if since is not None:
-            await db(usage_services.record)(self.interview.tenant_id, self._voices[0].provider, 'voice', seconds=round(time.monotonic() - since))
+            # rounded up, and never nothing: opening a voice session costs as well
+            await db(usage_services.record)(self.interview.tenant_id, self._voices[0].provider, 'voice', seconds=max(5, math.ceil(time.monotonic() - since)))
 
     def _open_bridge(self, *, handle: str, resuming: bool) -> VoiceBridge:
         choice, self._voice_since = self._voices[0], time.monotonic()
@@ -149,12 +158,27 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
         for task in (self._speaker_task, self._voice_task):
             if task:
                 task.cancel()
-        # each step on its own: one that fails must not keep the others, or the place of this interview, from being released
-        for step in (self._count_voice, self._keep_last_turn, self._keep_recording, self.proctor_disconnect):
+        # The server gives up on a closed connection after ten seconds; storing a long recording can take more. So it goes on by itself.
+        task = asyncio.create_task(self._close_down())
+        _closing.add(task)
+        task.add_done_callback(_closing.discard)
+        await asyncio.shield(task)
+
+    async def _close_down(self):
+        # the place of this interview first; then each step on its own, so that one that fails does not keep the others from running
+        if self.session_id is not None and hasattr(self, '_sound_left'):
+            _sound[self.session_id] = (self._sound_left, self._sound_at)
+            while len(_sound) > 500:
+                _sound.popitem(last=False)
+        for step in (self._keep_last_turn, self.proctor_disconnect, self._count_voice, self._keep_recording):
             try:
                 await step()
             except Exception:                      # noqa: BLE001
                 logger.exception('%s failed while an interview socket closed', step.__name__)
+
+    def _count_open(self) -> int:
+        Interview.objects.filter(pk=self.interview.pk).update(voice_opens=F('voice_opens') + 1)
+        return Interview.objects.values_list('voice_opens', flat=True).get(pk=self.interview.pk)
 
     async def _keep_last_turn(self):
         if self.interview is not None and hasattr(self, '_turn'):
@@ -182,14 +206,19 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
                     await db(self._save_voice)(f'{self._voices[0].provider}:{self._voices[0].model}')
                     self._bridge = self._open_bridge(handle='', resuming=bool(await db(self._past_turns)()))
         except VoiceUnavailable:
-            # The session is left paused, not ended: the candidate can come back within the grace period.
             await self.send_json({'type': 'voice', 'status': 'unavailable'})
-            await self.close(code=CLOSE_VOICE_UNAVAILABLE)
+            await self._wait_for_us()
         except asyncio.CancelledError:
             raise
         except Exception:                          # noqa: BLE001
             logger.exception('voice bridge crashed')
-            await self.close(code=CLOSE_VOICE_UNAVAILABLE)
+            await self._wait_for_us()
+
+    async def _wait_for_us(self):
+        """No interviewer. That is not the candidate's fault: the session waits half an hour, and the time is given back."""
+        if self.session_id is not None:
+            await db(proctor_services.hold)(self.session_id)
+        await self.close(code=CLOSE_VOICE_UNAVAILABLE)
 
     # -- inbound ------------------------------------------------------------------
     async def on_message(self, text_data, bytes_data):
@@ -256,6 +285,7 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
         while True:
             pcm16, speaking = await self._voice_chunks.get()
             try:
+                _speakers[session] = (time.monotonic(), check)                 # in use, so not forgotten
                 if found := await asyncio.to_thread(check.feed, pcm16, speaking):
                     self.feed('speaker', found)
             except Exception:                      # noqa: BLE001 - never let it end the interview
@@ -393,7 +423,9 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
     async def on_tick(self, s: ProctorSession, now: float) -> None:
         if self.interview is None or not self.interview.start_time:
             return
-        minutes = (now - self.interview.start_time.timestamp()) / 60
+        if self._recorder is not None:
+            self._recorder.tick()
+        minutes = (now - self.interview.start_time.timestamp() - s.held_s) / 60
         if minutes >= self.interview.duration_minutes + settings.INTERVIEW_HARD_LIMIT_EXTRA_MINUTES:
             self._ending = True
             await self._flush_turn()

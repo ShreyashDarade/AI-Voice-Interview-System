@@ -210,6 +210,8 @@ class VideoPresenceDetector(EventDetector):
 
 
 REPORT_WITHIN_S = 20
+PICTURE_WITHIN_S = 20          # the page sends one every 4 s
+MAX_STEP_S = 8                 # ticks come every 4 s; a break (pause, disconnect) does not count as waiting
 
 
 @register
@@ -222,7 +224,13 @@ class ScreenShareDetector(EventDetector):
     def __init__(self, config=None):
         super().__init__(config)
         self._sharing: bool | None = None       # None until the client reports for the first time
-        self._first: float | None = None
+        # seconds waited, counted by the ticks of a running interview: for the first report, and for a picture while sharing is claimed
+        self._unreported = self._unseen = 0.0
+        self._last: float | None = None         # the latest tick, or before the first one the first sign of this page
+
+    def picture(self) -> None:
+        """A valid still of the screen has arrived. Only this renews the allowance, not saying "sharing" again."""
+        self._unseen = 0.0
 
     def process(self, e: Event):
         state, surface = e.data.get('state'), str(e.data.get('surface', ''))[:20]
@@ -234,15 +242,33 @@ class ScreenShareDetector(EventDetector):
         return []
 
     def on_activity(self, ts, kind, origin):
-        if kind == 'heartbeat' and self._first is None:
-            self._first = ts
+        if kind == 'heartbeat' and self._last is None:
+            self._last = ts
 
     def tick(self, now):
-        if self._sharing is None and self._first is not None and now - self._first > REPORT_WITHIN_S:
-            self._sharing = False
-        if self.config.get('required') and self._sharing is False:
-            return [_sig('screen_share_stopped', Category.DEVICE, Severity.HIGH, 0.9, now, {'ongoing': True})]
+        step = 0.0 if self._last is None else max(0.0, min(MAX_STEP_S, now - self._last))
+        self._last = now
+        if self._sharing is None:
+            self._unreported += step
+            if self._unreported > REPORT_WITHIN_S:
+                self._sharing = False
+        elif self._sharing:
+            self._unseen += step
+        if not self.config.get('required'):
+            return []
+        claimed_only = self._sharing and self._unseen > PICTURE_WITHIN_S
+        if self._sharing is False or claimed_only:
+            return [_sig('screen_share_stopped', Category.DEVICE, Severity.HIGH, 0.9, now,
+                         {'ongoing': True, **({'reason': 'no_picture'} if claimed_only else {})})]
         return []
+
+    def export_state(self):
+        return {'sharing': self._sharing, 'unreported_s': round(self._unreported, 1), 'unseen_s': round(self._unseen, 1)}
+
+    def import_state(self, state):
+        self._sharing = state.get('sharing')
+        self._unreported = float(state.get('unreported_s', 0))
+        self._unseen = float(state.get('unseen_s', 0))
 
 
 @register

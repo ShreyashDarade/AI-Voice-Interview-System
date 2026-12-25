@@ -31,6 +31,7 @@ from proctoring import services as proctor
 from proctoring.framework.live_warnings import WARNINGS
 from resume import ResumeParseError
 
+from .idempotency import idempotent
 from .serializers import (CreateInterviewSerializer, InterviewDetailSerializer, InterviewListSerializer, ResumeSerializer,
                           ResumeUploadSerializer, ReviewSerializer)
 from .throttling import WriteScopedThrottle
@@ -56,8 +57,9 @@ class ReadyView(HealthView):
         checks = {'vision': session_runtime.is_warm(), 'voice': voice_warm_up.is_warm()}
         try:
             with connection.cursor() as c:
-                c.execute("SELECT max(orderexecuted), (SELECT count(*) FROM procrastinate_jobs WHERE status='todo' "
-                          "AND coalesce(scheduled_at, now()) < now() - interval '5 minutes') FROM databasechangelog")
+                # a job meant to start at once has no scheduled_at: it waits since it was deferred
+                c.execute("SELECT max(orderexecuted), (SELECT count(*) FROM procrastinate_jobs j WHERE j.status = 'todo' AND coalesce(j.scheduled_at, "
+                          "(SELECT max(e.at) FROM procrastinate_events e WHERE e.job_id = j.id)) < now() - interval '5 minutes') FROM databasechangelog")
                 applied, late = c.fetchone()
             checks |= {'database': True, 'schema': bool(applied)}
             jobs_late = late
@@ -68,7 +70,7 @@ class ReadyView(HealthView):
         return Response({'status': 'ok' if ok else 'unavailable', 'checks': checks, 'jobs_late': jobs_late}, status=200 if ok else 503)
 
 
-class ResumeViewSet(mixins.RetrieveModelMixin, viewsets.GenericViewSet):
+class ResumeViewSet(mixins.RetrieveModelMixin, mixins.DestroyModelMixin, viewsets.GenericViewSet):
     tenant_kinds = ANY_KIND
     serializer_class = ResumeSerializer
     queryset = Resume.objects.none()
@@ -88,11 +90,21 @@ class ResumeViewSet(mixins.RetrieveModelMixin, viewsets.GenericViewSet):
             return Response({'error': error, 'detail': str(exc)[:300]}, status=code)
         return Response({**ResumeSerializer(r).data, 'duplicates': resume_ingestion.find_duplicates(r)}, status=201)
 
+    def perform_destroy(self, r):
+        """A resume that was uploaded and not used for an interview. One that was used is erased with the interview."""
+        if r.interviews.exists() or Invite.objects.filter(resume=r).exists():
+            raise hiring.HiringError('in_use', 'An interview or an invitation uses this resume. Erase that instead.', 409)
+        audit(self.request, 'resume.erased', r)
+        hiring.drop_resume(r)
+
     @action(detail=True, methods=['get'])
     def file(self, request, pk=None):
         r = self.get_object()
         # as plain bytes: a file from a stranger is saved, never opened by the browser
         return FileResponse(r.file.open('rb'), as_attachment=True, filename=r.original_filename, content_type='application/octet-stream')
+
+
+MAX_REVIEWS = 50
 
 
 class InterviewViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):
@@ -106,6 +118,8 @@ class InterviewViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewset
         latest = HumanReview.objects.filter(interview=OuterRef('pk')).order_by('-created_at').values('decision')[:1]
         qs = Interview.objects.filter(tenant=self.request.tenant).select_related('proctor_session', 'scorecard').annotate(
             latest_decision=Subquery(latest))
+        if self.action == 'review':
+            return qs
         if self.action != 'list':
             return qs.select_related('resume').prefetch_related('turns', 'recordings', 'submissions', 'reviews', 'scorecard__scores')
         p = self.request.query_params
@@ -128,6 +142,7 @@ class InterviewViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewset
     def get_serializer_class(self):
         return InterviewDetailSerializer if self.action == 'retrieve' else InterviewListSerializer
 
+    @idempotent
     def create(self, request):
         """Create an interview without an invite and return the candidate's credentials."""
         ser = CreateInterviewSerializer(data=request.data)
@@ -160,6 +175,8 @@ class InterviewViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewset
         i = self.get_object()
         if i.status not in Interview.ENDED:
             return Response({'error': 'not_finished', 'detail': 'Wait until the interview has ended.'}, status=409)
+        if HumanReview.objects.filter(interview=i).count() >= MAX_REVIEWS:
+            return Response({'error': 'too_many_reviews', 'detail': f'This interview has {MAX_REVIEWS} reviews already.'}, status=409)
         names = [c['name'] for c in (i.plan or {}).get('competencies', [])]
         ser = ReviewSerializer(data=request.data, context={'competencies': names})
         ser.is_valid(raise_exception=True)

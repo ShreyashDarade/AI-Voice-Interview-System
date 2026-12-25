@@ -97,6 +97,9 @@ class Invite(models.Model):
     resume_uploads = models.PositiveSmallIntegerField(default=0)
     interview = models.OneToOneField('core.Interview', null=True, blank=True, on_delete=models.SET_NULL, related_name='invite')
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name='+')
+    email_status = models.CharField(max_length=8, blank=True)       # '', queued, sent, failed
+    letters = models.PositiveSmallIntegerField(default=0)
+    letter_at = models.DateTimeField(null=True, blank=True)
     emailed_at = models.DateTimeField(null=True, blank=True)
     reminded_at = models.DateTimeField(null=True, blank=True)
     opened_at = models.DateTimeField(null=True, blank=True)
@@ -106,3 +109,13 @@ class Invite(models.Model):
         ordering = ['-created_at']
         indexes = [models.Index(fields=['tenant', '-created_at'], name='invite_tenant_idx'),
                    models.Index(fields=['status', 'expires_at'], name='invite_status_exp_idx')]
+
+
+class LetterCount(models.Model):
+    """Letters a team has sent on one day."""
+    tenant = models.ForeignKey('proctoring.Tenant', on_delete=models.CASCADE, related_name='+', db_index=False)
+    day = models.DateField()
+    sent = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['tenant', 'day'], name='lettercount_tenant_day_uniq')]

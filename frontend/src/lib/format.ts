@@ -35,7 +35,7 @@ export const SIGNALS: Record<string, string> = {
   concurrent_session: 'Opened on a second device', av_desync: 'Voice without lip movement', latency_signature: 'Same pause before every answer',
   disconnected: 'Connection dropped', excessive_reconnects: 'Many reconnections', session_created: 'Interview created',
   consent_recorded: 'Consent given', preflight: 'Camera check', session_started: 'Interview started', connection_lost: 'Connection lost',
-  heartbeat_lost: 'Browser went silent', connection_restored: 'Connection restored', session_completed: 'Interview completed',
+  heartbeat_lost: 'Browser went silent', connection_restored: 'Connection restored', voice_reference_renewed: 'Came back; the voice could not be compared with the one before', session_completed: 'Interview completed',
   session_terminated: 'Interview ended', session_expired: 'Candidate did not come back', low_video_coverage: 'Too little video to judge',
 }
 export const signal = (kind: string) => SIGNALS[kind] ?? kind.replaceAll('_', ' ')

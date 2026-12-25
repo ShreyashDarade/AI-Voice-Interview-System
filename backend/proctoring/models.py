@@ -95,7 +95,7 @@ class ProctorSession(models.Model):
     policy_version = models.CharField(max_length=20, blank=True)
     accommodations = models.JSONField(default=list, blank=True)
 
-    state = models.CharField(max_length=12, choices=State.choices, default=State.CREATED, db_index=True)
+    state = models.CharField(max_length=12, choices=State.choices, default=State.CREATED)
     verdict = models.CharField(max_length=8, choices=Verdict.choices, default=Verdict.PENDING, db_index=True)
     risk_score = models.FloatField(default=0.0)
     cumulative_score = models.FloatField(default=0.0)
@@ -124,8 +124,11 @@ class ProctorSession(models.Model):
     first_ip = models.GenericIPAddressField(null=True, blank=True)
     last_ip = models.GenericIPAddressField(null=True, blank=True)
     ua_hash = models.CharField(max_length=64, blank=True)
-    last_heartbeat = models.DateTimeField(null=True, blank=True, db_index=True)
+    last_heartbeat = models.DateTimeField(null=True, blank=True)
     disconnected_at = models.DateTimeField(null=True, blank=True)
+    grace_until = models.DateTimeField(null=True, blank=True)          # a paused session waits at least until then
+    hold_since = models.DateTimeField(null=True, blank=True)           # it is our fault that it cannot go on: no place, or no interviewer
+    held_s = models.PositiveIntegerField(default=0)                    # time lost that way; it is given back
     reconnect_count = models.PositiveSmallIntegerField(default=0)
     telemetry_seq = models.BigIntegerField(default=-1)
     frames_analyzed = models.PositiveIntegerField(default=0)
@@ -145,8 +148,8 @@ class ProctorSession(models.Model):
 
     class Meta:
         ordering = ['-created_at']
-        indexes = [models.Index(fields=['state', 'last_heartbeat'], name='proctor_state_hb_idx'),
-                   models.Index(fields=['tenant', '-created_at'], name='proctor_tenant_idx')]
+        # the open sessions have a partial index of their own (db/changelog/008-guards.sql)
+        indexes = [models.Index(fields=['tenant', '-created_at'], name='proctor_tenant_idx')]
 
     def __str__(self):
         return f'ProctorSession {self.id} [{self.state}/{self.verdict}]'

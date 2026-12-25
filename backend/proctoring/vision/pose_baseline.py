@@ -41,7 +41,7 @@ class Baseline:
         face = features.get('primary')
         if features.get('n_faces') != 1 or face is None:
             return False
-        self._waited = min(self._waited + min(2.0, ts - self._previous if self._previous is not None else 0.0), 1e6)
+        self._waited = min(self._waited + min(2.0, ts - self._previous if self._previous is not None else 0.5), 1e6)   # 0.5: one frame
         self._previous = ts
         if self._waited > self.GIVE_UP_S:
             # never looking at the screen must not switch the attention checks off: an ordinary, straight pose is assumed
@@ -84,11 +84,12 @@ class Baseline:
 
     # -- persistence ----------------------------------------------------------
     def to_dict(self) -> dict:
-        return {'ready': self.ready, 'values': self.values, 'spread': self.spread}
+        return {'ready': self.ready, 'values': self.values, 'spread': self.spread, 'waited': round(self._waited, 2)}
 
     @classmethod
     def from_dict(cls, d: Mapping | None, **kw) -> 'Baseline':
         b = cls(**kw)
+        b._waited = float((d or {}).get('waited') or 0.0)     # or reconnecting every few seconds means never calibrating
         if d and d.get('ready'):
             b.values, b.spread, b.ready = dict(d['values']), dict(d.get('spread', {})), True
         return b

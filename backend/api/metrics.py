@@ -36,9 +36,12 @@ class WorkCollector:
         late = GaugeMetricFamily('jobs_late', 'Jobs that should have started more than 5 minutes ago')
         failed = GaugeMetricFamily('jobs_failed_last_hour', 'Jobs that gave up in the last hour', labels=['task'])
         cards = GaugeMetricFamily('scorecards_last_hour', 'Scorecards by outcome in the last hour', labels=['status'])
+        waiting = GaugeMetricFamily('scorecard_oldest_pending_seconds', 'Age of the oldest scorecard that is still being made')
         try:
             with connection.cursor() as c:
-                c.execute("SELECT count(*) FROM procrastinate_jobs WHERE status = 'todo' AND coalesce(scheduled_at, now()) < now() - interval '5 minutes'")
+                # a job meant to start at once has no scheduled_at: it waits since it was deferred
+                c.execute("SELECT count(*) FROM procrastinate_jobs j WHERE j.status = 'todo' AND coalesce(j.scheduled_at, "
+                          "(SELECT max(e.at) FROM procrastinate_events e WHERE e.job_id = j.id)) < now() - interval '5 minutes'")
                 late.add_metric([], c.fetchone()[0])
                 c.execute("SELECT j.task_name, count(DISTINCT j.id) FROM procrastinate_events e JOIN procrastinate_jobs j ON j.id = e.job_id "
                           "WHERE e.type = 'failed' AND e.at > now() - interval '1 hour' GROUP BY 1")
@@ -47,10 +50,13 @@ class WorkCollector:
                 c.execute("SELECT status, count(*) FROM core_scorecard WHERE updated_at > now() - interval '1 hour' GROUP BY 1")
                 for status, n in c.fetchall():
                     cards.add_metric([status], n)
+                # updated_at of a pending card is when scoring was asked for
+                c.execute("SELECT coalesce(extract(epoch FROM now() - min(updated_at)), 0) FROM core_scorecard WHERE status = 'pending'")
+                waiting.add_metric([], float(c.fetchone()[0]))
             up.add_metric([], 1)
         except DatabaseError:
             up.add_metric([], 0)
-        return [up, late, failed, cards]
+        return [up, late, failed, cards, waiting]
 
 
 REGISTRY.register(WorkCollector())

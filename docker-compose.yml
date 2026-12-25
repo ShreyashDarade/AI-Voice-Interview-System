@@ -1,13 +1,15 @@
 # Production-shaped stack:  docker compose up --build -d      (configuration: backend/.env, see .env.example)
 #
-# web (nginx) -> api x2 -> postgres, redis        worker x2 runs the job queue        schema applies Liquibase first
+# web (nginx) -> api x2 -> postgres, redis        three kinds of worker run the job queue        schema applies Liquibase first
 x-backend: &backend
   build: {context: ., dockerfile: backend/Dockerfile}
-  image: ai-voice-interview-api
+  image: ${REGISTRY:-}ai-voice-interview-api:${IMAGE_TAG:-local}
   env_file: backend/.env
   environment: &env
     DATABASE_URL: postgres://interview:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/interview
-    REDIS_URL: redis://redis:6379/0
+    # set REDIS_URL to nothing to do without Redis (docs/OPERATIONS.md)
+    REDIS_URL: ${REDIS_URL-redis://redis:6379/0}
+    APP_VERSION: ${IMAGE_TAG:-local}
     ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost},api,127.0.0.1
     TRUST_PROXY_SSL_HEADER: "true"
     # proxies in front of the API, this stack's own web server included. With a load balancer or CDN that ends TLS in front: 2.
@@ -24,6 +26,7 @@ x-backend: &backend
 services:
   web:
     build: {context: ., dockerfile: deploy/web.Dockerfile}
+    image: ${REGISTRY:-}ai-voice-interview-web:${IMAGE_TAG:-local}
     ports: ["${WEB_PORT:-8080}:80"]
     depends_on: {api: {condition: service_healthy}}
     restart: unless-stopped
@@ -35,15 +38,27 @@ services:
     deploy: {replicas: 2, update_config: {parallelism: 1, order: start-first, failure_action: rollback}}
     stop_grace_period: 30s
 
-  worker:
+  # Three kinds of worker, so that slow webhook receivers or models cannot hold every slot and delay the 10 s sweep.
+  # Every queue named in the code (realtime, default, ai, maintenance, webhooks) must be in one of these lists.
+  # --delete-jobs successful: the arguments of finished jobs carry invitation links (encrypted), and nothing needs them.
+  worker: &worker
     <<: *backend
-    command: python manage.py procrastinate worker --concurrency 8
+    command: python manage.py procrastinate worker --queues default,ai,maintenance --concurrency 8 --delete-jobs successful
     deploy: {replicas: 2}
     stop_grace_period: 90s
     healthcheck: {test: ["CMD", "python", "manage.py", "procrastinate", "healthchecks"], interval: 60s, timeout: 50s, retries: 3}
 
+  worker-webhooks:
+    <<: *worker
+    command: python manage.py procrastinate worker --queues webhooks --concurrency 8 --delete-jobs successful
+
+  worker-realtime:
+    <<: *worker
+    command: python manage.py procrastinate worker --queues realtime --concurrency 2 --delete-jobs successful
+
   schema:
     build: {context: ., dockerfile: deploy/liquibase.Dockerfile}
+    image: ${REGISTRY:-}ai-voice-interview-schema:${IMAGE_TAG:-local}
     environment:
       LIQUIBASE_COMMAND_URL: jdbc:postgresql://db:5432/interview
       LIQUIBASE_COMMAND_USERNAME: interview
@@ -67,19 +82,11 @@ services:
     restart: unless-stopped
     healthcheck: {test: ["CMD-SHELL", "pg_isready -U interview"], interval: 5s, retries: 10}
 
-  backup:                            # hourly dump, kept for 7 days (RPO 1 h). Copy the volume off this host.
+  backup:                            # hourly dump and file copy, kept for 7 days (deploy/backup.sh). Copy the volume off this host.
     image: postgres:17-alpine
     environment: {PGHOST: db, PGPASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}"}
-    entrypoint: ["sh", "-c"]
-    command:
-      - |
-        while true; do
-          f=/backups/interview-$$(date -u +%Y%m%dT%H%M%SZ).dump
-          pg_dump -U interview -Fc interview > $$f.part && mv $$f.part $$f || rm -f $$f.part
-          find /backups -name '*.dump' -mtime +7 -delete
-          sleep 3600
-        done
-    volumes: [backups:/backups]
+    entrypoint: ["sh", "/backup.sh"]
+    volumes: ["./deploy/backup.sh:/backup.sh:ro", "media:/media:ro", "backups:/backups"]
     depends_on: {db: {condition: service_healthy}}
     restart: unless-stopped
 
@@ -92,8 +99,25 @@ services:
   prometheus:
     image: prom/prometheus:v3.8.0
     profiles: [monitoring]
+    # 35 days, so that the 30-day availability rule has its data
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--storage.tsdb.retention.time=35d"]
     volumes: ["./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro", "./deploy/alerts.yml:/etc/prometheus/alerts.yml:ro", "./deploy/metrics_token:/etc/prometheus/metrics_token:ro", "prometheus:/prometheus"]
     ports: ["127.0.0.1:9090:9090"]
     restart: unless-stopped
 
-volumes: {pgdata: {}, media: {}, backups: {}, prometheus: {}}
+  alertmanager:                      # sends what Prometheus raises to a webhook, an e-mail address or both
+    image: prom/alertmanager:v0.28.1
+    profiles: [monitoring]
+    environment:
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
+      ALERT_EMAIL_FROM: ${ALERT_EMAIL_FROM:-}
+      ALERT_SMTP_HOST: ${ALERT_SMTP_HOST:-}
+      ALERT_SMTP_USER: ${ALERT_SMTP_USER:-}
+      ALERT_SMTP_PASSWORD: ${ALERT_SMTP_PASSWORD:-}
+    entrypoint: ["/bin/sh", "/alertmanager.sh"]
+    volumes: ["./deploy/alertmanager.sh:/alertmanager.sh:ro", "alertmanager:/alertmanager"]
+    ports: ["127.0.0.1:9093:9093"]
+    restart: unless-stopped
+
+volumes: {pgdata: {}, media: {}, backups: {}, prometheus: {}, alertmanager: {}}

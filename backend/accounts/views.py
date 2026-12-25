@@ -301,6 +301,9 @@ class MembersView(APIView):
         require_recent_login(request)
         email = serializers.EmailField().run_validation(request.data.get('email'))
         role = serializers.ChoiceField(choices=Role.choices).run_validation(request.data.get('role', Role.RECRUITER))
+        if role == Role.OWNER and not settings.EMAIL_ENABLED:
+            # without letters nobody can prove whose address it is, and the link alone opens the door
+            return Response({'error': 'no_owner_links', 'detail': 'This server sends no e-mail, so a link cannot make somebody an owner. Invite them as a recruiter and change the role once they have joined.'}, status=409)
         token = secrets.token_urlsafe(24)
         MemberInvite.objects.filter(tenant=request.tenant, email__iexact=email, accepted_at=None).delete()      # one open link per person
         inv = MemberInvite.objects.create(
@@ -361,9 +364,9 @@ class JoinView(APIView):
         if inv is None:
             return Response({'error': 'invite_not_found', 'detail': 'This link is not valid any more.'}, status=404)
         if settings.EMAIL_ENABLED and not EmailAddress.objects.filter(user=request.user, email__iexact=inv.email, verified=True).exists():
-            return Response({'error': 'unconfirmed_address', 'detail': f'This invitation is for {inv.email}. Sign in with that address and confirm it first.'}, status=403)
+            return Response({'error': 'unconfirmed_address', 'detail': 'This invitation is for another address, or yours is not confirmed yet. Sign in with the address it was sent to and confirm it first.'}, status=403)
         if inv.email != request.user.email.lower():
-            return Response({'error': 'wrong_account', 'detail': f'This invitation is for {inv.email}. Sign in with that address.'}, status=403)
+            return Response({'error': 'wrong_account', 'detail': 'This invitation is for another address. Sign in with the one it was made for.'}, status=403)
         if Membership.objects.filter(user=request.user, kind=inv.tenant.kind).exists():
             return Response({'error': 'already_member', 'detail': 'You already have a hiring team. Leave or delete it under Settings, then open this link again.'}, status=409)
         Membership.objects.create(user=request.user, tenant=inv.tenant, role=inv.role)

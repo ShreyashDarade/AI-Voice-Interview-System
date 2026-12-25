@@ -100,3 +100,17 @@ class AuditLog(models.Model):
     class Meta:
         ordering = ['-id']
         indexes = [models.Index(fields=['tenant', '-id'], name='audit_tenant_idx')]
+
+
+class IdempotentRequest(models.Model):
+    """What a request with an ``Idempotency-Key`` was answered, so that sending it again does not do it again (api/idempotency.py)."""
+    tenant = models.ForeignKey('proctoring.Tenant', on_delete=models.CASCADE, related_name='+', db_index=False)
+    key = models.CharField(max_length=128)
+    fingerprint = models.CharField(max_length=64)                  # of the request, so that a key is not used for two different ones
+    status = models.PositiveSmallIntegerField(default=0)
+    body = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['tenant', 'key'], name='idempotent_tenant_key_uniq')]
+        indexes = [models.Index(fields=['created_at'], name='idempotent_created_idx')]

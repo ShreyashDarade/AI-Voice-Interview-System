@@ -147,8 +147,10 @@ social media/customer success "manager" and "lead generation" do not count). War
 * > 10 MB -> `FileTooLarge`; PDF > 200 pages -> `TooManyPages`; 20 < pages <= 200 -> first 20 parsed + `truncated_pages`.
 * Password protected PDF -> `EncryptedFile`. Corrupt containers -> `ResumeParseError`/`UnsupportedFormat`.
 * DOCX: member count, total/actual decompressed size, per-member ratio, path traversal; members are read through a
-  bounded reader (declared sizes are not trusted); XML with a DTD/entity declaration is rejected, parser runs with
-  `resolve_entities=False, no_network=True`.
+  bounded reader (declared sizes are not trusted); XML must be UTF-8 or UTF-16, at most 8 MB per member with at most
+  400,000 tags and 400,000 attributes; a DTD/entity declaration is rejected, parser runs with
+  `resolve_entities=False, no_network=True`. An external template, object, frame or subdocument in any `.rels` member
+  raises `MaliciousFile`; external hyperlinks are allowed.
 * PDF: the non-stream parts of the file, as uploaded and as re-serialised by PDFium (object streams unpacked, name
   escapes and encryption removed), are scanned for `/JavaScript /JS /Launch
   /EmbeddedFile(s) /OpenAction /AA /AcroForm /XFA /RichMedia /SubmitForm`. **`/Launch`, or JavaScript together with
@@ -162,7 +164,7 @@ social media/customer success "manager" and "lead generation" do not count). War
 
 | code | severity | notes |
 |---|---|---|
-| `hidden_text` | low (<20 chars) / medium / **high (> 50 chars)** | PDF: white/near-white on a light backdrop (judged from the rendered page), render mode 3, zero opacity, < 3 pt, off-page; DOCX `vanish`, white, tiny. Excluded from all extraction, sample <= 200 chars in `details` |
+| `hidden_text` | low (<20 chars) / medium / **high (> 50 chars)** | PDF: white/near-white on a light backdrop (judged from the rendered page), render mode 3, zero opacity, < 3 pt, off-page, words that leave no trace on the rendered page (`covered_text`: painted over, or in the colour of the panel behind); DOCX `vanish`, tiny, near-white or the colour of its shading (styles, document defaults and theme colours resolved), unshown `mc:AlternateContent` choices; ODT hidden text and paragraphs. Excluded from all extraction, sample <= 200 chars in `details` |
 | `prompt_injection_text` | high | instructions aimed at an AI screener (visible or hidden); never forwarded unsanitised |
 | `keyword_stuffing` | medium / high | > 60 listed skills (> 100 = high), repeated-token runs, skills repeated >= 10x without sentences |
 | `timeline_overlap_fulltime` | low | full-time roles at *different* companies overlapping > 3 months (also warning code) |
@@ -234,9 +236,10 @@ of the entry, not as a second page column.
   dates in a separate column) can still mis-order text or mis-assign title/company. Confidence values are heuristics, not
   calibrated probabilities.
 * Title/company assignment relies on lexicons; unusual job titles without a known title word are classified by position.
-* Hidden-text detection covers near-white, render-mode-3, fully transparent, tiny and off-page text (PDF) and DOCX
-  `vanish`/white/tiny runs. It does **not** detect coloured text painted over by another shape, clipping paths,
-  hidden optional-content layers or text that merely matches a non-white background. Render-mode-3 text is kept (with
+* PDF words are judged painted over only when their box renders as one flat colour, and only words with two or more
+  letters or digits: a cover with other writing or a picture on top, clipping paths and hidden optional-content layers
+  are **not** detected. DOCX backgrounds drawn as shapes, text-box fills, table-style shading and page colour are not
+  resolved. Render-mode-3 text is kept (with
   an `ocr_text_layer` warning) only when it is the searchable layer of a scan: a picture covering over 60 % of the
   page and next to no visible text.
 * OCR needs `pytesseract` + the `tesseract` binary (found on `PATH`, `TESSERACT_CMD`, or the default Windows /

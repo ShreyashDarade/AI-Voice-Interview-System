@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 
 from django.conf import settings
+from django.db import connection
 from procrastinate import RetryStrategy
 from procrastinate.contrib.django import app
 from procrastinate.jobs import Status
@@ -51,3 +52,9 @@ async def rescue_jobs(context, timestamp: int):
 def purge(timestamp: int):
     """Delete evidence, recordings, sessions and resumes past their retention date."""
     logger.info('purge %s', services.purge_expired())
+    with connection.cursor() as c:
+        # yesterday's answers to repeated requests, counters that have run out, and jobs that have ended (their arguments can name people)
+        c.execute("DELETE FROM accounts_idempotentrequest WHERE created_at < now() - interval '1 day'")
+        c.execute('DELETE FROM django_cache WHERE expires < now()')
+        c.execute("DELETE FROM procrastinate_jobs WHERE status IN ('succeeded', 'failed', 'cancelled', 'aborted') AND coalesce(scheduled_at, now() - interval '8 days') < now() "
+                  "AND id IN (SELECT job_id FROM procrastinate_events GROUP BY job_id HAVING max(at) < now() - interval '7 days')")

@@ -33,7 +33,7 @@ systems do the same through the API and webhooks.
 | Scorecard | within 5 minutes of the end |
 | Availability | 99.9% a month (43 minutes) for starting and continuing interviews |
 | Losing one API process | interviews continue after a reconnect of under 10 s; at most the current sentence is lost |
-| Recovery | RPO 1 hour (hourly dump), RTO 30 minutes |
+| Recovery | RPO 1 hour for database and files (hourly dump and file copy), RTO 30 minutes. The copies are on the same host: until they are copied elsewhere, a lost disk loses both |
 
 ## 2. Estimates
 
@@ -43,12 +43,21 @@ systems do the same through the API and webhooks.
 | Frames to analyse | 150 x 2/s | 300/s |
 | CPU for frames | 300/s x ~70 ms | **~21 cores at peak** |
 | Upload per candidate | 2 x 60 KB + 32 KB/s audio | ~1.2 Mbit/s, 180 Mbit/s at peak |
+| Download per candidate, while the interviewer speaks | 24,000 samples/s x 2 bytes = 48 kB/s | 384 kbit/s; 58 Mbit/s if all 150 heard it at once, about half that if it speaks half the time |
 | Database | state poll every 4 s, heartbeat every 8 s, state save every 15 s, telemetry | 100-200 small queries/s at peak |
+| Rows per interview | assumed: 80 turns (`core_transcriptturn`), 100 events (`proctoring_proctorevent`), up to 60 stills (`proctoring_evidence`), one each of interview, session, scorecard and resume with their competency scores | ~250 rows, **~250,000 a day** |
+| Database size | 80 turns x 0.5 kB + 100 events x 1 kB (two 64-character hashes, details, indexes) + 60 stills x 0.3 kB + plan, session state, scorecard and resume text ~60 kB | ~0.25 MB each, **~0.25 GB a day, ~22 GB** at 90 days |
 | Storage | 12 MB audio + up to 2.4 MB stills + resume, 90 days | ~15 MB each, **~1.4 TB** |
 | Voice model sessions | one per interview | 150 concurrent (provider quota) |
 
-**Conclusion.** The bottleneck is CPU for camera analysis, then the provider's session quota. The database is not close to a
-limit. So the API tier scales out, and PostgreSQL stays one primary with a standby for failover.
+**Conclusion.** The bottleneck is CPU for camera analysis, then the provider's session quota. The queries and the size of the
+database are not close to a limit. So the API tier scales out, and PostgreSQL stays one primary with a standby for failover.
+
+Two things do grow with that tier. Each API and worker process may open `DB_POOL_MAX` (16) connections, and Compose allows
+200 (`max_connections`): nine API replicas and six workers could ask for 240, so set `DB_POOL_MAX=8` in `backend/.env` before
+going that far. And at 22 GB an hourly dump kept for 7 days is 168 dumps (about 1 TB if each compresses to a third): change
+to continuous archiving, or a managed PostgreSQL with point-in-time recovery, well before then. The row and size figures are
+worked out from the tables, not measured.
 
 *70 ms is a planning figure.* Measured on the development PC (12 threads, busy with other work at the same time) with
 two API processes, real camera pictures over sockets and eight people using the app:
@@ -70,6 +79,7 @@ or about 3 cores: plan 4 vCPUs per replica and 8 + 1 replicas for the peak above
         v                                                 v
  +---------------------------- web: nginx ------------------------------+
  |  serves the React app; balances /api /_allauth /ws over the replicas  |
+ |  to the one with the fewest connections                               |
  +-----------------------------------------------------------------------+
         |                                  |
         v                                  v
@@ -81,12 +91,12 @@ or about 3 cores: plan 4 vCPUs per replica and 8 + 1 replicas for the peak above
  +--------+----------+            +---------+---------+
           |        \                       /   |
           |         +---- Redis ----------+    |      push between replicas, cache, rate limits
-          v              (optional)            v      (polling and PostgreSQL take over without it)
+          v          (when REDIS_URL is set)   v      (without REDIS_URL: polling and PostgreSQL)
  +-------------------- PostgreSQL ----------------------+        object storage or volume
  | business data, hash-chained event log, job queue     |        recordings, stills, resumes
  +-------------------------+----------------------------+
                            ^
-                  worker x2 (Procrastinate)  --> text model (scorecards), webhooks, ATS, e-mail, retention
+                  workers (Procrastinate)  --> text model (scorecards), webhooks, ATS, e-mail, retention
 ```
 
 | Part | Technology | Why |
@@ -100,16 +110,17 @@ or about 3 cores: plan 4 vCPUs per replica and 8 + 1 replicas for the peak above
 | Database failover | Patroni with etcd, multi-host connection string | The client finds the primary; no proxy in between |
 | Speech detection | Silero VAD on onnxruntime | Proctoring must not depend on a remote model |
 | Webhooks | Standard Webhooks signatures | Receivers verify with an existing library |
-| Observability | Prometheus, structlog JSON, Sentry | Alerts in `deploy/alerts.yml` |
+| Observability | Prometheus, Alertmanager, structlog JSON, Sentry | Alerts in `deploy/alerts.yml`, sent by webhook or e-mail |
 
 ### 3.1 What is redundant, and what is not
 
 | Part | Copies | When one is lost |
 |---|---|---|
 | API | 2 or more behind the balancer | requests go to the other one; candidates reconnect by themselves. Tried: the process of a running interview was killed and the interview went on |
-| Worker | 2 | a job of a killed worker starts again within a minute (`jobs.rescue`) |
+| Workers | 2 of each of three kinds (`default, ai, maintenance`; `webhooks`; `realtime`), so that slow receivers or models cannot hold up the 10 s sweep. One of each on one computer | a job of a killed worker starts again within about two minutes (`jobs.rescue`) |
 | PostgreSQL | 1, or primary and standby with `docker-compose.ha.yml` | standby takes over; without it, restore the hourly dump |
-| Redis | 0 or 1, optional | sockets poll every 4 s and rate limits open; nothing is stored only there |
+| Recordings, stills, resumes (`media` volume) | **1**, or a bucket (`S3_BUCKET`) | restore the hourly copy: up to an hour of files is lost. With a bucket, what the bucket keeps; switch versioning on |
+| Redis | with `REDIS_URL` set: 1 in Compose, and **needed** | signing in, signing up and password letters fail until it is back (django-allauth counts them in the cache). Way out: a managed Redis with failover behind one address, or no `REDIS_URL`, and the cache is a PostgreSQL table |
 | Web server | 1 per host | holds no state; run one per host behind the load balancer or CDN of your provider |
 | AI provider | every provider with a key | the next model, then the next provider, also in the middle of an interview |
 
@@ -134,7 +145,7 @@ decision would be worse than a slow one. If analytics becomes heavy, cache it pe
 
 ```
  visitor --HTTPS--> Cloudflare --tunnel--> cloudflared --> Caddy 127.0.0.1:8080 --+--> API 127.0.0.1:8011
-                                                             web app, headers     +--> API 127.0.0.1:8012 --> PostgreSQL <-- worker
+                                                             web app, headers     +--> API 127.0.0.1:8012 --> PostgreSQL <-- 3 workers
 ```
 
 `deploy/publish.py` starts and watches all of it. No port is open to the network. The visitor's address comes from the header that Cloudflare
@@ -156,9 +167,14 @@ sets, and anything a visitor claims about it is discarded.
 
 ```
 created -> preflight -> active <-> paused -> completed | terminated | expired
-             consent     start     30 s silent or          90 s without return (to a person, never "fail")
+             consent     start     30 s silent or          not back in time (to a person, never "fail")
                                    connection lost
 ```
+
+**Time to come back.** A candidate who drops has 90 s. Once their browser has opened the page again they have up to 3 more
+minutes for the camera check, but the break never grows past 15 minutes in all. When the platform or the AI provider was the
+cause (every place taken, or no interviewer) the session waits up to 30 minutes, counted over the whole interview, the time
+is given back, and the return is not counted against the candidate.
 
 ### 4.2 One interview socket
 
@@ -285,8 +301,9 @@ decision (or that there is none yet) and a link back. Integrity data is never se
 ### 4.11 Fairness report
 
 After the interview a candidate may answer three voluntary questions. `core/fairness_report.py` turns them into selection rates and impact
-ratios per group. Reviewers never see single answers, and small groups are withheld. The figures have no filters and change only after ten more
-people were decided on: two reports that differ by one person would give that person's answer away.
+ratios per group. Reviewers never see single answers, and small groups are withheld. The figures have no filters, count only interviews held to the
+end, and change only after ten more people were decided on and at least seven days: two reports that differ by one person would give that person's
+answer away.
 
 ### 4.12 Practice for students (`hiring/practice_services.py`, `llm/practice_coaching.py`)
 
@@ -319,8 +336,8 @@ page counts down in their own time zone.
 
 Changing keys, members, the webhook address or deleting a space asks for the password again. There is no admin site.
 
-Endpoints are closed by default (`HasTenant`), and another organisation's object is a 404. Rate limits are shared between processes and
-take a lock per caller, so a parallel burst cannot pass them.
+Endpoints are closed by default (`HasTenant`), and another organisation's object is a 404. Rate limits are shared between processes; those on
+expensive actions take a lock per caller, so a parallel burst cannot pass them.
 
 ### 4.15 Data
 
@@ -343,7 +360,7 @@ Everything from a browser is treated as made up. The limits are enforced on the 
   pictures arrive. Small things a candidate can cause at will use at most half of the picture budget.
 * **Texts and files.** Patterns that run on strangers' text are bounded. A resume is read in a process of its own (four at a time, 30 s), counted in elements, lines and
   pages before memory is used, and stored under an ending that says what it is. Macros and parts loaded from elsewhere are refused.
-* **The team's AI bill.** Six resume uploads per link, five submissions per exercise, 60 returns, and the time limit is checked before a paid session opens.
+* **The team's AI bill.** Six resume uploads per link, five submissions per exercise, 60 connections to the interviewer, and the time limit is checked before a paid session opens.
 * **Settings from other software** (`policy_overrides`) are checked for name, type and range, and the detectors are built once before anything is stored.
 * **Waiting** for a model, a file parser, a vendor or a name server never holds a database connection.
 
@@ -351,18 +368,21 @@ Everything from a browser is treated as made up. The limits are enforced on the 
 
 `hiring/services.py` has one function each for an interview, an invitation that was never used, and a person; every endpoint calls them, so none
 forgets the resume or the recording. Deleting a space closes it at once (members, keys and links stop working) and a job erases the files and
-rows; the job can be repeated when it was interrupted. `proctoring.purge` does the same every night for whatever is past its date.
+rows; the job can be repeated when it was interrupted. `proctoring.purge` does the same every night for whatever is past its date. Backups keep erased data for up to
+7 more days (OPERATIONS, "Back up and restore").
 
 ## 5. Failure behaviour
 
 | Failure | What happens |
 |---|---|
 | API replica dies or is replaced | sockets reconnect to another replica; the voice session resumes from its handle |
-| Voice model unreachable | five attempts, then the page keeps retrying for 80 s and the session stays resumable |
+| Voice model unreachable | retries, then the next model and provider. If none answers, the session is held for up to 30 minutes and the time is given back; the page tries for 80 s by itself, and the link opens the interview again after that |
+| Every place is taken | the page waits in line for up to 10 minutes; time lost this way during an interview is given back |
 | Text model overloaded | the next usable model of the organisation; then 4 retries; then "failed" with a button to try again |
-| Redis down or absent | with it configured, cache and push fail until it is back; without it, PostgreSQL holds the cache and sockets poll |
-| Slow webhook receiver | delays only its own job; 8 retries over about a day |
-| Worker down | jobs wait in PostgreSQL; `/api/health/ready/` reports `jobs_late` |
+| Scoring job lost | after 30 minutes the scorecard is marked "failed", with the same button (`interviews.unscored`) |
+| Redis down, `REDIS_URL` set | sign-in, sign-up and password letters fail; the other rate limits open, pushes are lost and sockets find changes by polling every 4 s. `/api/health/ready/` does not look at Redis, and no alert does |
+| Slow webhook receiver | holds only a slot of the webhook workers; 8 retries over about a day |
+| Workers down | jobs wait in PostgreSQL; the `JobsLate` alert fires. Without the `realtime` workers silent sessions are not paused or ended |
 | PostgreSQL primary down | Patroni promotes the standby; pooled connections to the dead node are replaced. Measured on one machine: 0.5 s after the promotion, open sockets kept. With the plain `docker-compose.yml` there is one node, and the API reports not ready |
 
 ## 6. Trade-offs and what is not built
@@ -375,4 +395,8 @@ rows; the job can be repeated when it was interrupted. `proctoring.purge` does t
 * **Announced, not built:** paid plans. The page exists and says "Coming soon"; there is no payment service behind it.
 * **Not built:** deepfake detection (no model with clear terms and evidence), a locked-down browser (needs an installed program), interviews by
   phone, authenticity checks of ID documents (needs a verification service).
-* **Built but not run:** the Compose files, S3 storage, and writing to a real ATS account.
+* **Accepted on purpose:**
+  * Without a mail server (`EMAIL_HOST` empty) addresses are not verified, signing up tells whether an address has an account, and a join link
+    works for whoever holds it for one day, so it can only make a recruiter or a reviewer.
+  * An owner who is willing to hold whole interviews with invented people could still narrow down the fairness report.
+* **Built but not run:** the Compose files (with the backup and Alertmanager services), S3 storage, and writing to a real ATS account.

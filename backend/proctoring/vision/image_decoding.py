@@ -6,6 +6,7 @@ import numpy as np
 MAX_JPEG_BYTES = 600_000
 MAX_DIM = 4096
 TARGET_WIDTH = 640
+MAX_SCANS = 20              # progressive cameras and browsers write about 10; every scan costs a pass over the whole picture
 
 
 class BadFrame(ValueError):
@@ -38,11 +39,31 @@ def jpeg_dimensions(data: bytes) -> tuple[int, int]:
     raise BadFrame('no SOF marker')
 
 
+def _check_scans(data: bytes) -> None:
+    """Count the scans as the decoder finds them: segments are skipped by their length (an embedded thumbnail does not count), and in
+    pixel data a marker is any FF that is not followed by 00 or a restart number."""
+    i, n, scans = 2, len(data), 0
+    while (i := data.find(0xFF, i)) >= 0 and i + 1 < n:
+        marker = data[i + 1]
+        if marker == 0xFF:
+            i += 1
+        elif marker <= 0x01 or 0xD0 <= marker <= 0xD8:
+            i += 2
+        elif marker == 0xD9:                                     # end of the picture: nothing after it is decoded
+            return
+        else:
+            scans += marker == 0xDA
+            if scans > MAX_SCANS:
+                raise BadFrame('too many scans')
+            i += 2 + int.from_bytes(data[i + 2:i + 4], 'big')
+
+
 def check_size(data: bytes, max_side: int = MAX_DIM, max_pixels: int = MAX_DIM * MAX_DIM) -> tuple[int, int]:
     """Every picture from outside passes here before anything decodes it."""
     w, h = jpeg_dimensions(data)
     if min(w, h) < 64 or max(w, h) > max_side or w * h > max_pixels or max(w, h) > 8 * min(w, h):
         raise BadFrame(f'unsupported picture size {w}x{h}')
+    _check_scans(data)
     return w, h
 
 

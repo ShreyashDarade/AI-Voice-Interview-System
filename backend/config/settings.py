@@ -91,7 +91,7 @@ MIDDLEWARE = [
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'allauth.account.middleware.AccountMiddleware',
-    'django_structlog.middlewares.RequestMiddleware',
+    'api.request_log.RequestLog',
     'api.metrics.MetricsMiddleware',
     'api.private_responses.private_responses',
 ]
@@ -161,7 +161,8 @@ if REDIS_URL:
                                   'CONFIG': {'hosts': [REDIS_URL], 'capacity': 1000, 'expiry': 60}}}
 else:
     # The cache must be shared between processes or rate limits multiply by the number of workers.
-    CACHES = {'default': {'BACKEND': 'django.core.cache.backends.db.DatabaseCache', 'LOCATION': 'django_cache'}}
+    # Django's own limit is 300 entries: a stranger could push out the counters of failed sign-ins.
+    CACHES = {'default': {'BACKEND': 'django.core.cache.backends.db.DatabaseCache', 'LOCATION': 'django_cache', 'OPTIONS': {'MAX_ENTRIES': 500_000}}}
     # In-process only. Sockets also poll session state, so multi-process correctness does not depend on this layer.
     CHANNEL_LAYERS = {'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}}
 

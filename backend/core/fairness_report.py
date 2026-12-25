@@ -7,32 +7,35 @@ Answers are voluntary and are never shown next to a candidate. Groups below ``MI
 identify people and prove nothing. This is arithmetic, not an independent audit.
 
 Totals can still give a person away when two of them are compared: before and after one answer, with and without one job, or before and
-after changing one decision. So there are no filters, and the figures stay as they are until ``STEP`` more people have answered and been
-decided on.
+after changing one decision. So there are no filters, only interviews that were held to the end count (a team can start and end others by itself),
+and the figures stay as they are until ``STEP`` more people have answered and been decided on, and at least ``DAYS`` days. What remains: a team
+that holds whole interviews with invented people could still narrow the figures down. docs/COMPLIANCE.md says so.
 """
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import timedelta
 
 from django.db import transaction
 from django.db.models import Exists, Max, OuterRef, Subquery
+from django.utils import timezone
 
 from proctoring.models import Tenant
 
-from .models import FairnessAnswer, FairnessRelease, HumanReview
+from .models import FairnessAnswer, FairnessRelease, HumanReview, Interview
 
-MIN_GROUP, STEP = 5, 10
+MIN_GROUP, STEP, DAYS = 5, 10, 7
 DIMENSIONS = {'sex': 'Sex', 'ethnicity': 'Race or ethnicity', 'age_band': 'Age'}
 
 
 def build(tenant) -> dict:
     """The latest release, after making a new one when enough people have come in."""
-    decided = FairnessAnswer.objects.filter(interview__tenant=tenant).filter(Exists(HumanReview.objects.filter(interview=OuterRef('interview'))))
+    decided = FairnessAnswer.objects.filter(interview__tenant=tenant, interview__status=Interview.Status.COMPLETED).filter(Exists(HumanReview.objects.filter(interview=OuterRef('interview'))))
     with transaction.atomic():
         Tenant.objects.select_for_update().get(pk=tenant.pk)
         last = FairnessRelease.objects.filter(tenant=tenant).order_by('-created_at').first()
         new = decided.filter(created_at__gt=last.last_answer_at) if last else decided
-        if new.count() >= STEP:
+        if new.count() >= STEP and (last is None or timezone.now() - last.created_at >= timedelta(days=DAYS)):
             last = FairnessRelease.objects.create(tenant=tenant, answers=decided.count(), last_answer_at=new.aggregate(m=Max('created_at'))['m'],
                                                   totals=_totals(decided))
     head = {'min_group': MIN_GROUP, 'step': STEP}

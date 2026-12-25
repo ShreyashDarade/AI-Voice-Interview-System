@@ -11,6 +11,7 @@ from django.utils import timezone
 from procrastinate import RetryStrategy
 from procrastinate.contrib.django import app
 
+from accounts.encryption import decrypt
 from core.models import CompetencyScore, Interview, Scorecard
 from llm import LLMUnavailable
 
@@ -19,10 +20,11 @@ from . import services
 from .models import Invite, Job
 
 logger = logging.getLogger(__name__)
-SCORING_ATTEMPTS = 4
+SCORING_ATTEMPTS, MAIL_ATTEMPTS = 4, 5
+SEALED = 'invite-link'
 
 
-@app.task(name='interviews.finish', queue='default')
+@app.task(name='interviews.finish', queue='default', retry=RetryStrategy(max_attempts=5, exponential_wait=3))
 def finish_interview(interview_id: str):
     """Runs a few seconds after the end, once the socket has written the last turn."""
     interview = Interview.objects.filter(pk=interview_id).first()
@@ -40,12 +42,12 @@ def _final_code(interview: Interview) -> list:
 
 def request_scoring(interview: Interview) -> None:
     with transaction.atomic():
-        Scorecard.objects.update_or_create(interview=interview, defaults={'status': Scorecard.Status.PENDING, 'error': ''})
+        Scorecard.objects.update_or_create(interview=interview, defaults={'status': Scorecard.Status.PENDING, 'error': '', 'updated_at': timezone.now()})
         score_interview.defer(interview_id=str(interview.id))
 
 
 @app.task(name='interviews.score', queue='ai', pass_context=True,
-          retry=RetryStrategy(max_attempts=SCORING_ATTEMPTS, exponential_wait=5, retry_exceptions={LLMUnavailable}))
+          retry=RetryStrategy(max_attempts=SCORING_ATTEMPTS, exponential_wait=5))
 def score_interview(context, interview_id: str):
     from llm import transcript_scoring
     from llm.model_factory import ModelFactory
@@ -56,11 +58,11 @@ def score_interview(context, interview_id: str):
         result = transcript_scoring.score_interview(ModelFactory(interview.tenant), list(interview.turns.all()), interview.plan,
                                          interview.get_experience_level_display(), interview.candidate_name,
                                          _final_code(interview))
-    except LLMUnavailable as exc:
+    except Exception as exc:                       # noqa: BLE001 - whatever it is, nobody should wait for a score that never comes
         if context.job.attempts < SCORING_ATTEMPTS:
             raise
-        Scorecard.objects.filter(interview=interview).update(status=Scorecard.Status.FAILED, error=str(exc)[:255], updated_at=timezone.now())
-        services.notify_scored(interview, 'failed', None)
+        logger.exception('scoring gave up')
+        _give_up(interview, _reason(exc))
         return
     with transaction.atomic():
         status = Scorecard.Status.READY if result else Scorecard.Status.INSUFFICIENT
@@ -76,7 +78,7 @@ def score_interview(context, interview_id: str):
 
 
 @app.task(name='interviews.coach', queue='ai', pass_context=True,
-          retry=RetryStrategy(max_attempts=SCORING_ATTEMPTS, exponential_wait=5, retry_exceptions={LLMUnavailable}))
+          retry=RetryStrategy(max_attempts=SCORING_ATTEMPTS, exponential_wait=5))
 def coach_practice(context, interview_id: str):
     from llm.model_factory import ModelFactory
     from llm.practice_coaching import coach
@@ -85,19 +87,53 @@ def coach_practice(context, interview_id: str):
         return
     try:
         advice = coach(ModelFactory(interview.tenant), list(interview.turns.all()), _final_code(interview), interview.plan, interview.language)
-    except LLMUnavailable as exc:
+    except Exception as exc:                       # noqa: BLE001
         if context.job.attempts < SCORING_ATTEMPTS:
             raise
-        advice = {'error': str(exc)[:255]}
+        logger.exception('coaching gave up')
+        advice = {'error': _reason(exc)}
     Scorecard.objects.filter(interview=interview).update(coaching=advice, updated_at=timezone.now())
 
 
-@app.task(name='invites.email', queue='default', retry=RetryStrategy(max_attempts=5, exponential_wait=6))
-def send_invite_email(invite_id: str, url: str):
+def _reason(exc: Exception) -> str:
+    return str(exc)[:255] if isinstance(exc, LLMUnavailable) else 'Something went wrong on our side.'
+
+
+def _give_up(interview: Interview, reason: str) -> None:
+    if Scorecard.objects.filter(interview=interview, status=Scorecard.Status.PENDING).update(status=Scorecard.Status.FAILED, error=reason, updated_at=timezone.now()):
+        services.notify_scored(interview, 'failed', None)
+
+
+@app.periodic(cron='*/5 * * * *')
+@app.task(name='interviews.unscored', queue='maintenance', queueing_lock='interviews.unscored')
+def fail_lost_scores(timestamp: int):
+    """A job can be lost with the computer it ran on. After half an hour the page says so and offers another try."""
+    before = timezone.now() - timedelta(minutes=30)
+    for card in Scorecard.objects.select_related('interview__tenant', 'interview__proctor_session').filter(status=Scorecard.Status.PENDING, updated_at__lt=before):
+        logger.error('no score after half an hour: %s', card.interview_id)
+        _give_up(card.interview, 'Scoring did not finish.')
+    Scorecard.objects.filter(status=Scorecard.Status.READY, coaching=None, interview__plan__practice=True, updated_at__lt=before).update(
+        coaching={'error': 'The feedback was not finished.'}, updated_at=timezone.now())
+
+
+@app.task(name='invites.email', queue='default', pass_context=True, retry=RetryStrategy(max_attempts=MAIL_ATTEMPTS, exponential_wait=6))
+def send_invite_email(context, invite_id: str, sealed: str):
     inv = Invite.objects.select_related('job', 'tenant').filter(pk=invite_id).first()
-    if inv is None or inv.status == Invite.Status.REVOKED \
-            or services.hash_token(url.rsplit('/', 1)[-1]) != inv.token_hash:
+    if inv is None:
+        return
+    token = decrypt(sealed, inv.tenant_id, SEALED)
+    if inv.status == Invite.Status.REVOKED or services.hash_token(token) != inv.token_hash:
         return                                   # withdrawn, or replaced by a newer link
+    try:
+        _write_to(inv, services.invite_url(token))
+    except Exception:
+        if context.job.attempts >= MAIL_ATTEMPTS:
+            Invite.objects.filter(pk=inv.pk).update(email_status='failed')
+        raise
+    Invite.objects.filter(pk=inv.pk).update(emailed_at=timezone.now(), email_status='sent')
+
+
+def _write_to(inv: Invite, url: str) -> None:
     job, org = inv.job, inv.tenant.name
     when = (f'It takes place on {schedule.spoken(inv.starts_at, inv.timezone)}. You can come in {schedule.DOOR_MINUTES} minutes before to check your camera, and at most '
             f'{inv.late_minutes} minutes late.\n\nUse this link:\n{url}\n\nThe appointment is attached for your calendar.\n\n' if inv.starts_at
@@ -112,7 +148,6 @@ def send_invite_email(invite_id: str, url: str):
     if inv.starts_at:
         mail.attach('interview.ics', _calendar(inv, f'Join here: {url}'), 'text/calendar')
     mail.send()
-    Invite.objects.filter(pk=inv.pk).update(emailed_at=timezone.now())
 
 
 def _calendar(inv: Invite, description: str) -> bytes:

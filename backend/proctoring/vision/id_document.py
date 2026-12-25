@@ -24,6 +24,8 @@ MAX_SIDE = 2000
 MATCH = 0.363           # SFace cosine at or above this: same person (OpenCV's published threshold)
 MISMATCH = 0.20         # below this: a different face; between the two a person has to look
 NAME_OK, NAME_NO = 85, 60
+# what a reader of print takes for one another. Not a/o: Wang and Wong are two people
+OCR_ALIKE = (('i', 'l'), ('c', 'e'), ('o', 'q'), ('u', 'v'), ('rn', 'm'), ('vv', 'w'), ('cl', 'd'))
 
 _worker = None
 _lock = threading.Lock()        # MediaPipe task objects are not thread-safe, and this is a rare, one-off check
@@ -108,6 +110,15 @@ def _read(img) -> list[str] | None:
     return words
 
 
+def _misread(a: str, b: str) -> bool:
+    """``b`` is ``a`` with exactly one such confusion."""
+    for pair in OCR_ALIKE:
+        for x, y in (pair, pair[::-1]):
+            if any(a.startswith(x, i) and a[:i] + y + a[i + len(x):] == b for i in range(len(a))):
+                return True
+    return False
+
+
 def name_score(expected: str, words: list[str]) -> int:
     """0..100: how well every part of the expected name is found among the words, in any order."""
     from rapidfuzz import fuzz
@@ -119,8 +130,10 @@ def name_score(expected: str, words: list[str]) -> int:
     for p in parts:
         if p in found:
             best = 100.0
-        else:               # short names must be exact: "lee" is one letter from half the dictionary
-            best = max((fuzz.ratio(p, w) for w in found), default=0.0) if len(p) > 3 else 0.0
+        elif len(p) > 4:
+            best = max((fuzz.ratio(p, w) for w in found), default=0.0)
+        else:               # short names must be exact or misread once: "lee" is one letter from half the dictionary
+            best = 90.0 if any(_misread(p, w) for w in found) else 0.0
         total += best * len(p)
         missing |= best < 70
     score = int(round(total / sum(len(p) for p in parts)))

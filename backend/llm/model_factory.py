@@ -5,6 +5,7 @@ Models are written ``provider:model``. Pydantic AI is imported lazily because it
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -173,6 +174,31 @@ class ModelFactory:
 
     def _note_refusal(self, exc: Exception, owner: dict[str, str]) -> None:
         provider = owner.get(getattr(exc, 'model_name', ''))
-        if provider and (getattr(exc, 'status_code', None) == 401 or KEY_REFUSED.search(str(exc))):
+        if provider and _says_refused(exc):
             logger.warning('%s no longer accepts the key', provider)
             usage_services.key_refused(self.tenant_id, provider)
+
+
+def _says_refused(exc: Exception) -> bool:
+    """401, or 400/403 with a code that means the key. The message is not looked at: some providers repeat the prompt in it, and a resume that says
+    "API key not valid" must not switch off a key."""
+    status = getattr(exc, 'status_code', None)
+    if status not in (400, 403):
+        return status == 401
+    body = getattr(exc, 'body', None)
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except ValueError:
+            return False
+
+    def codes(value, depth=0):
+        if depth < 6 and isinstance(value, dict):
+            for k, v in value.items():
+                if k in ('reason', 'code', 'type') and isinstance(v, str):
+                    yield v
+                yield from codes(v, depth + 1)
+        elif depth < 6 and isinstance(value, list):
+            for v in value[:20]:
+                yield from codes(v, depth + 1)
+    return any(len(c) < 60 and KEY_REFUSED.search(c) for c in codes(body))

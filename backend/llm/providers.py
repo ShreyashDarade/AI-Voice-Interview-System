@@ -16,6 +16,7 @@ import httpx
 
 logger = logging.getLogger(__name__)
 #: how providers say that the key itself is revoked, expired or reported as leaked (not that one model is out of reach)
+#: only for what a provider itself says (a code, a status line), never for a whole error text: that can repeat what a stranger wrote
 KEY_REFUSED = re.compile(r'API key (not valid|expired|not found)|API_KEY_INVALID|invalid_api_key|Incorrect API key|reported as leaked|invalid x-api-key', re.I)
 PROBE_TIMEOUT_S = 20
 PARALLEL = 10

@@ -83,6 +83,7 @@ class Interview(models.Model):
     end_reason = models.CharField(max_length=255, blank=True)
     #: Resumption handle of the voice session (Gemini), so a reconnect continues the same conversation.
     voice_handle = models.TextField(blank=True)
+    voice_opens = models.PositiveSmallIntegerField(default=0)      # connections to the interviewer, each of them paid
 
     candidate_rating = models.PositiveSmallIntegerField(null=True, blank=True)
     candidate_feedback = models.TextField(blank=True)

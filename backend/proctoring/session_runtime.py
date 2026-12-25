@@ -79,7 +79,7 @@ class SessionRuntime:
     analyzed: int = 0                        # since the last save
     dropped: int = 0
     seen_s: int = 0                          # time in which at least one frame was analysed, counted in steps of SEEN_STEP_S
-    _step: int = -1
+    _step: int = field(default_factory=lambda: int(time.time() // SEEN_STEP_S))     # this step may have been counted by the runtime before
     last_jpeg: bytes | None = None
     last_screen: bytes | None = None
     users: int = 0
@@ -112,6 +112,13 @@ class SessionRuntime:
         except BadFrame:
             return
         self.last_screen = jpeg
+        if (share := self.pipeline.detector('screen_share')) is not None:
+            share.picture()                       # no lock: this is called on the event loop, which must not wait for a frame
+
+    def set_reference(self, embedding) -> None:
+        """The face this interview has to show, when it becomes known after the runtime was built (ID check)."""
+        with self._lock:
+            self.pipeline.set_reference(embedding)
 
     def handle_event(self, kind: str, data: dict, *, origin: str = 'client', ts: float | None = None) -> list[Signal]:
         with self._lock:
@@ -140,7 +147,6 @@ class SessionRuntime:
 def build_runtime(s: ProctorSession) -> SessionRuntime:
     state: dict[str, Any] = {'baseline': s.baseline, 'detectors': s.detector_state}
     pipe = Pipeline(policy_for(s), get_extractor(), state=state)
-    ident = pipe.detector('identity')
-    if ident is not None and s.reference_embedding:
-        ident.set_reference(s.reference_embedding)
+    if s.reference_embedding:
+        pipe.set_reference(s.reference_embedding)
     return SessionRuntime(session_id=str(s.id), pipeline=pipe)

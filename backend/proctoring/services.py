@@ -26,7 +26,7 @@ from django.db import transaction
 from django.db.models import F
 from django.utils import timezone
 
-from core.models import Interview, Recording, Resume
+from core.models import Interview, Recording, Resume, Scorecard
 
 from . import session_push, webhooks
 from .framework import audit_chain, session_tokens
@@ -45,6 +45,10 @@ LIMITATIONS = [
     'Overlay tools that hide from screen capture, and a second device out of camera view, cannot be '
     'detected from video alone.',
 ]
+
+
+# A dropped connection has the policy's 90 s. Whoever has opened the page again gets three minutes more, never over a quarter of an hour in all.
+COMING_BACK_S, LONGEST_BREAK_S, MAX_HOLD_S = 180, 900, 1800
 
 
 class ProctorError(Exception):
@@ -74,6 +78,7 @@ class SocketStatus:
 # --------------------------------------------------------------------------- helpers
 def policy_for(s: ProctorSession) -> Policy:
     overrides = dict(s.policy_overrides or {})
+    overrides.pop('accommodations', None)          # agreed adjustments are a field of their own; rows from before that rule may still hold them here
     if s.accommodations:
         overrides['accommodations'] = list(s.accommodations)
     p = get_policy(s.policy_name, overrides)
@@ -218,6 +223,8 @@ def record_id_check(session_id, result: Mapping) -> ProctorSession:
     s = _lock(session_id)
     if s.is_terminal or s.started_at:
         raise ProctorError('too_late', 'The ID check happens before the interview')
+    if not s.consent_at:
+        raise ProctorError('consent_required', 'Agree to the interview first', 412)
     s.id_check = {k: result.get(k) for k in ('face_match', 'name_match', 'readable', 'problems')}
     if result.get('face_match') and result.get('live_embedding'):
         s.reference_embedding = result['live_embedding']     # whoever showed the document has to be the one who sits the interview
@@ -270,6 +277,9 @@ def start_session(session_id, *, ip: str | None, user_agent: str = '') -> Procto
         if not capabilities()['video']:
             # Failing closed: an interview nobody can proctor must not start looking like a proctored one.
             raise ProctorError('proctoring_unavailable', 'Video analysis is not available on this server', 503)
+    if s.interview.status == Interview.Status.PENDING:
+        from hiring.services import keep_daily_limit             # several people can have agreed while there was room for one
+        keep_daily_limit(s.tenant, s.interview.duration_minutes, exclude=s.interview_id)
     now = timezone.now()
     s.state, s.started_at = ProctorSession.State.ACTIVE, now
     s.first_ip = s.last_ip = ip
@@ -298,6 +308,8 @@ def attach_connection(session_id, conn_id: str, *, ip: str | None, user_agent: s
         issues.append({'issue': 'ip_changed', 'from': s.last_ip, 'to': ip})
     replaced = bool(s.owner_conn)
     s.owner_conn = conn_id
+    if s.state == ProctorSession.State.ACTIVE:
+        _release_hold(s)                           # let in before the sweep had noticed that nobody was there
     gap = _resume(s)
     s.last_heartbeat = timezone.now()
     s.last_ip = ip or s.last_ip
@@ -311,10 +323,52 @@ def _resume(s: ProctorSession) -> float:
     if s.state != ProctorSession.State.PAUSED or not s.disconnected_at:
         return 0.0
     gap = (timezone.now() - s.disconnected_at).total_seconds()
-    s.reconnect_count += 1
-    s.state, s.disconnected_at = ProctorSession.State.ACTIVE, None
-    append_event(s, kind='connection_restored', details={'gap_s': round(gap, 1), 'reconnects': s.reconnect_count})
-    return gap
+    ours = _release_hold(s)
+    s.reconnect_count += not ours
+    s.state, s.disconnected_at, s.grace_until = ProctorSession.State.ACTIVE, None, None
+    append_event(s, kind='connection_restored', details={'gap_s': round(gap, 1), 'reconnects': s.reconnect_count, **({'platform_fault_s': ours} if ours else {})})
+    return 0.0 if ours else gap                     # what was our fault is not held against anybody
+
+
+def _release_hold(s: ProctorSession) -> int:
+    if s.hold_since is None:
+        return 0
+    lost = min(MAX_HOLD_S - s.held_s, int((timezone.now() - s.hold_since).total_seconds()))
+    s.held_s, s.hold_since = s.held_s + max(0, lost), None
+    return max(1, lost)
+
+
+@transaction.atomic
+def hold(session_id) -> None:
+    """The interview cannot go on because of us: every place is taken, or the interviewer does not answer. It waits, and the time is given back."""
+    s = _lock(session_id)
+    if s.is_terminal or not s.started_at or s.held_s >= MAX_HOLD_S:
+        return
+    now = timezone.now()
+    s.hold_since = s.hold_since or now
+    s.grace_until = s.hold_since + timedelta(seconds=MAX_HOLD_S - s.held_s)
+    s.save(update_fields=['hold_since', 'grace_until', 'updated_at'])
+
+
+@transaction.atomic
+def coming_back(session_id) -> None:
+    """The candidate has opened the page again and has to look at the camera check first, so a little more time than for a dropped connection."""
+    s = _lock(session_id)
+    if s.state != ProctorSession.State.PAUSED or not s.disconnected_at:
+        return
+    until = min(timezone.now() + timedelta(seconds=COMING_BACK_S), s.disconnected_at + timedelta(seconds=LONGEST_BREAK_S))
+    if s.grace_until is None or until > s.grace_until:
+        s.grace_until = until
+        s.save(update_fields=['grace_until', 'updated_at'])
+
+
+@transaction.atomic
+def note(session_id, kind: str, details: Mapping | None = None) -> None:
+    """Something the reviewer should know that counts against nobody."""
+    s = _lock(session_id)
+    if not s.is_terminal:
+        append_event(s, kind=kind, details=details)
+        s.save()
 
 
 @transaction.atomic
@@ -374,7 +428,7 @@ def _coverage(s: ProctorSession, policy: Policy, now: datetime) -> float | None:
     them must not make up for minutes without a picture."""
     if not policy.wants_video or not s.started_at:
         return None
-    elapsed = (now - s.started_at).total_seconds()
+    elapsed = (now - s.started_at).total_seconds() - s.held_s
     return min(1.0, s.seen_seconds / elapsed) if elapsed > 0 else None
 
 
@@ -398,6 +452,8 @@ def _finish(s: ProctorSession, state: str, verdict: Verdict, reason: str, event_
     s.owner_conn = ''
     _wipe_biometrics(s)
     s.interview.finish(_INTERVIEW_STATUS[state], reason)
+    if (s.interview.plan or {}).get('competencies'):
+        Scorecard.objects.get_or_create(interview=s.interview)             # "being scored" from this moment on
     append_event(s, kind=event_kind, details={'reason': reason, 'verdict': verdict.value})
     s.save()
     webhooks.enqueue(s, webhook)
@@ -461,7 +517,7 @@ def _pause_if_silent(s: ProctorSession, now: datetime) -> bool:
 
 
 def _expire_if_gone(s: ProctorSession, now: datetime) -> bool:
-    if s.state != ProctorSession.State.PAUSED or (now - s.disconnected_at).total_seconds() <= policy_for(s).disconnect_grace_s:
+    if s.state != ProctorSession.State.PAUSED or (s.grace_until and now <= s.grace_until) or (now - s.disconnected_at).total_seconds() <= policy_for(s).disconnect_grace_s:
         return False
     # Abandonment is not proof of cheating: always route to a human, never auto-fail.
     _finish(s, ProctorSession.State.EXPIRED, Verdict.REVIEW, 'candidate_disconnected', 'session_expired', 'session.expired')

@@ -136,6 +136,7 @@ const parts = (lang: Lang): Part[] => [
     <Example of="invite" lang={lang} />
     <p>The answer contains <code>url</code>, the candidate’s personal link. It is returned only this once. The candidate opens it, uploads a resume, agrees to the terms and starts; your software has nothing more to do.</p>
     <p><code>external_ref</code> is your own number for this person. It comes back with the result, so that you know who it belongs to.</p>
+    <p>If your connection breaks before the answer arrives, you do not know whether the invitation exists. Send a text of your own, different for each invitation, as the header <code>Idempotency-Key</code>. Then you can simply repeat the request: you get the first answer again, and nobody is invited twice.</p>
     <h3>For a fixed time</h3>
     <Example of="time" lang={lang} />
     <p><code>starts_at</code> is a date and time with its offset, such as <code>2027-02-15T10:00:00+05:30</code>. The page opens 15 minutes earlier, and the candidate may be up to <code>late_minutes</code> late. To move it, send the new time to <code>/api/invites/INVITE_ID/reschedule/</code>. The link stays the same.</p>

@@ -19,3 +19,4 @@ databaseChangeLog:
   - include: {file: 016-no-admin-site.sql, relativeToChangelogFile: true}
   - include: {file: 017-seen-seconds.sql, relativeToChangelogFile: true}
   - include: {file: 018-security-review.sql, relativeToChangelogFile: true}
+  - include: {file: 019-second-review.sql, relativeToChangelogFile: true}

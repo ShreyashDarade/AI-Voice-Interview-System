@@ -127,7 +127,7 @@ class ProctorMixin:
                 # Whatever arrives shows that the page is there. If only its own "heartbeat" counted, leaving that one message out would
                 # pause the checks while the interview went on.
                 self._alive_at = now
-                self.feed('__heartbeat__', {}, 'client')
+                self.feed('__heartbeat__', {})             # as the server's own: a flood of other messages must not push it out
             await self.on_message(text_data, bytes_data)
         except Exception as exc:                   # noqa: BLE001
             self._bad += 1
@@ -160,6 +160,7 @@ class ProctorMixin:
             return await self.refuse(CLOSE_UNKNOWN)
         if self.full_for(s.tenant_id):
             metrics.SOCKETS_REFUSED.inc()
+            await db(services.hold)(sid)               # the page tries again by itself; the time is given back
             return await self.refuse(CLOSE_FULL)
         self.conn_id = str(uuid.uuid4())
         self._ip = scope_ip(self.scope)
@@ -176,6 +177,8 @@ class ProctorMixin:
         await self._subscribe('group_add', sid)
         self.runtime = RUNTIMES.get(sid) or await db(rt.build_runtime)(s)
         RUNTIMES[sid] = self.runtime
+        if s.reference_embedding:
+            self.runtime.set_reference(s.reference_embedding)          # the document may have been shown after this runtime was made
         self.runtime.users += 1
         self._frame_task: asyncio.Task | None = None
         self._warned_size: asyncio.Task | None = None
@@ -325,7 +328,7 @@ class ProctorMixin:
         if t == 'events':
             self.feed('__batch__', data, 'client')
         elif t == 'heartbeat':
-            self.feed('__heartbeat__', {}, 'client')
+            pass                                       # `receive` has counted it
         elif t == 'complete':
             await self.complete()
         else:
@@ -415,7 +418,8 @@ class ProctorMixin:
                     return await self.close(code=CLOSE_NOT_STARTED)            # the camera check is not a place to stay
                 if status.session.state == ProctorSession.State.PAUSED and now - self._alive_at > TICK_INTERVAL_S * 3:
                     return await self.close(code=CLOSE_SILENT)                 # a page that says nothing connects again when it is back
-                if status.session.state == ProctorSession.State.ACTIVE:
+                # Also while it is paused: somebody who keeps the page from reporting itself is still being interviewed.
+                if status.session.state in (ProctorSession.State.ACTIVE, ProctorSession.State.PAUSED):
                     await self._apply(await asyncio.to_thread(self.runtime.tick, now))
                 await self._check_side_camera(status.session, now)
                 await self.on_tick(status.session, now)
@@ -431,7 +435,7 @@ class ProctorMixin:
             return
         on = s.side_camera_at is not None and now - s.side_camera_at.timestamp() < SIDE_CAMERA_TIMEOUT_S
         await self.send_json({'type': 'side_camera', 'on': on})
-        if not on and s.state == ProctorSession.State.ACTIVE:
+        if not on and s.state in (ProctorSession.State.ACTIVE, ProctorSession.State.PAUSED):
             await self._apply([Signal(kind='side_camera_missing', category=Category.DEVICE, source=Source.SYSTEM, confidence=0.9,
                                       severity=Severity.MEDIUM, ts=now)])
 

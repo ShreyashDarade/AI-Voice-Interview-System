@@ -18,7 +18,7 @@ export function Room({ token, cred, devices, info, onEnd }: Props) {
   const link = useRef<Connection | null>(null)
   const end = useRef(onEnd)
   const [levels, setLevels] = useState<{ mic: AnalyserNode; speaker: AnalyserNode } | null>(null)
-  const [state, setState] = useState<'connecting' | 'live' | 'reconnecting'>('connecting')
+  const [state, setState] = useState<'connecting' | 'live' | 'reconnecting' | 'full'>('connecting')
   const [lines, setLines] = useState<Line[]>([])
   const [current, setCurrent] = useState<Line | null>(null)
   const noticed = useRef(0)
@@ -40,7 +40,7 @@ export function Room({ token, cred, devices, info, onEnd }: Props) {
   useEffect(() => {
     if (self.current) self.current.srcObject = devices.stream
     const c = new Connection(cred, devices.stream, {
-      connection: (s) => setState(s === 'open' ? 'live' : 'reconnecting'),
+      connection: (s) => setState(s === 'open' ? 'live' : s),
       ended: (how, message) => end.current(how, message),
       sound: (mic, speaker) => setLevels({ mic, speaker }),
       message: (m) => {
@@ -138,7 +138,7 @@ export function Room({ token, cred, devices, info, onEnd }: Props) {
       <main id="main" className="room-main">
         <VoiceForm listen={listen} />
         <p className="room-state" role="status">
-          {state === 'connecting' ? 'Connecting you to the interviewer' : state === 'reconnecting' ? 'Reconnecting. Please stay on this page.' : !floor ? 'The interviewer speaks first' : speaking ? 'Listening to you' : 'Speak whenever you are ready. You can interrupt.'}
+          {state === 'connecting' ? 'Connecting you to the interviewer' : state === 'full' ? 'All places are taken at the moment. Stay on this page: it goes on by itself, and you get the time back.' : state === 'reconnecting' ? 'Reconnecting. Please stay on this page.' : !floor ? 'The interviewer speaks first' : speaking ? 'Listening to you' : 'Speak whenever you are ready. You can interrupt.'}
         </p>
         <h1 className="question" aria-live="polite">{question?.text ?? ' '}</h1>
         {exercise && <ExercisePanel key={exercise.question} keep={`code:${cred.session_id}:${exercise.question}`} question={exercise.question} exercise={exercise.data} onSubmit={(s) => link.current?.sendCode(s)} />}

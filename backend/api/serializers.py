@@ -21,7 +21,7 @@ class NameField(serializers.CharField):
 
     def to_internal_value(self, data):
         text = ' '.join(super().to_internal_value(data).split())
-        if re.search(r'://|\bwww\.|\w\.\w{2,}/', text, re.I) or self.person and re.search(r'\w\.(?:com|net|org|io|ru|cn|info|biz|xyz|top|link|site|online|app|dev)\b', text, re.I):
+        if re.search(r'://|\bwww\.|\w\.\w{2,}/', text, re.I) or self.person and hiring.has_address(text):
             raise serializers.ValidationError('Write a name without a web address.')
         return text
 
@@ -144,11 +144,16 @@ class DraftPlanSerializer(serializers.Serializer):
 class InviteSerializer(serializers.ModelSerializer):
     job_title = serializers.CharField(source='job.title', read_only=True)
     expired = serializers.SerializerMethodField()
+    begun = serializers.SerializerMethodField()
 
     class Meta:
         model = Invite
         fields = ['id', 'job', 'job_title', 'candidate_name', 'candidate_email', 'language', 'accommodations', 'external_ref',
-                  'status', 'expired', 'expires_at', 'starts_at', 'late_minutes', 'timezone', 'interview', 'emailed_at', 'opened_at', 'created_at']
+                  'status', 'expired', 'expires_at', 'starts_at', 'late_minutes', 'timezone', 'interview', 'begun', 'email_status', 'emailed_at', 'opened_at', 'created_at']
+
+    def get_begun(self, inv) -> bool:
+        """False for somebody who agreed and then never got past the camera check: their invitation can still be changed."""
+        return inv.interview_id is not None and inv.interview.status != Interview.Status.PENDING
 
     def get_expired(self, inv) -> bool:
         from django.utils import timezone
@@ -176,7 +181,7 @@ class InviteTimeSerializer(serializers.Serializer):
 
 class InviteCreateSerializer(InviteTimeSerializer):
     job = serializers.UUIDField()
-    candidate_name = NameField(max_length=255, person=True)
+    candidate_name = NameField(max_length=80, person=True)
     candidate_email = serializers.EmailField()
     language = serializers.ChoiceField(choices=LANGUAGE_CHOICES, required=False, allow_blank=True, default='')
     accommodations = serializers.ListField(child=serializers.ChoiceField(choices=sorted(ACCOMMODATIONS)), default=list)

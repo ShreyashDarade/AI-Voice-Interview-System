@@ -6,7 +6,9 @@ import ipaddress
 import json
 import logging
 import socket
+import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
@@ -22,7 +24,15 @@ from core.db_release import hand_back_connection
 from .models import ProctorSession, Tenant, WebhookDelivery
 
 logger = logging.getLogger(__name__)
-_names = ThreadPoolExecutor(max_workers=4, thread_name_prefix='dns')
+# a name server that does not answer keeps its thread long after the caller gave up, so there are many threads, and one domain
+# may only have a few of them: otherwise a handful of slow names stops every other team's lookups
+_names = ThreadPoolExecutor(max_workers=32, thread_name_prefix='dns')
+_PER_DOMAIN = 4
+_asking: Counter = Counter()
+_asking_lock = threading.Lock()
+# NAT64 and the old IPv4-compatible form lead to an IPv4 address that the flags below do not look at
+_VIA_IPV4 = tuple(ipaddress.ip_network(n) for n in ('64:ff9b::/96', '64:ff9b:1::/48', '::/96'))
+_NOT_PUBLIC = 'webhook host does not resolve to a public address'   # one message: it must not tell which internal names exist
 
 
 class UnsafeUrl(ValueError):
@@ -31,6 +41,44 @@ class UnsafeUrl(ValueError):
 
 class DeliveryFailed(Exception):
     """Raised so the job queue retries with backoff."""
+
+
+def _public(a) -> bool:
+    if a.version == 6:
+        if a.ipv4_mapped or a.is_site_local or any(a in n for n in _VIA_IPV4):
+            return False
+        if a.sixtofour and not _public(a.sixtofour):
+            return False
+    return a.is_global and not a.is_multicast
+
+
+def _domain(host: str) -> str:
+    """The part of a name that somebody had to register: every name below it is answered by the same owner."""
+    labels = host.lower().rstrip('.').split('.')
+    two_part = len(labels) > 2 and len(labels[-1]) == 2 and labels[-2] in ('co', 'com', 'net', 'org', 'ac', 'gov', 'edu')
+    return '.'.join(labels[-3 if two_part else -2:])
+
+
+def _lookup(host: str, port: int) -> list:
+    domain = _domain(host)
+    with _asking_lock:
+        if _asking[domain] >= _PER_DOMAIN:
+            raise TimeoutError
+        _asking[domain] += 1
+
+    def done(_) -> None:
+        with _asking_lock:
+            _asking[domain] -= 1
+            if not _asking[domain]:
+                del _asking[domain]
+
+    answer = _names.submit(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
+    answer.add_done_callback(done)
+    try:
+        return answer.result(timeout=5)
+    except TimeoutError:
+        answer.cancel()                    # if it has not started, it never will
+        raise
 
 
 def resolve_public(url: str) -> tuple[str, str, int]:
@@ -43,12 +91,12 @@ def resolve_public(url: str) -> tuple[str, str, int]:
     try:
         port = p.port or 443
         hand_back_connection()                    # whoever owns the name decides how long the answer takes
-        infos = _names.submit(socket.getaddrinfo, p.hostname, port, type=socket.SOCK_STREAM).result(timeout=5)
+        infos = _lookup(p.hostname, port)
     except (socket.gaierror, ValueError, UnicodeError, TimeoutError):
-        raise UnsafeUrl('webhook host does not resolve')
+        raise UnsafeUrl(_NOT_PUBLIC)
     addresses = [ipaddress.ip_address(i[4][0]) for i in infos]
-    if not addresses or any(not a.is_global or a.is_multicast for a in addresses):
-        raise UnsafeUrl('webhook host resolves to a non-public address')
+    if not addresses or not all(_public(a) for a in addresses):
+        raise UnsafeUrl(_NOT_PUBLIC)
     return str(addresses[0]), p.hostname, port
 
 
