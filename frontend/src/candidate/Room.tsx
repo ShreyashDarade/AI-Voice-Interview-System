@@ -1,15 +1,16 @@
 import { Maximize, MonitorUp, PhoneOff } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { clock } from '../lib/format'
 import { Button, Dialog, Note } from '../ui'
+import { CubeForm, type Voice } from '../ui/CubeForm'
+import { loudness } from './media'
 import { candidateApi, Connection, type Credentials, type Ending } from './connection'
 import type { Exercise } from '../lib/types'
 import type { Devices } from './DeviceCheck'
 import { ExercisePanel } from './ExercisePanel'
-import { VoiceLine } from './VoiceLine'
 
 interface Line { speaker: 'candidate' | 'interviewer'; text: string }
-type Props = { token: string; cred: Credentials; devices: Devices; info: { job: { title: string }; organisation: string; require_screen_share: boolean }; onEnd: (how: Ending, message?: string) => void }
+type Props = { token: string; cred: Credentials; devices: Devices; info: { practice: boolean; job: { title: string }; organisation: string; require_screen_share: boolean }; onEnd: (how: Ending, message?: string) => void }
 
 export function Room({ token, cred, devices, info, onEnd }: Props) {
   const self = useRef<HTMLVideoElement>(null)
@@ -87,6 +88,18 @@ export function Room({ token, cred, devices, info, onEnd }: Props) {
     } catch { /* the candidate closed the picker; the prompt stays */ }
   }
 
+  // Only the candidate moves the form: the server hears speech, and the page follows its loudness. The interviewer's own voice,
+  // which can leak from the loudspeaker into the microphone, does nothing.
+  const heard = useRef(false)
+  useEffect(() => { heard.current = speaking })
+  const scratch = useRef(new Float32Array(512))
+  const listen = useCallback((): Voice => {
+    if (!levels) return { level: 0, speaking: false }
+    const level = loudness(levels.mic, scratch.current)
+    const other = loudness(levels.speaker, scratch.current) > 0.02
+    return { level, speaking: heard.current || (!other && level > 0.1) }
+  }, [levels])
+
   const elapsed = clockBase ? now + clockBase.skew - clockBase.startedAt : 0
   const left = clockBase ? clockBase.minutes * 60_000 - elapsed : null
   const question = current?.speaker === 'interviewer' ? current : [...lines].reverse().find((l) => l.speaker === 'interviewer')
@@ -108,18 +121,18 @@ export function Room({ token, cred, devices, info, onEnd }: Props) {
       </div>
 
       <main id="main" className="room-main">
+        <CubeForm listen={listen} />
         <p className="room-state" role="status">
           {state === 'connecting' ? 'Connecting you to the interviewer' : state === 'reconnecting' ? 'Reconnecting. Please stay on this page.' : speaking ? 'Listening to you' : 'Speak whenever you are ready. You can interrupt.'}
         </p>
         <h1 className="question" aria-live="polite">{question?.text ?? ' '}</h1>
-        <VoiceLine mic={levels?.mic ?? null} speaker={levels?.speaker ?? null} />
         {exercise && <ExercisePanel key={exercise.question} question={exercise.question} exercise={exercise.data} onSubmit={(s) => link.current?.sendCode(s)} />}
         <p className="answer" aria-hidden>{answer.length > 220 ? `…${answer.slice(-220)}` : answer}</p>
       </main>
 
       <video ref={self} className="self" autoPlay muted playsInline aria-label="Your camera" />
 
-      <Dialog open={asking} onClose={() => setAsking(false)} title="End the interview now?" description="The conversation so far is sent to the hiring team. You cannot come back to it.">
+      <Dialog open={asking} onClose={() => setAsking(false)} title="End the interview now?" description={info.practice ? 'You get feedback on what you said so far. You cannot come back to this round.' : 'The conversation so far is sent to the hiring team. You cannot come back to it.'}>
         <div className="actions">
           <Button kind="red" onClick={() => { setAsking(false); link.current?.finish() }}>End interview</Button>
           <Button kind="plain" onClick={() => setAsking(false)}>Keep going</Button>

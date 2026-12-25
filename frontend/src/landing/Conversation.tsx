@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { clock } from '../lib/format'
+import { CubeForm } from '../ui/CubeForm'
 import type { Turn } from '../lib/types'
 
 /**
- * The recorded interview as two pen lines. It reads itself slowly; the pointer takes over and shows what was being said
+ * The recorded interview, read out word by word above the form the candidate's voice builds. It reads itself slowly; the pointer takes over and shows what was being said
  * there. A click plays it.
  */
 export function Conversation({ turns, peaks, total, at, playing, onSeek }: { turns: Turn[]; peaks: [number, number][]; total: number; at: number; playing: boolean; onSeek: (ms: number) => void }) {
@@ -34,10 +35,13 @@ export function Conversation({ turns, peaks, total, at, playing, onSeek }: { tur
   const words = useMemo(() => turn?.text.split(' ') ?? [], [turn])
   const said = turn ? Math.ceil(words.length * Math.min(1, (ms - turn.offset_ms) / Math.max(1, (end - turn.offset_ms) * 0.8))) : 0
 
-  const path = useMemo(() => [1, 0].map((who) => {
-    const mid = who ? 34 : 96
-    return `M0 ${mid}` + peaks.map((p, i) => ` L${((i + 0.5) / peaks.length) * 1000} ${mid + (i % 2 ? 1 : -1) * Math.min(1, p[who as 0 | 1] * 2.6) * 28}`).join('')
-  }), [peaks])
+  // the same form as in the interview room, moved here by the recorded candidate
+  const now = useRef(0)
+  useEffect(() => { now.current = pos })
+  const listen = useCallback(() => {
+    const level = Math.min(1, (peaks[Math.floor(now.current * peaks.length)]?.[0] ?? 0) * 2.6), candidate = turns.findLast((t) => t.offset_ms <= now.current * total)?.speaker === 'candidate'
+    return { level, speaking: candidate && level > 0.04 }
+  }, [peaks, turns, total])
 
   const point = (e: PointerEvent) => { const r = box.current!.getBoundingClientRect(); setHover(Math.min(0.999, Math.max(0, (e.clientX - r.left) / r.width))) }
   const keys = (e: KeyboardEvent) => {
@@ -49,11 +53,10 @@ export function Conversation({ turns, peaks, total, at, playing, onSeek }: { tur
     <div className="convo">
       <p className="convo-who">{turn?.speaker === 'candidate' ? 'The candidate' : 'The AI interviewer'}<span className="num">{clock(ms)}</span></p>
       <p className="convo-words" data-who={turn?.speaker}>{words.map((w, i) => <span key={`${index}-${i}`} data-said={i < said}>{w} </span>)}</p>
-      <div ref={box} className="convo-lines" role="slider" tabIndex={0} aria-label="Move through the recorded interview" aria-valuemin={0} aria-valuemax={Math.round(total / 1000)} aria-valuenow={Math.round(ms / 1000)} aria-valuetext={`${clock(ms)}: ${turn?.text ?? ''}`}
+      <CubeForm listen={listen} />
+      <div ref={box} className="convo-track" role="slider" tabIndex={0} aria-label="Move through the recorded interview" aria-valuemin={0} aria-valuemax={Math.round(total / 1000)} aria-valuenow={Math.round(ms / 1000)} aria-valuetext={`${clock(ms)}: ${turn?.text ?? ''}`}
         onPointerMove={point} onPointerLeave={() => setHover(null)} onClick={() => onSeek(ms)} onKeyDown={keys} onBlur={() => setHover(null)}>
-        <svg viewBox="0 0 1000 130" preserveAspectRatio="none" aria-hidden>
-          <path d={path[0]} className="line-them" /><path d={path[1]} className="line-you" />
-        </svg>
+        {turns.map((t, k) => t.speaker === 'candidate' && <b key={t.seq} style={{ left: `${(t.offset_ms / total) * 100}%`, width: `${(((turns[k + 1]?.offset_ms ?? total) - t.offset_ms) / total) * 100}%` }} aria-hidden />)}
         <i style={{ left: `${pos * 100}%` }} aria-hidden />
       </div>
     </div>

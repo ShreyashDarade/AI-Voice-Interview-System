@@ -146,7 +146,13 @@ The platform has no AI keys. Until an organisation adds one, the app shows only 
 * **When a model fails.** Text tasks go on to two more models of the same provider, then to the best one of every other provider with a key.
   An interview does the same while it runs: out of quota moves on at once, other failures after the retries, and the new model continues from a
   recap. The candidate agrees to every provider that could be used; `plan.voice_providers` holds that list and nothing outside it is tried.
-* **Storage.** Keys are encrypted (Fernet, `STORED_SECRETS_KEY`); only the last four characters are ever returned.
+* **Storage (`accounts/encryption.py`).** AES-256-GCM with a key derived per customer and provider from the master key `STORED_SECRETS_KEY`. A value moved
+  to another row does not open. The master key must be set in production, must differ from `SECRET_KEY`, and can be changed with
+  `manage.py rotate_secrets`. Only the last four characters are ever returned, and responses about keys are never cached.
+* **Changing keys or access** asks for the password again 15 minutes after signing in (`accounts/recent_login.py`).
+* **Refused keys** (revoked, expired, leaked) are marked at the first refusal and not used until they are checked again.
+* **The bill.** `accounts_aiusage` counts calls, tokens and voice minutes per day; owners can cap interview minutes a day.
+* **Logs and crash reports** pass `api/log_redaction.py`: keys, tokens and the secret part of candidate links never reach them.
 
 ### 4.7 Proctoring engine
 
@@ -216,7 +222,8 @@ ratios per group. Reviewers never see single answers, and small groups are withh
 
 ### 4.12 Practice for students (`hiring/practice_services.py`, `llm/practice_coaching.py`)
 
-A workspace (`proctoring_tenant.kind`) is a `company` or one person's `practice` space. Behind the scenes a practice round is a job with one
+A workspace (`proctoring_tenant.kind`) is a `company` or one person's `practice` space. One sign-in can have one of each; the page names the
+space it means in the `X-Space` header, and the server checks membership. Behind the scenes a practice round is a job with one
 invite in the student's own space, so the interview room, resumes, coding and scoring are the same code as for hiring.
 
 * **Separation:** `HasTenant` lets a practice space reach only views that name it in `tenant_kinds`; companies cannot call `/api/practice/`.
@@ -226,7 +233,13 @@ invite in the student's own space, so the interview room, resumes, coding and sc
   student said, with [gaps] where a fact is missing. It is stored in `core_scorecard.coaching`.
 * **Keys:** students bring their own AI key as well.
 
-### 4.13 Access
+### 4.13 Interviews at a fixed time (`hiring/schedule_services.py`)
+
+An invite may name a start. The candidate can come in 15 minutes before to check the camera; the session cannot start before the agreed minute or
+later than the allowed delay plus 15 minutes, by the server's clock. A new time keeps the same link. Candidates get a calendar file, and the
+page counts down in their own time zone.
+
+### 4.14 Access
 
 | Caller | Credential | Reaches |
 |---|---|---|
@@ -238,7 +251,7 @@ invite in the student's own space, so the interview room, resumes, coding and sc
 Endpoints are closed by default (`HasTenant`), and another organisation's object is a 404. Rate limits are shared between processes and
 take a lock per caller, so a parallel burst cannot pass them.
 
-### 4.14 Data
+### 4.15 Data
 
 `proctoring_tenant` is the root. `hiring_job` has `hiring_competency` and `hiring_jobquestion`; `hiring_invite` links a job to a
 `core_interview`, which copies rubric and questions into `plan` so later edits do not change past interviews. An interview owns
@@ -266,6 +279,7 @@ take a lock per caller, so a parallel burst cannot pass them.
   extractor into its own service: `FeatureExtractor` is the seam.
 * **Liquibase and Django models are written separately.** `manage.py schema_check` fails when they disagree; CI runs it.
 * **EfficientDet-Lite0 stays the object detector.** D-FINE-N and RF-DETR Nano were measured on 35 photos: not clearly better, 7 to 15 times slower.
+* **Announced, not built:** paid plans. The page exists and says "Coming soon"; there is no payment service behind it.
 * **Not built:** deepfake detection (no model with clear terms and evidence), a locked-down browser (needs an installed program), interviews by
   phone, authenticity checks of ID documents (needs a verification service).
 * **Built but not run:** the Compose files, S3 storage, e-mail delivery, a load test, and writing to a real ATS account.

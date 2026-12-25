@@ -40,10 +40,12 @@
   .room-head { display: flex; align-items: center; gap: 20px; padding: 16px clamp(16px, 3vw, 36px); }
   .room-head p:first-child { display: flex; gap: 12px; flex-wrap: wrap; flex: 1; }
   .time { font-variant-numeric: tabular-nums; }
-  .room-main { display: grid; grid-template-rows: auto auto minmax(120px, 1fr) auto; gap: 20px; width: min(1060px, 100% - 40px); margin: 0 auto; padding: 5vh 0 40px; min-height: 0; }
+  .room-main { display: grid; grid-template-rows: minmax(150px, 1fr) auto auto auto; justify-items: center; gap: 14px; width: min(980px, 100% - 40px); margin: 0 auto; padding: 0 0 30px; min-height: 0; text-align: center; }
+  .cube-form { position: relative; width: 100%; height: 100%; min-height: 0; }
+  .cube-form canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .cube-plain { --e: 0; position: absolute; inset: 0; margin: auto; width: 120px; height: 120px; border-radius: 14px; background: color-mix(in srgb, var(--biro) calc(min(1, var(--e) * 3) * 100%), #a9adb7); scale: calc(.8 + var(--e) * .5); rotate: calc(var(--e) * 45deg); }
   .room-state { color: var(--ink-2); }
-  .question { font-size: clamp(1.5rem, 1rem + 2vw, 2.5rem); font-weight: 400; line-height: 1.22; max-width: 27em; min-height: 3.7em; }
-  .voice-line { width: 100%; height: 100%; min-height: 120px; mask: linear-gradient(90deg, transparent, #000 18%); }
+  .question { font-size: clamp(1.375rem, 1rem + 1.35vw, 2.125rem); font-weight: 400; line-height: 1.26; max-width: 30em; max-height: 32vh; overflow: auto; text-wrap: balance; }
   .answer { min-height: 3.2em; max-width: 62ch; color: var(--biro-deep); }
   .self { position: absolute; right: clamp(16px, 3vw, 36px); bottom: 32px; width: clamp(120px, 15vw, 210px); aspect-ratio: 4 / 3; object-fit: cover; scale: -1 1; border-radius: var(--r); background: var(--ink); }
   .room-notes { display: grid; gap: 10px; width: min(620px, 100% - 32px); margin-inline: auto; }          /* in the flow: never over the question */
@@ -56,7 +58,6 @@
     .terms dd { margin-bottom: 12px; }
     .room-head .btn span { position: absolute; clip-path: inset(50%); }
     .room-main { padding: 12px 0 130px; }
-    .question { min-height: 0; }
     .self { bottom: 16px; }
   }
 }
@@ -68,9 +69,12 @@
   .side-cam video { width: 100%; max-height: 52vh; object-fit: cover; border-radius: var(--r-l); background: var(--ink); }
   .card-guide { position: absolute; inset: 18% 14%; border: 2px dashed rgb(255 255 255 / .85); border-radius: 14px; }
   .mirror[data-plain=true] video { scale: 1 1; }
-  .room[data-coding=true] .room-main { width: calc(100% - 2 * clamp(16px, 3vw, 36px)); grid-template-rows: auto auto minmax(0, 1fr); padding: 6px 0 20px; gap: 12px; }
-  .room[data-coding=true] .question { font-size: 1.1875rem; min-height: 0; max-width: 70ch; }
-  .room[data-coding=true] :is(.voice-line, .answer) { display: none; }
+  .room[data-coding=true] .room-main { width: calc(100% - 2 * clamp(16px, 3vw, 36px)); grid-template: 'form state' auto 'form question' auto 'work work' minmax(0, 1fr) / 92px 1fr; justify-items: start; text-align: left; padding: 0 0 20px; gap: 4px 18px; }
+  .room[data-coding=true] .cube-form { grid-area: form; width: 92px; height: 92px; }
+  .room[data-coding=true] .room-state { grid-area: state; align-self: end; }
+  .room[data-coding=true] .exercise { grid-area: work; width: 100%; margin-top: 12px; }
+  .room[data-coding=true] .question { grid-area: question; font-size: 1.1875rem; max-width: 78ch; max-height: 4.8em; text-wrap: wrap; }
+  .room[data-coding=true] .answer { display: none; }
   .room[data-coding=true] .self { width: 132px; bottom: 16px; }
   .exercise { display: grid; grid-template-columns: minmax(300px, .8fr) 1.4fr; gap: 28px; min-height: 0; }
   .exercise-text { overflow: auto; display: grid; gap: 14px; align-content: start; padding-bottom: 110px; }
@@ -83,5 +87,5 @@
   .cases [data-ok=false] span { border: 0; background: var(--red); color: #fff; }
   .cases em { grid-column: 2; font-style: normal; color: var(--red); }
   .cases code { overflow-wrap: anywhere; }
-  @media (max-width: 960px) { .exercise { grid-template-columns: 1fr; overflow: auto; } .exercise-code { padding-right: 0; grid-template-rows: auto 340px auto auto; } .exercise-text { padding-bottom: 0; } }
+  @media (max-width: 960px) { .room[data-coding=true] .self { display: none; } .exercise { grid-template-columns: 1fr; overflow: auto; } .exercise-code { padding-right: 0; grid-template-rows: auto 340px auto auto; } .exercise-text { padding-bottom: 0; } }
 }

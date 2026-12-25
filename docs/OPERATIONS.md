@@ -87,7 +87,7 @@ Practise this once before going live, and time it: the target is 30 minutes.
 |---|---|
 | `SECRET_KEY` | signs everyone out |
 | `PROCTOR_TOKEN_SECRET` | running interviews need a reload |
-| `STORED_SECRETS_KEY` | organisations must enter their AI and ATS keys again |
+| `STORED_SECRETS_KEY` | put the old one in `STORED_SECRETS_PREVIOUS`, run `manage.py rotate_secrets`, then remove the old one. Lose it and customers must enter their keys again |
 | Organisation API key | Settings, "Replace it"; the old key stops at once |
 
-`SECRET_KEY` is the default for the other two, so set all three before the first real use.
+Production refuses to start without `STORED_SECRETS_KEY`. Any secret can be read from a file: `STORED_SECRETS_KEY_FILE=/run/secrets/...`.

@@ -17,7 +17,8 @@ as `provider:model`, or with `{provider}` to move everything to one provider. Un
    `POST /api/jobs/draft-exercise/` `{title, description, language}` drafts a coding exercise.
 2. `POST /api/jobs/` with the job, `competencies[]` and `questions[]` (a question may carry `exercise {prompt, function, starter, tests}`),
    `require_resume`, `require_screen_share`, `require_id`, `require_side_camera`, `status: "open"`.
-3. `POST /api/invites/` `{job, candidate_name, candidate_email, external_ref?, accommodations?, expires_in_days?}` returns `url`, once.
+3. `POST /api/invites/` `{job, candidate_name, candidate_email, external_ref?, accommodations?, expires_in_days?}` returns `url`, once. For a
+   fixed time add `{starts_at, late_minutes, timezone}`; `POST /api/invites/<id>/reschedule/` changes it and keeps the link.
 4. Webhook `interview.scored` arrives; `GET /api/interviews/<id>/` has transcript, scorecard, recordings and decisions.
 
 `GET /api/interviews/` filters by `status`, `job`, `decision` (`none`, `advance`, `hold`, `decline`), `verdict`, `q`; `order=score`.
