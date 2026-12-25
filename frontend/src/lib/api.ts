@@ -62,6 +62,7 @@ async function authStep(method: string, path: string, body?: unknown): Promise<'
   if (r.status === 401 && flows.some((f) => f.id === 'verify_email' && f.is_pending)) return 'verify_email'
   if (r.status === 401 && method === 'DELETE') return 'done'
   if (r.status === 401 && path === '/password/reset') return 'done'
+  if (r.status === 409) throw new ApiError('You are already signed in with another account in this browser. Reload this page to switch.', 409, 'signed_in')
   const e = data?.errors ?? []
   throw new ApiError(e[0]?.message ?? 'That did not work. Try again.', r.status, e[0]?.code ?? 'error',
     Object.fromEntries(e.filter((x: { param?: string }) => x.param).map((x: { param: string; message: string }) => [x.param, x.message])))

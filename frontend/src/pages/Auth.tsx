@@ -34,23 +34,42 @@ function Audiences() {
   return <div className="views" role="group" aria-label="I am"><button type="button" aria-pressed={now === 'company'} onClick={() => pick('company')}>Hiring team</button><button type="button" aria-pressed={now === 'practice'} onClick={() => pick('practice')}>Student</button></div>
 }
 
+/** Someone already signed in has to choose: go on as they are, or make room for another account. */
+function SignedIn({ email, kind }: { email: string; kind?: Audience }) {
+  const client = useQueryClient()
+  const [params] = useSearchParams()
+  const { run, busy, error } = useAction()
+  const next = params.get('next')
+  const leave = () => void run(async () => { await auth.logout(); return true }).then((ok) => { if (ok) { client.removeQueries({ predicate: (q) => q.queryKey[0] !== 'me' }); void client.resetQueries({ queryKey: ['me'] }) } })
+  return (
+    <Frame title="You are already signed in" lead={<>This browser is signed in as <strong>{email}</strong>{kind && (kind === 'practice' ? ', a student account' : ', a hiring team account')}. To use a different account, sign out first.</>}>
+      {error && <Note tone="bad">{error.message}</Note>}
+      <div className="actions"><Button kind="ink" busy={busy} onClick={leave}>Use another account</Button><Link className={btn()} to={next ? safeNext(next) : '/app'}>Continue as {email}</Link></div>
+    </Frame>
+  )
+}
+
 function useEntered(fallback = '/app') {
   const client = useQueryClient()
   const navigate = useNavigate()
   const [params] = useSearchParams()
-  return async () => {
+  const [entering, setEntering] = useState(false)
+  const enter = async () => {
+    setEntering(true)
     await client.invalidateQueries({ queryKey: ['me'] })
     void navigate(params.get('next') ? safeNext(params.get('next')) : fallback)
   }
+  return { enter, entering }
 }
 
 export function Login() {
   const { run, busy, error } = useAction()
-  const entered = useEntered()
+  const { enter: entered, entering } = useEntered()
   const [params] = useSearchParams()
   const [verify, setVerify] = useState(false)
-  useMe()                                        // sets the CSRF cookie
+  const me = useMe()                             // also sets the CSRF cookie
   if (verify) return <CheckMail />
+  if (me.data?.user && !busy && !entering) return <SignedIn email={me.data.user.email} kind={me.data.organisation?.kind} />
   return (
     <Frame title="Sign in" lead={audienceOf(params) === 'practice' ? 'Practise interviews and see your feedback.' : 'Run interviews and review candidates. Candidates with an invitation link do not need to sign in.'}>
       <Audiences />
@@ -69,10 +88,11 @@ export function Signup() {
   const { run, busy, error, field } = useAction()
   const [params] = useSearchParams()
   const student = audienceOf(params) === 'practice'
-  const entered = useEntered(student ? '/welcome?for=practice' : '/welcome')
+  const { enter: entered, entering } = useEntered(student ? '/welcome?for=practice' : '/welcome')
   const [verify, setVerify] = useState(false)
-  useMe()
+  const me = useMe()
   if (verify) return <CheckMail />
+  if (me.data?.user && !busy && !entering) return <SignedIn email={me.data.user.email} kind={me.data.organisation?.kind} />
   return (
     <Frame title="Create an account" lead={student ? 'Practise with an AI interviewer and get feedback on every answer.' : 'For the people who run interviews. Candidates with an invitation link do not need one.'}>
       <Audiences />
@@ -125,7 +145,7 @@ export function Reset() {
 export function Verify() {
   const { key = '' } = useParams()
   const { run, error } = useAction()
-  const entered = useEntered()
+  const { enter: entered } = useEntered()
   const started = useRef(false)
   const me = useMe()
   useEffect(() => {
