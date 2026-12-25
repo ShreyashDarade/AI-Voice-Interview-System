@@ -1,0 +1,21 @@
+@layer page {
+  .cube-scene { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .choice { position: relative; overflow: hidden; min-height: 100svh; display: grid; align-items: center; background: var(--biro); color: #fff; }
+  .choice-text { position: relative; width: min(1240px, 100% - 48px); margin-inline: auto; padding: 96px 0 64px; display: grid; gap: 26px; }
+  .choice-text > * { width: min(520px, 100%); }
+  .choice h1, .choice h2 { font: 400 clamp(1.875rem, 1.2rem + 2.4vw, 3.25rem)/1.06 var(--display); letter-spacing: -.03em; }
+  .choice-doors { display: grid; gap: 14px; }
+  .choice-doors > div > * { width: 100%; display: grid; grid-template-columns: auto 1fr; gap: 6px 18px; align-items: center; padding: 22px 24px; border: 0; border-radius: var(--r-l); background: var(--sheet); color: var(--ink); text-align: left; text-decoration: none; cursor: pointer; transition: translate .3s var(--ease); }
+  .choice-doors > div > :hover, .choice-doors > div > :focus-visible { translate: 10px 0; }
+  .choice-doors > div > :focus-visible { outline: 3px solid #fff; outline-offset: 3px; }
+  .choice-doors svg { color: var(--biro); }
+  .choice-doors strong { font: 500 1.375rem/1.2 var(--display); }
+  .choice-doors span, .choice-doors em { grid-column: 2; }
+  .choice-doors span { color: var(--ink-2); }
+  .choice-doors em { display: flex; align-items: center; gap: 8px; font-style: normal; font-weight: 500; color: var(--biro-deep); }
+  .choice-doors em svg { transition: translate .25s var(--ease); }
+  .choice-doors :hover > em svg { translate: 5px 0; }
+  .choice .muted, .choice .linkish { color: #fff; }
+  @media (max-aspect-ratio: 115/100) { .choice { align-items: end; } .choice-text { padding: 44svh 0 32px; } }
+  @media (prefers-reduced-motion: reduce) { .choice-doors > div > * { transition: none; } }
+}

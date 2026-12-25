@@ -1,11 +1,14 @@
 import { useQuery } from '@tanstack/react-query'
+import { ArrowRight, Building2, GraduationCap } from 'lucide-react'
 import { useState } from 'react'
 import { Link } from 'react-router'
 import type { Competency, CompetencyScore, Recording, Turn } from '../lib/types'
 import '../pages/app.css'
 import { PlayerBar, ScoreRows, Transcript, usePlayer } from '../pages/ReviewSheet'
 import { btn, Button, Mark, Score, Tag, useTitle } from '../ui'
+import { Choice } from '../ui/Choice'
 import { Conversation } from './Conversation'
+import { Film } from './Film'
 import { InkTrail } from './InkTrail'
 import './landing.css'
 
@@ -13,7 +16,14 @@ import './landing.css'
 interface Recorded { job: string; summary: string; scores: CompetencyScore[]; turns: Turn[]; recordings: Recording[]; peaks: [number, number][]; competencies: Competency[] }
 const FIRST_TURNS = 4
 const NO_TURNS: Turn[] = []
+const NO_PEAKS: [number, number][] = []
 const NO_RECORDINGS: Recording[] = []
+const NO_SCORES: CompetencyScore[] = []
+/** The weighted mean of the scores, with a person's own in place of the draft's. */
+const mean = (scores: CompetencyScore[], own: Record<string, number>) => {
+  const rated = scores.map((s) => ({ v: own[s.competency] ?? s.score, w: s.weight })).filter((s): s is { v: number; w: number } => s.v !== null)
+  return rated.length ? Math.round((rated.reduce((a, s) => a + s.v * s.w, 0) / rated.reduce((a, s) => a + s.w, 0)) * 10) / 10 : null
+}
 const source = (r: Recording) => `/interview/${r.id}.ogg`
 
 const CHECKS: [string, string][] = [
@@ -40,8 +50,7 @@ export default function Landing() {
     setFocus(seq)
     if (t) player.seek(t.offset_ms)
   }
-  const rated = (data?.scores ?? []).map((s) => ({ v: mine[s.competency] ?? s.score, w: s.weight })).filter((s): s is { v: number; w: number } => s.v !== null)
-  const overall = rated.length ? Math.round((rated.reduce((a, s) => a + s.v * s.w, 0) / rated.reduce((a, s) => a + s.w, 0)) * 10) / 10 : null
+  const drafted = mean(data?.scores ?? NO_SCORES, {}), overall = mean(data?.scores ?? NO_SCORES, mine)
   const decided = Object.keys(mine).length > 0
 
   return (
@@ -66,6 +75,8 @@ export default function Landing() {
             </div>
           )}
         </section>
+
+        <Film turns={turns} peaks={data?.peaks ?? NO_PEAKS} total={player.total} overall={drafted} />
 
         <section id="listen" className="wrap listen">
           <div className="split-head"><h2>A recorded interview, word by word</h2><p className="muted">This conversation was held with the product for the job “{data?.job}”. The interviewer is the real one. The candidate is a synthesized voice.</p></div>
@@ -101,10 +112,13 @@ export default function Landing() {
             <div><h3>Connect your hiring system</h3><p>Import candidates from Greenhouse, Lever or Ashby and send the result back. Anything else connects through the API and signed webhooks.</p></div>
             <div><h3>Delete on schedule</h3><p>Pictures go after 30 days and interviews after 90, or on the days you set. One button erases a candidate at once.</p></div>
           </div>
-          <div className="doors">
-            <div><h3>You interview people</h3><p>Write one job description, share a link, and read the results.</p><Link className={btn('ink', 'l')} to="/signup">Create an account</Link></div>
-            <div><h3>You are preparing for an interview</h3><p>Pick a job and practise out loud. You get feedback on every answer, and only you see it.</p><Link className={btn('tonal', 'l')} to="/signup?for=practice">Practise as a student</Link></div>
-          </div>
+        </section>
+
+        <section id="start" aria-label="Where to begin">
+          <Choice options={[
+            { side: 'company', content: <Link to="/signup"><Building2 size={26} aria-hidden /><strong>You interview people</strong><span>Write one job description, share a link, and read the results.</span><em>Create an account<ArrowRight size={17} aria-hidden /></em></Link> },
+            { side: 'practice', content: <Link to="/signup?for=practice"><GraduationCap size={26} aria-hidden /><strong>You are preparing for an interview</strong><span>Pick a job and practise out loud. You get feedback on every answer, and only you see it.</span><em>Practise as a student<ArrowRight size={17} aria-hidden /></em></Link> },
+          ]}><h2>Which side of the table are you on?</h2></Choice>
         </section>
       </main>
       <footer className="wrap foot"><span className="brand"><Mark />AI Voice Interview</span><nav aria-label="Footer"><Link to="/how-it-works">How it works</Link><Link to="/login">Sign in</Link></nav></footer>

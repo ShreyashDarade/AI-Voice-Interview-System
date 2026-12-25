@@ -46,6 +46,16 @@
   .split-head { display: grid; grid-template-columns: 1fr 1fr; gap: 20px var(--gap); align-items: end; }
   .listen .talk { max-height: none; overflow: visible; padding-block: 0; font-size: 1.1875rem; }
 
+  /* the film: a stage that stays while the chapters pass over it */
+  .film { position: relative; color: #fff; }
+  .film-stage { position: sticky; top: 0; height: 100svh; background: var(--biro); clip-path: inset(0 calc((1 - var(--in, 1)) * 5vw) round calc((1 - var(--in, 1)) * 48px)); }
+  .film-text { position: relative; margin-top: -100svh; }
+  .film-text > div { min-height: 150svh; display: grid; gap: 18px; align-content: center; justify-items: start; }
+  .film-text > div > * { width: min(460px, 100%); }
+  .film-text .btn { width: auto; }
+  .film-text p { font-size: 1.1875rem; line-height: 1.5; }
+  @media (max-aspect-ratio: 115/100) { .film-text > div { align-content: end; padding-bottom: 44svh; } }
+
   .ink-trail { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   .ink-band > .wrap { position: relative; }
   .ink-band { position: relative; display: grid; background: var(--biro); color: #fff; padding: clamp(56px, 10vh, 120px) 0; }
@@ -78,10 +88,6 @@
   .setup-grid > div:hover::before { scale: 1 1; }
   .setup-grid h3 { font-size: 1.25rem; }
   .setup-grid p { color: var(--ink-2); }
-  .doors { display: grid; grid-template-columns: 1fr 1fr; gap: 16px var(--gap); }
-  .doors > div { display: grid; gap: 12px; justify-items: start; align-content: start; padding: 30px 32px; border-radius: var(--r-l); background: var(--desk); }
-  .doors h3 { font: 400 1.5rem/1.25 var(--display); letter-spacing: -.015em; }
-  .doors p { color: var(--ink-2); max-width: 44ch; }
   .foot { display: flex; justify-content: space-between; align-items: center; padding: 26px 0 34px; border-top: 1px solid var(--rule); }
 
   @media (max-width: 900px) {
@@ -89,7 +95,7 @@
     .hero-text h1 { grid-row: auto; }
     .mine { flex-wrap: wrap; }
     .mine button { width: 44px; height: 44px; flex: none; }
-    .hero-text, .split-head, .ink-grid, .checks, .setup-grid, .doors, .window { grid-template-columns: 1fr; }
+    .hero-text, .split-head, .ink-grid, .checks, .setup-grid, .window { grid-template-columns: 1fr; }
     .window-main { display: none; }
     .land-head nav > a[href^='#'] { display: none; }
     .land-head nav { gap: 14px; }

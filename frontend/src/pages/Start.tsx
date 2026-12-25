@@ -4,6 +4,7 @@ import { Link, Navigate, useSearchParams } from 'react-router'
 import { api } from '../lib/api'
 import { useMe, useSignOut } from '../lib/session'
 import type { Space } from '../lib/types'
+import { Choice } from '../ui/Choice'
 import { AskButton, Button, Dialog, Input, Loading, Mark, Note, onSubmit, useAction, useTitle } from '../ui'
 import './app.css'
 import './practice.css'
@@ -28,20 +29,17 @@ export default function Start() {
   // the two apps share a page but not their data: a full load keeps them apart
   const go = (k: Space) => { if (spaces[k]) location.assign(HOME[k]); else setOpening(k) }
   return (
-    <div className="auth auth--wide">
+    <div className="pick">
       <Link to="/" className="brand"><Mark />AI Voice Interview</Link>
-      <main id="main" className="stack">
-        <h1>Where do you want to go?</h1>
-        <div className="doors-pick">
-          {KINDS.map(({ kind, icon: Icon, title, text }) => (
-            <button key={kind} type="button" onClick={() => go(kind)}>
-              <Icon size={26} aria-hidden /><strong>{title}</strong><span>{text}</span>
-              <em>{spaces[kind] ? <>Open {spaces[kind].name}</> : 'Set up, takes a minute'}<ArrowRight size={17} aria-hidden /></em>
-            </button>
-          ))}
-        </div>
-        <p className="muted">Signed in as {user.email}. <button type="button" className="linkish" onClick={() => void signOut()}>Sign out</button></p>
-        {!spaces.company && !spaces.practice && <DeleteAccount />}
+      <main id="main">
+        <Choice options={KINDS.map(({ kind, icon: Icon, title, text }) => ({ side: kind, content: (
+          <button type="button" onClick={() => go(kind)}>
+            <Icon size={26} aria-hidden /><strong>{title}</strong><span>{text}</span>
+            <em>{spaces[kind] ? <>Open {spaces[kind].name}</> : 'Set up, takes a minute'}<ArrowRight size={17} aria-hidden /></em>
+          </button>
+        ) }))} foot={<><p>Signed in as {user.email}. <button type="button" className="linkish" onClick={() => void signOut()}>Sign out</button></p>{!spaces.company && !spaces.practice && <DeleteAccount />}</>}>
+          <h1>Where do you want to go?</h1>
+        </Choice>
       </main>
       <Open kind={opening} onClose={() => setOpening(null)} />
     </div>
