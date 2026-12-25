@@ -61,7 +61,7 @@ def score_interview(context, interview_id: str):
         return
     with transaction.atomic():
         status = Scorecard.Status.READY if result else Scorecard.Status.INSUFFICIENT
-        fields = {k: result[k] for k in ('overall', 'summary', 'strengths', 'concerns', 'model', 'prompt_version')} if result else {}
+        fields = {k: result[k] for k in ('overall', 'answers', 'summary', 'strengths', 'concerns', 'model', 'prompt_version')} if result else {}
         card, _ = Scorecard.objects.update_or_create(interview=interview, defaults={'status': status, 'error': '', **fields})
         card.scores.all().delete()
         CompetencyScore.objects.bulk_create([CompetencyScore(scorecard=card, position=i, **s)

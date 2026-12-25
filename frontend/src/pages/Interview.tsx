@@ -9,6 +9,9 @@ import { useMe } from '../lib/session'
 import type { Decision, InterviewDetail, Recording, Report } from '../lib/types'
 import { btn, Button, Dialog, Failed, Loading, Note, Score, Tag, TextArea, useAction, useTitle } from '../ui'
 import { verdictTone } from './Interviews'
+import { AttentionBar, Still } from '../ui/Observed'
+import { Answers } from './Answers'
+import { Letter } from './Candidates'
 import { PlayerBar, ScoreRows, Transcript, usePlayer } from './ReviewSheet'
 
 const CodeEditor = lazy(() => import('../ui/CodeEditor'))
@@ -48,7 +51,7 @@ export default function InterviewPage() {
       <Link to="/app/interviews" className="back"><ArrowLeft size={18} aria-hidden />Interviews</Link>
       <div className="page-head">
         <div className="stack-s">
-          <h1>{i.candidate_name || 'Unnamed candidate'}</h1>
+          <h1>{i.candidate_email ? <Link className="plain-link" to={`/app/candidates/profile?email=${encodeURIComponent(i.candidate_email)}`}>{i.candidate_name || 'Unnamed candidate'}</Link> : i.candidate_name || 'Unnamed candidate'}</h1>
           <p className="muted">{[i.job_title, LEVELS[i.experience_level], dateTime(i.start_time ?? i.created_at), minutes(i.duration_seconds)].filter(Boolean).join(', ')}</p>
         </div>
         <div className="actions">
@@ -82,6 +85,7 @@ export default function InterviewPage() {
             </section>
           )}
           {i.candidate_rating && <section className="stack-s"><h2>What the candidate said</h2><p>Rated the experience {i.candidate_rating} out of 5.{i.candidate_feedback && ` “${i.candidate_feedback}”`}</p></section>}
+          {i.scorecard?.status === 'ready' && <div><Letter interview={i.id} /></div>}
           {me.data?.organisation?.role === 'owner' && !running && <Erase id={i.id} name={i.candidate_name} />}
         </aside>
       </div>
@@ -128,6 +132,7 @@ function Sheet({ interview: i, saved, onQuote, onLight }: { interview: Interview
                   <>
                     <div className="overall"><Score value={overall && Math.round(overall * 10) / 10} large inked={Object.keys(mine).length > 0} /><p className="pencil">{card.summary}</p></div>
                     <ScoreRows scores={rows} turns={i.turns} overrides={mine} onQuote={onQuote} onScore={onScore} onLight={onLight} />
+                    {card.answers.length > 0 && <div className="stack-s"><h3>Were the questions answered?</h3><Answers list={card.answers} /></div>}
                     {card.concerns.length > 0 && <div><h3>Worth asking about</h3><ul className="bullets pencil">{card.concerns.map((c) => <li key={c}>{c}</li>)}</ul></div>}
                     <p className="hint row between"><span>Every quote was found in the transcript. Drafted by {card.model}.</span><Button size="s" kind="plain" busy={busy} onClick={rescore}><RefreshCw size={15} aria-hidden />Draft again</Button></p>
                   </>
@@ -166,6 +171,7 @@ function Integrity({ id, live }: { id: string; live: boolean }) {
         <div><dt>Reconnections</dt><dd>{r.session.reconnects}</dd></div>
         <div><dt>Event log</dt><dd>{r.integrity.chain_ok ? `${r.integrity.events} entries, unchanged` : 'Has been altered'}</dd></div>
       </dl>
+      {r.attention && <AttentionBar a={r.attention} />}
       {r.id_check && <Note tone={r.id_check.face_match && r.id_check.name_match ? 'good' : 'warn'}>{idText(r.id_check)}</Note>}
       {r.coverage.video !== null && r.coverage.required !== null && r.coverage.video < r.coverage.required && <Note tone="warn">Too little video arrived to call this interview clear. Judge it from the conversation.</Note>}
       {!r.integrity.chain_ok && <Note tone="bad">The event log does not match its checksums. Do not rely on it for a decision.</Note>}
@@ -177,7 +183,7 @@ function Integrity({ id, live }: { id: string; live: boolean }) {
             <div className="stack-s">
               <strong>{signal(t.kind)}{g.length > 1 && `, ${g.length} times`}</strong>
               <span className="muted">{[typeof t.details.reason === 'string' && t.details.reason.replaceAll('_', ' '), g.length > 1 && `until ${time(g.at(-1)!.at)}`, `${Math.round(Math.max(...g.map((x) => x.confidence)) * 100)}% sure`, g.some((x) => x.strike) && 'counted as a warning'].filter(Boolean).join(', ')}</span>
-              {stills.length > 0 && <div className="stills">{stills.map((e) => <a key={e.id} href={`/api/proctor/sessions/${id}/evidence/${e.id}/`} target="_blank" rel="noreferrer"><img loading="lazy" src={`/api/proctor/sessions/${id}/evidence/${e.id}/`} alt={`${{ screen: 'Screen', side: 'Second camera', camera: 'Camera' }[e.source]} at the moment of: ${signal(t.kind)}`} /></a>)}</div>}
+              {stills.length > 0 && <div className="still-grid">{stills.map((e) => <Still key={e.id} session={id} id={e.id} kind={t.kind} source={e.source} box={g.find((x) => x.seq === e.event_seq)?.details.bbox as number[] | undefined} when={time(g.find((x) => x.seq === e.event_seq)?.at ?? t.at)} />)}</div>}
             </div>
           </li>
         ) })}

@@ -27,7 +27,6 @@ class Job(models.Model):
     language = models.CharField(max_length=12, default='en-US')
     duration_minutes = models.PositiveSmallIntegerField(
         default=30, validators=[MinValueValidator(5), MaxValueValidator(90)])
-    require_resume = models.BooleanField(default=True)
     require_screen_share = models.BooleanField(default=False)
     require_id = models.BooleanField(default=False)
     require_side_camera = models.BooleanField(default=False)       # a phone beside the candidate

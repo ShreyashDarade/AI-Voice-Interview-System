@@ -4,7 +4,6 @@ from __future__ import annotations
 from dataclasses import asdict
 
 from django.conf import settings
-from drf_spectacular.utils import extend_schema
 from rest_framework import generics, serializers
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
@@ -99,7 +98,6 @@ class VendorJobsView(RecruitingView):
             {'id': j.id, 'title': j.title, 'job': str(links[j.id].job_id) if j.id in links else None,
              'job_link': str(links[j.id].id) if j.id in links else None} for j in jobs]})
 
-    @extend_schema(request=JobImportSerializer)
     def post(self, request, provider):
         """Import one of their jobs as a draft job."""
         ser = JobImportSerializer(data=request.data)
@@ -150,7 +148,6 @@ class CandidatePreviewView(RecruitingView):
 
 
 class CandidateImportView(RecruitingView):
-    @extend_schema(request=CandidateImportSerializer)
     def post(self, request, pk):
         """Queue the import of everyone in a stage. Poll the job link for the outcome."""
         link = self.job_link(request, pk)
@@ -199,7 +196,6 @@ class VendorWebhookView(APIView):
     authentication_classes: list = []
     permission_classes = [AllowAny]
 
-    @extend_schema(exclude=True)
     def post(self, request, connection_id):
         body = request.body
         conn = AtsConnection.objects.filter(pk=connection_id, tenant__is_active=True).exclude(

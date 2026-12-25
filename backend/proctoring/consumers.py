@@ -41,6 +41,7 @@ from api.client_ip import scope_ip
 from . import session_push, services
 from . import session_runtime as rt
 from .framework import session_tokens
+from .framework.live_warnings import warning_for
 from .framework.signal_types import Action, Category, Severity, Signal, Source
 from .models import ProctorSession
 
@@ -93,6 +94,7 @@ def clean_events(raw) -> list[dict]:
 
 class ProctorMixin:
     session_id: str | None = None
+    _noted: dict
     runtime: rt.SessionRuntime | None = None
     active_sockets = 0
 
@@ -122,7 +124,7 @@ class ProctorMixin:
         except services.ProctorError:
             return await self.refuse(CLOSE_ENDED)
 
-        self.session_id = sid
+        self.session_id, self._noted = sid, {}
         ProctorMixin.active_sockets += 1
         metrics.SOCKETS.inc()
         await self._subscribe('group_add', sid)
@@ -225,7 +227,9 @@ class ProctorMixin:
             await self._apply(result.signals, now)
             if not self._done and now - self._last_status >= 1.0:       # _apply may have ended the session
                 self._last_status = now
-                await self.send_json({'type': 'status', **result.summary})
+                # a student sees live what the camera makes of them; a candidate only that their face is found
+                shown = result.summary if self.runtime.pipeline.policy.name == 'practice' else {k: result.summary.get(k) for k in ('faces', 'calibrated')}
+                await self.send_json({'type': 'status', **shown})
         except asyncio.CancelledError:
             raise
         except Exception:                      # noqa: BLE001
@@ -321,9 +325,18 @@ class ProctorMixin:
                 self._done = True
                 await self.send_json({'type': 'terminated', 'message': d.message or 'This interview has ended.', 'strikes': d.strikes})
                 await self.close(code=CLOSE_TERMINATED)
-        elif d.new_action and d.message:
-            await self.send_json({'type': 'notice', 'level': Action(d.action).name.lower(), 'message': d.message,
-                                  'strikes': d.strikes, 'max_strikes': r.pipeline.policy.max_strikes})
+        else:
+            await self._warn(res)
+
+    async def _warn(self, res) -> None:
+        """Tell the candidate at once what was noted, every time it counts, not only when the overall level rises."""
+        policy, d = self.runtime.pipeline.policy, res.decision
+        final = d.new_action and d.action >= Action.FLAG and policy.strikes_terminate and d.strikes >= policy.max_strikes - 1
+        for ev in res.persisted:
+            self._noted[ev.kind] = times = self._noted.get(ev.kind, 0) + 1
+            if text := warning_for(ev.kind, times):
+                await self.send_json({'type': 'notice', 'kind': ev.kind, 'level': 'flag' if final else 'warn', 'message': f'Last warning. {text}' if final else text,
+                                      'times': times, 'pictured': bool(ev.evidence_sha256), 'strikes': d.strikes, 'max_strikes': policy.max_strikes})
 
     async def _tick_loop(self) -> None:
         while True:

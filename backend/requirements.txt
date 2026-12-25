@@ -3,7 +3,6 @@
 # --- web / realtime ------------------------------------------------------------
 Django>=6.1.4,<6.2
 djangorestframework>=3.18.3,<4
-drf-spectacular>=0.30,<1           # OpenAPI schema and docs
 django-cors-headers>=4.9,<5
 django-allauth[headless]>=65.23,<66 # recruiter sign-up / login / password reset
 channels>=4.3,<5

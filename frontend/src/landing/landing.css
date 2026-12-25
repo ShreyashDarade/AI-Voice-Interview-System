@@ -27,8 +27,8 @@
   .convo-words span { color: #646a77; transition: color .2s; }          /* not said yet, still readable */
   .convo-words [data-said=true] { color: var(--ink); }
   .convo-words[data-who=candidate] [data-said=true] { color: var(--biro); }
-  .convo .cube-form { position: relative; min-height: 170px; }
-  .convo .cube-form canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .convo .voice-form { position: relative; min-height: 170px; }
+  .convo .voice-form canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
   .convo-track { position: relative; height: 28px; cursor: ew-resize; touch-action: pan-y; }
   .convo-track::before { content: ''; position: absolute; inset: 11px 0; border-radius: 3px; background: #cfd3db; }
   .convo-track b { position: absolute; top: 11px; bottom: 11px; border-radius: 3px; background: #7d9bf3; }

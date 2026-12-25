@@ -23,7 +23,7 @@ class LivenessDetector(FrameDetector):
     def __init__(self, config=None):
         super().__init__(config)
         self.every_s = self.config.get('every_s', 2.0)
-        self.threshold = self.config.get('threshold', 0.1)          # probability of "live" below this is a hit
+        self.threshold = self.config.get('threshold', 0.3)          # probability of "live" below this is a hit
         self.min_duration_s = self.config.get('min_duration_s', 10.0)
         self.max_pose = self.config.get('max_pose_deg', 25.0)
         self.min_brightness = self.config.get('min_brightness', 40.0)

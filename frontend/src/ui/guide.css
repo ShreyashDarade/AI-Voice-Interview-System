@@ -1,0 +1,36 @@
+@layer page {
+  .guide { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 0 clamp(32px, 5vw, 72px); align-items: start; }
+  .guide-toc { position: sticky; top: 24px; margin-left: -12px; }
+  .guide-toc ul { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+  .guide-toc a { display: flex; align-items: center; min-height: 40px; padding: 4px 12px; border-radius: var(--r); color: var(--ink-2); text-decoration: none; line-height: 1.3; }
+  .guide-toc a:hover { background: var(--desk); color: var(--ink); }
+  .guide-body { display: grid; gap: 64px; max-width: 800px; }
+  .guide-body section { display: grid; gap: 18px; scroll-margin-top: 24px; }
+  .guide-body h2 { font-size: 1.75rem; font-weight: 500; letter-spacing: -.02em; line-height: 1.15; }
+  .guide-body h3 { margin-top: 12px; }
+  .guide-body p, .guide-body li, .guide-body dd { max-width: 68ch; }
+  .guide-body ol, .guide-body ul { display: grid; gap: 12px; margin: 0; padding-left: 1.35em; }
+  .guide-body ol { list-style: decimal; }
+  .guide-body ul { list-style: disc; }
+  .guide-body li::marker { color: var(--biro); font-weight: 500; }
+  .guide-body li strong { font-weight: 500; }
+  .guide-table td { vertical-align: top; }
+  .guide-table td:first-child { width: 38%; }
+  .guide-body :not(pre) > code { padding: 1px 5px; border-radius: 4px; background: var(--desk); font: .9em ui-monospace, 'Cascadia Mono', Consolas, monospace; overflow-wrap: break-word; }
+  .code-block { margin: 0; overflow: hidden; border-radius: var(--r); background: var(--ink); color: #eef0f4; }
+  .code-block figcaption { display: flex; justify-content: space-between; align-items: center; padding: 4px 6px 4px 16px; color: #b9bec9; font-size: .875rem; }
+  .code-block button { display: inline-flex; align-items: center; gap: 7px; min-height: 40px; padding: 0 10px; border: 0; border-radius: var(--r-s); background: none; color: inherit; font: inherit; cursor: pointer; }
+  .code-block button:hover { background: #2a2e38; color: #fff; }
+  .code-block pre { margin: 0; padding: 6px 16px 18px; overflow-x: auto; font: .875rem/1.6 ui-monospace, 'Cascadia Mono', Consolas, monospace; }
+  .choices--two { grid-template-columns: repeat(2, minmax(136px, auto)); margin: 0; padding: 0; border: 0; }
+  .guide-page { padding-block: clamp(24px, 6vh, 64px) 110px; display: grid; gap: clamp(36px, 6vh, 64px); }
+  .guide-page > header { display: grid; gap: 14px; max-width: 760px; }
+  .guide-page h1 { font-size: clamp(2.125rem, 1.4rem + 2.6vw, 3.25rem); font-weight: 400; letter-spacing: -.035em; line-height: 1.05; }
+  .guide-page .lead { font-size: 1.1875rem; line-height: 1.5; color: var(--ink-2); }
+  @media (max-width: 860px) {
+    .guide { grid-template-columns: minmax(0, 1fr); gap: 36px; }
+    .guide-toc { position: static; margin-left: 0; border-bottom: 1px solid var(--rule); padding-bottom: 14px; }
+    .guide-toc a { min-height: 44px; padding-inline: 0; }
+    .guide-table td:first-child { width: auto; }
+  }
+}

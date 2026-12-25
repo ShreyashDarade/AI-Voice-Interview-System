@@ -22,6 +22,8 @@ const Interviews = lazy(() => import('./pages/Interviews'))
 const InterviewPage = lazy(() => import('./pages/Interview'))
 const Jobs = lazy(() => import('./pages/Jobs'))
 const JobPage = lazy(() => import('./pages/Job'))
+const Candidates = lazy(() => import('./pages/Candidates'))
+const CandidateProfile = lazy(() => import('./pages/Candidates').then((m) => ({ default: m.CandidateProfile })))
 const Analytics = lazy(() => import('./pages/Analytics'))
 const PracticeShell = lazy(() => import('./pages/PracticeShell'))
 const Practice = lazy(() => import('./pages/Practice'))
@@ -32,6 +34,8 @@ const authPages = () => import('./pages/Auth')
 const page = (name: keyof Awaited<ReturnType<typeof authPages>>) => lazy(() => authPages().then((m) => ({ default: m[name] })))
 const [Login, Signup, Forgot, Reset, Verify, Join] = [page('Login'), page('Signup'), page('Forgot'), page('Reset'), page('Verify'), page('Join')]
 const Start = lazy(() => import('./pages/Start'))
+const HowItWorks = lazy(() => import('./pages/HowItWorks'))
+const Developers = lazy(() => import('./pages/Developers'))
 const Plans = lazy(() => import('./pages/Plans'))
 
 function Root() {
@@ -63,6 +67,7 @@ const router = createBrowserRouter([{
     { path: '/', element: <Landing /> },
     { path: '/i/:token', element: <Candidate /> },
     { path: '/side/:session', element: <SideCamera /> },
+    { path: '/how-it-works', element: <HowItWorks /> },
     { path: '/login', element: <Login /> },
     { path: '/signup', element: <Signup /> },
     { path: '/forgot-password', element: <Forgot /> },
@@ -78,10 +83,13 @@ const router = createBrowserRouter([{
         { path: 'jobs', element: <Jobs /> },
         { path: 'jobs/new', element: <JobPage key="new" /> },
         { path: 'jobs/:id', element: <JobPage /> },
+        { path: 'candidates', element: <Candidates /> },
+        { path: 'candidates/profile', element: <CandidateProfile /> },
         { path: 'analytics', element: <Analytics /> },
         { path: 'setup', element: <Setup /> },
         { path: 'plans', element: <Plans space="company" /> },
         { path: 'settings', element: <Settings /> },
+        { path: 'developers', element: <Developers /> },
       ],
     },
     {

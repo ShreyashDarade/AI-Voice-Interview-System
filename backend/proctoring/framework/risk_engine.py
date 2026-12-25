@@ -86,8 +86,10 @@ class RiskEngine:
         if in_grace and rule.action == Action.NONE and rule.category not in (Category.IDENTITY, Category.TAMPERING):
             return None
 
+        last_strike = max((e.ts for e in self.events if e.strike), default=None)
+        strike = rule.strike and (last_strike is None or signal.ts - last_strike >= self.policy.strike_gap_s)
         ev = CountedEvent(kind=signal.kind, category=rule.category, severity=rule.severity,
-                          points=points, ts=signal.ts, strike=rule.strike, confidence=signal.confidence)
+                          points=points, ts=signal.ts, strike=strike, confidence=signal.confidence)
         self.events.append(ev)
         self._last_counted[signal.kind] = signal.ts
         if rule.action > self._hard_floor:
@@ -126,6 +128,11 @@ class RiskEngine:
             g['max_confidence'] = round(max(g['max_confidence'], e.confidence), 3)
         return sorted(groups.values(), key=lambda g: g['points'], reverse=True)[:top]
 
+    def _repeated(self) -> bool:
+        """Something went on, or happened again, after the candidate was warned about it."""
+        kinds = [e.kind for e in self.events if e.category != Category.CONNECTIVITY]
+        return len(kinds) > len(set(kinds))
+
     # -- decision ---------------------------------------------------------
     def evaluate(self, now: float | None = None) -> Decision:
         now = now if now is not None else time.time()
@@ -135,7 +142,7 @@ class RiskEngine:
         strikes = self.strikes
 
         action = self._hard_floor
-        if score >= p.terminate_at:
+        if score >= p.terminate_at and self._repeated():
             action = max(action, Action.TERMINATE)
         elif score >= p.flag_at:
             action = max(action, Action.FLAG)

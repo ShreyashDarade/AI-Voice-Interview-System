@@ -4,7 +4,8 @@ Read a resume with the organisation's model, and believe it only where the docum
 The offline engine turns the file into text, finds contact details and integrity flags, and stays the fallback. The model
 looks at the pages the way a person does and sorts them into jobs, schools and skills; layouts with columns, sidebars and
 timelines defeat rules. Every value it returns must occur in the extracted text. Anything else is dropped, so nothing can
-be invented, and hidden text cannot reach the result because pictures do not show it.
+be invented, and hidden text cannot reach the result because pictures do not show it. Lines that give orders to an AI are
+taken out before the model reads the text, and no value that contains one is kept; the integrity check reports them.
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ import re
 
 from pydantic import BaseModel, Field
 
+from resume.privacy import is_instruction
 from resume.skills import get_taxonomy
 
 from . import LLMUnavailable
@@ -90,6 +92,7 @@ def _ask(factory, text: str, images: list[bytes]):
 
 def read(factory, engine: dict, text: str, today: str, images: list[bytes] = ()) -> dict:
     """Mutates and returns the engine's result. ``today`` is YYYY-MM."""
+    text = '\n'.join(line for line in text.splitlines() if not is_instruction(line))
     if len(text.split()) < 20:
         return engine
     try:
@@ -102,8 +105,8 @@ def read(factory, engine: dict, text: str, today: str, images: list[bytes] = ())
 
     def keep(value: str, limit: int = 160) -> str:
         nonlocal dropped
-        value = ' '.join(value.split())[:limit]
-        if value and not _in(value, source):
+        value = ' '.join(value.split()).lstrip('-–—•▪●*· ')[:limit]
+        if value and (is_instruction(value) or not _in(value, source)):
             dropped += 1
             return ''
         return value

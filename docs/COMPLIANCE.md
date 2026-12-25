@@ -78,9 +78,10 @@ The candidate page (`frontend/src/candidate/Flow.tsx`) shows all of this. If you
 | Model | Use | Licence | Caveat |
 |---|---|---|---|
 | Silero VAD `silero_vad.onnx` | speech detection | MIT | – |
-| MediaPipe `face_landmarker.task`, `efficientdet_lite0.tflite` | landmarks/pose, objects | Apache-2.0 terms (Google) | ⚠ confirm the bundle terms for your use. |
-| MiniFASNet `minifasnet_v2.onnx`, `minifasnet_v1se.onnx` (Silent-Face, export by yakhyo/face-anti-spoofing) | liveness hint | Apache-2.0 | The authors do not publish their training data → legal review. |
-| WeSpeaker CAM++ `campplus_voxceleb.onnx` | second voice | Apache-2.0 | Trained on VoxCeleb (CC BY 4.0): attribute it. |
+| MediaPipe `face_landmarker.task` | landmarks, gaze, head pose | Apache-2.0 terms (Google) | ⚠ confirm the bundle terms for your use. |
+| RF-DETR Nano `rfdetr_nano_int8.onnx` (Roboflow, 2026, own 8-bit export) | phones, books, screens, people | Apache-2.0 | Trained on COCO. |
+| MiniFASNet V2-SE `facenox_antispoof.onnx` (facenox/face-antispoof-onnx, 2026) | liveness hint | Apache-2.0 | Trained on CelebA-Spoof, whose own terms are for research → legal review. |
+| ReDimNet2 B3 `redimnet2_b3.onnx` (PalabraAI, 2026, own ONNX export) | second voice | MIT | Trained on VoxBlink2, VoxCeleb2 and CN-Celeb2 → attribute them, legal review. |
 | Tesseract English | resumes, ID text | Apache-2.0 | – |
-| OpenCV Zoo `SFace` | identity embeddings | Apache-2.0 | Training-data provenance has been questioned in opencv_zoo issues #313/#318 → legal review. |
+| OpenCV Zoo `SFace` | same face throughout, ID document | Apache-2.0 | **Switched off** (`PROCTOR_ENABLE_IDENTITY`). Weights of 2021, and their training data is questioned in opencv_zoo issues #313/#318. In December 2026 there was no newer free model with a commercial licence: InsightFace's are non-commercial, AuraFace is of 2024. |
 | **Not used**: Ultralytics YOLO (AGPL-3.0, network use triggers copyleft), InsightFace pretrained weights (non-commercial) | – | – | Do not swap these in without a commercial licence. |

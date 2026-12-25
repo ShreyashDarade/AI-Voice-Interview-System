@@ -50,7 +50,7 @@ class MeView(APIView):
             'user': {'email': user.email} if user.is_authenticated else None,
             'organisation': m and {'id': str(m.tenant_id), 'name': m.tenant.name, 'role': m.role, 'kind': m.tenant.kind},
             'spaces': {k: k in mine and {'name': mine[k].tenant.name, 'role': mine[k].role} or None for k in ANY_KIND},
-            'features': {'email': settings.EMAIL_ENABLED},
+            'features': {'email': settings.EMAIL_ENABLED, 'test_mail': settings.TEST_MAIL, 'face_match': settings.PROCTOR['ENABLE_IDENTITY']},
             # purposes that still lack a model; interviews need none missing
             'ai_missing': ModelFactory(m.tenant).missing if m else [],
             'languages': LANGUAGES, 'policies': sorted(PRESETS), 'accommodations': sorted(ACCOMMODATIONS)})

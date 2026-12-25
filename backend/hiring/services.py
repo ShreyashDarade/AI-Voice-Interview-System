@@ -145,7 +145,7 @@ def begin(token: str) -> tuple[Interview, ProctorSession]:
     if inv.starts_at and timezone.now() < schedule.door_opens(inv.starts_at):
         raise HiringError('too_early', f'Your interview starts on {schedule.spoken(inv.starts_at, inv.timezone)}. You can come in {schedule.DOOR_MINUTES} minutes before.')
     job = inv.job
-    if job.require_resume and inv.resume_id is None:
+    if inv.resume_id is None:
         raise HiringError('resume_required', 'Upload your resume first.', 412)
     interview, session = create_interview(
         tenant=inv.tenant, job=job, resume=inv.resume, name=inv.candidate_name, email=inv.candidate_email,
@@ -157,15 +157,17 @@ def begin(token: str) -> tuple[Interview, ProctorSession]:
 
 
 @transaction.atomic
-def create_interview(*, tenant: Tenant, job: Job | None, resume: Resume | None, name: str, email: str, language: str,
+def create_interview(*, tenant: Tenant, job: Job | None, resume: Resume, name: str, email: str, language: str,
                      level: str = '', minutes: int | None = None, policy: str | None = None, overrides: dict | None = None,
                      accommodations=(), external_ref: str = '', starts_at=None, start_by=None) -> tuple[Interview, ProctorSession]:
     overrides = dict(overrides or {})
+    if overrides.get('require_id') and not settings.PROCTOR['ENABLE_IDENTITY']:
+        raise HiringError('not_available', 'The identity document check is switched off on this server.', 400)
     if job is not None and job.require_screen_share:
         overrides.setdefault('require_screen_share', True)
     if job is not None and job.require_side_camera:
         overrides.setdefault('require_side_camera', True)
-    if job is not None and job.require_id:
+    if job is not None and job.require_id and settings.PROCTOR['ENABLE_IDENTITY']:
         overrides.setdefault('require_id', True)
     require_ai(tenant)
     _keep_daily_limit(tenant, minutes or (job.duration_minutes if job else 30))
@@ -175,7 +177,7 @@ def create_interview(*, tenant: Tenant, job: Job | None, resume: Resume | None, 
             **({'starts_at': starts_at.isoformat(), 'start_by': start_by.isoformat()} if starts_at else {})}
     interview = Interview.objects.create(
         tenant=tenant, job=job, resume=resume, candidate_name=name or (resume.candidate_name if resume else ''),
-        candidate_email=email or (resume.email if resume else ''), language=language,
+        candidate_email=email or resume.email, language=language,
         experience_level=level or (job.experience_level if job else Interview._meta.get_field('experience_level').default),
         duration_minutes=minutes or (job.duration_minutes if job else 30), plan=plan)
     session = proctor.create_session(interview=interview, tenant=tenant, policy_name=policy or (job.policy_name if job else None),
@@ -195,6 +197,6 @@ def _keep_daily_limit(tenant: Tenant, minutes: int) -> None:
 
 
 def notify_scored(interview: Interview, status: str, overall: float | None) -> None:
-    webhooks.queue(interview.tenant, 'interview.scored', {'interview_id': str(interview.id), 'status': status, 'overall': overall})
+    webhooks.queue(interview.tenant, 'interview.scored', {'interview_id': str(interview.id), 'external_ref': interview.proctor_session.external_ref, 'status': status, 'overall': overall})
     from integrations.result_push_services import queue_result_push
     queue_result_push(interview)

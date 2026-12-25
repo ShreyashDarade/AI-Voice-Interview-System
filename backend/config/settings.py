@@ -69,7 +69,6 @@ INSTALLED_APPS = [
     'allauth.account',
     'allauth.headless',
     'rest_framework',
-    'drf_spectacular',
     'corsheaders',
     'django_structlog',
     'procrastinate.contrib.django',
@@ -200,7 +199,10 @@ EMAIL_HOST_PASSWORD = os.getenv('EMAIL_HOST_PASSWORD', '')
 EMAIL_USE_TLS = env_bool('EMAIL_USE_TLS', True)
 EMAIL_TIMEOUT = 15
 DEFAULT_FROM_EMAIL = os.getenv('DEFAULT_FROM_EMAIL', EMAIL_HOST_USER or 'no-reply@localhost')
-EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
+# A developer's computer without a mail server: letters become files, and the reset page shows its own link (accounts/test_mail.py).
+TEST_MAIL = DEBUG and not EMAIL_ENABLED
+EMAIL_FILE_PATH = BASE_DIR / 'outbox'
+EMAIL_BACKEND = f"django.core.mail.backends.{'filebased' if TEST_MAIL else 'smtp'}.EmailBackend"
 
 ACCOUNT_LOGIN_METHODS = {'email'}
 ACCOUNT_REAUTHENTICATION_TIMEOUT = 15 * 60               # changing keys or access after this asks for the password again
@@ -234,11 +236,7 @@ REST_FRAMEWORK = {
     'DEFAULT_PAGINATION_CLASS': 'api.pagination.Pages',
     'PAGE_SIZE': 25,
     'EXCEPTION_HANDLER': 'api.exceptions.custom_exception_handler',
-    'DEFAULT_SCHEMA_CLASS': 'api.openapi_schema.ListedSchema',
 }
-SPECTACULAR_SETTINGS = {'TITLE': 'AI interview API', 'VERSION': APP_VERSION, 'SERVE_INCLUDE_SCHEMA': False,
-                        'SERVE_PERMISSIONS': ['rest_framework.permissions.AllowAny'],
-                        'SCHEMA_PATH_PREFIX': r'/api/'}
 
 # --- interviews ------------------------------------------------------------------------
 # There are no AI keys here on purpose: every organisation brings its own (accounts.AiKey, llm/providers.py).
@@ -261,7 +259,8 @@ PROCTOR = {
     'MODEL_DIR': Path(os.getenv('PROCTOR_MODEL_DIR') or BASE_DIR / 'models'),
     'POOL_SIZE': int(os.getenv('PROCTOR_POOL_SIZE') or max(2, min(4, (os.cpu_count() or 4) // 2))),
     'ENABLE_OBJECTS': env_bool('PROCTOR_ENABLE_OBJECTS', True),
-    'ENABLE_IDENTITY': env_bool('PROCTOR_ENABLE_IDENTITY', True),
+    # Off: the only free face model with a commercial licence is from 2021 (docs/COMPLIANCE.md). Also switches the ID document check.
+    'ENABLE_IDENTITY': env_bool('PROCTOR_ENABLE_IDENTITY', False),
     'ENABLE_LIVENESS': env_bool('PROCTOR_ENABLE_LIVENESS', True),
     'DEFAULT_POLICY': os.getenv('PROCTOR_DEFAULT_POLICY', 'standard'),
     'TOKEN_SECRET': os.getenv('PROCTOR_TOKEN_SECRET') or SECRET_KEY,
@@ -271,7 +270,7 @@ PROCTOR = {
     'MAX_WS_MESSAGE_BYTES': int(os.getenv('PROCTOR_MAX_WS_MESSAGE_BYTES', '400000')),
     'EVIDENCE_RETENTION_DAYS': int(os.getenv('PROCTOR_EVIDENCE_RETENTION_DAYS', '30')),
     'SESSION_RETENTION_DAYS': int(os.getenv('PROCTOR_SESSION_RETENTION_DAYS', '90')),
-    'CONSENT_VERSION': os.getenv('PROCTOR_CONSENT_VERSION', '2026-12'),
+    'CONSENT_VERSION': os.getenv('PROCTOR_CONSENT_VERSION', '2026-12-25'),
     'WEBHOOK_TIMEOUT_S': float(os.getenv('PROCTOR_WEBHOOK_TIMEOUT_S', '8')),
     'WEBHOOK_MAX_ATTEMPTS': int(os.getenv('PROCTOR_WEBHOOK_MAX_ATTEMPTS', '8')),
 }

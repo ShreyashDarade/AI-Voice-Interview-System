@@ -4,7 +4,6 @@ from __future__ import annotations
 from django.db.models import Count, Exists, OuterRef, Q
 from django.http import HttpResponse
 from django.utils import timezone
-from drf_spectacular.utils import extend_schema
 from rest_framework import mixins, serializers, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import AllowAny
@@ -59,7 +58,6 @@ class JobViewSet(viewsets.ModelViewSet):
         job.delete()
         return Response(status=204)
 
-    @extend_schema(request=DraftPlanSerializer)
     @action(detail=False, methods=['post'], throttle_classes=[WriteScopedThrottle], throttle_scope='ai')
     def draft(self, request):
         """Draft competencies and questions from a job description. Nothing is saved."""
@@ -126,7 +124,6 @@ class InviteViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.G
             qs = qs.filter(Q(candidate_name__icontains=q) | Q(candidate_email__icontains=q))
         return qs
 
-    @extend_schema(request=InviteCreateSerializer)
     def create(self, request):
         """Returns the invite and its link. The link is shown only once."""
         ser = InviteCreateSerializer(data=request.data)
@@ -150,7 +147,6 @@ class InviteViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.G
         audit(request, 'invite.renewed', inv)
         return Response({**InviteSerializer(inv).data, 'url': url})
 
-    @extend_schema(request=InviteTimeSerializer)
     @action(detail=True, methods=['post'])
     def reschedule(self, request, pk=None):
         """Set another time, or remove it with ``{"starts_at": null}``. The link stays valid."""
@@ -195,9 +191,9 @@ class CandidateInviteView(CandidateView):
             'organisation': inv.tenant.name, 'practice': inv.tenant.kind == inv.tenant.Kind.PRACTICE,
             'interview': str(interview.id) if interview else None, 'job': {'title': job.title, 'department': job.department, 'location': job.location},
             'candidate_name': inv.candidate_name, 'duration_minutes': job.duration_minutes, 'language': LANGUAGES.get(lang, lang),
-            'require_resume': job.require_resume, 'resume': inv.resume and {'filename': inv.resume.original_filename},
+            'resume': inv.resume and {'filename': inv.resume.original_filename},
             'require_screen_share': policy.require_screen_share if policy else job.require_screen_share,
-            'require_id': policy.require_id if policy else job.require_id,
+            'require_id': policy.require_id if policy else job.require_id and settings.PROCTOR['ENABLE_IDENTITY'],
             'require_side_camera': policy.require_side_camera if policy else job.require_side_camera,
             'starts_at': inv.starts_at, 'opens_at': inv.starts_at and schedule.door_opens(inv.starts_at), 'late_minutes': inv.late_minutes, 'server_time': timezone.now(),
             'expires_at': inv.expires_at, 'status': interview.status if interview else 'not_started',
@@ -225,7 +221,6 @@ class CandidateResumeView(CandidateView):
     throttle_classes = [WriteScopedThrottle]
     throttle_scope = 'upload'
 
-    @extend_schema(request=ResumeUploadSerializer)
     def post(self, request, token):
         inv = services.find_invite(token)
         if inv.interview_id:

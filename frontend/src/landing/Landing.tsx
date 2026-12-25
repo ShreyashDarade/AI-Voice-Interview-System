@@ -17,7 +17,7 @@ const NO_RECORDINGS: Recording[] = []
 const source = (r: Recording) => `/interview/${r.id}.ogg`
 
 const CHECKS: [string, string][] = [
-  ['Presence', 'One person in view, the same person throughout.'],
+  ['Presence', 'One person in view, from beginning to end.'],
   ['Attention', 'Long looks away, measured against how that person normally sits.'],
   ['Surroundings', 'Phones, books and other screens in the picture.'],
   ['Picture', 'Frozen, looped or virtual cameras, and voices without lip movement.'],
@@ -48,7 +48,7 @@ export default function Landing() {
     <div className="land">
       <header className="land-head wrap">
         <Link to="/" className="brand"><Mark />AI Voice Interview</Link>
-        <nav aria-label="Main"><a href="#listen">Recorded interview</a><a href="#checks">Checks</a><a href="#setup">Your setup</a><Link to="/signup?for=practice">For students</Link><Link to="/login">Sign in</Link><Link className={btn('ink')} to="/signup">Create an account</Link></nav>
+        <nav aria-label="Main"><a href="#listen">Recorded interview</a><a href="#checks">Checks</a><a href="#setup">Your setup</a><Link to="/how-it-works">How it works</Link><Link to="/signup?for=practice">For students</Link><Link to="/login">Sign in</Link><Link className={btn('ink')} to="/signup">Create an account</Link></nav>
       </header>
       <main id="main">
         <section className="hero">
@@ -107,7 +107,7 @@ export default function Landing() {
           </div>
         </section>
       </main>
-      <footer className="wrap foot"><span className="brand"><Mark />AI Voice Interview</span><nav aria-label="Footer"><Link to="/login">Sign in</Link><a href="/api/docs/">API documentation</a></nav></footer>
+      <footer className="wrap foot"><span className="brand"><Mark />AI Voice Interview</span><nav aria-label="Footer"><Link to="/how-it-works">How it works</Link><Link to="/login">Sign in</Link></nav></footer>
     </div>
   )
 }

@@ -16,7 +16,7 @@ import { Room } from './Room'
 interface InviteInfo {
   practice: boolean; interview: string | null; starts_at: string | null; opens_at: string | null; late_minutes: number; server_time: string
   organisation: string; job: { title: string; department: string; location: string }; candidate_name: string; duration_minutes: number
-  language: string; require_resume: boolean; resume: { filename: string } | null; require_screen_share: boolean; require_id: boolean; require_side_camera: boolean; expires_at: string
+  language: string; resume: { filename: string } | null; require_screen_share: boolean; require_id: boolean; require_side_camera: boolean; expires_at: string
   status: string; accommodations: string[]; recording: boolean; retention: { evidence_days: number; interview_days: number }; consent_version: string; voice_provider: string
 }
 type Step = 'welcome' | 'resume' | 'id' | 'check' | 'room' | 'end'
@@ -73,7 +73,7 @@ async function agree(token: string, version: string): Promise<Credentials> {
 function Welcome({ token, info, receivedAt, onAgree, onResume }: { token: string; info: InviteInfo; receivedAt: number; onAgree: (c: Credentials) => void; onResume: () => void }) {
   const { run, busy, error } = useAction()
   const [ok, setOk] = useState(false)
-  const needsResume = info.require_resume && !info.resume
+  const needsResume = !info.resume && !info.interview
   const resuming = info.status === 'in_progress'
   const first = info.candidate_name.split(' ')[0]
   const untilDoor = useUntil(resuming ? null : info.opens_at, info.server_time, receivedAt), untilStart = useUntil(resuming ? null : info.starts_at, info.server_time, receivedAt)
@@ -100,18 +100,18 @@ function Welcome({ token, info, receivedAt, onAgree, onResume }: { token: string
         {info.practice ? (
           <dl>
             <dt>Conversation</dt>
-            <dd>Your voice is sent to the service that runs the interviewer: {info.voice_provider}. It is written down{info.recording && ' and recorded'} so that you can hear yourself, and an AI writes your feedback. Your resume, if you added one, is read by an AI model as well.</dd>
+            <dd>Your voice is sent to the service that runs the interviewer: {info.voice_provider}. It is written down{info.recording && ' and recorded'} so that you can hear yourself, and an AI writes your feedback. Your resume is read by an AI model as well.</dd>
             <dt>Camera</dt>
-            <dd>Software on this server notes what a company might notice, such as looking away or a phone in view, and shows it to you as a tip. No video or pictures are kept, and your face is not used to identify you.</dd>
+            <dd>Software on this server watches what a company would watch: whether you look at the screen, phones, books and other people in view. It warns you at once and keeps a still picture of that moment for your feedback. The video is not recorded, and your face is not used to identify you.</dd>
             <dt>Who sees it</dt>
-            <dd>Only you. It is deleted after {info.retention.interview_days} days, or at once when you delete the round.</dd>
+            <dd>Only you. Pictures are deleted after {info.retention.evidence_days} days, the rest after {info.retention.interview_days} days, or everything at once when you delete the round.</dd>
           </dl>
         ) : (
           <dl>
             <dt>Conversation</dt>
             <dd>Your voice is sent to the service that runs the interviewer: {info.voice_provider}. It is written down{info.recording && ' and recorded'}. An AI drafts scores from the text, and a person checks them. Your resume is read by an AI model as well.</dd>
             <dt>Camera{info.require_screen_share && ' and screen'}</dt>
-            <dd>Software on our own servers checks that you are present and alone, where you are looking, and whether phones or other screens are in view{info.require_side_camera && ', also through your phone'}. It also notes whether another voice answers. The video is not recorded. If something is flagged, a still picture is kept for a person to look at. Nobody measures your emotions or personality.</dd>
+            <dd>Software on our own servers checks that you are present and alone, where you are looking, and whether phones or other screens are in view{info.require_side_camera && ', also through your phone'}. It also notes whether another voice answers. The video is not recorded. You are warned at once when something is noted, and a still picture of that moment is kept for a person to look at. Nobody measures your emotions or personality.</dd>
             {info.require_id && <><dt>Identity document</dt><dd>Its photo is compared with your face and its text with your name, on our own servers. The picture is thrown away; only the result is kept.</dd></>}
             <dt>Browser</dt>
             <dd>Leaving the tab, copying and pasting, and connecting another display are noted.</dd>

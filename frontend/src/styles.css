@@ -60,6 +60,9 @@
   .btn:hover { color: var(--biro-deep); }
   .btn:active { transform: scale(.97); }
   /* ink spreads from where the pointer is (lib/ink.ts) */
+  .drop { display: grid; justify-items: center; gap: 6px; padding: 48px 24px; border: 1.5px dashed #9ba0ab; border-radius: var(--r-l); background: none; cursor: pointer; transition: border-color .15s, background .15s; }
+  .drop:hover, .drop--over { border-color: var(--biro); background: var(--biro-wash); }
+  .drop svg { color: var(--biro); margin-bottom: 6px; }
   .btn, .choices span, .providers span, .rating span, .mine button, .drop { position: relative; isolation: isolate; overflow: hidden; }
   :is(.btn, .choices span, .providers span, .rating span, .mine button, .drop)::before { content: ''; position: absolute; z-index: -1; left: var(--x, 50%); top: var(--y, 50%); width: 2px; height: 2px; border-radius: 50%; background: var(--spread, #cfdafb); opacity: 0; scale: 1; transition: scale .5s var(--ease), opacity .3s; }
   @media (hover: hover) { :is(.btn, .choices span, .providers span, .rating span, .mine button, .drop):hover::before { opacity: 1; scale: 420; } }
@@ -84,6 +87,14 @@
   .views button:hover { background: var(--desk); }
   .views [aria-pressed=true] { background: var(--ink); color: #fff; }
   .views [aria-pressed=true]:hover { background: var(--ink); }
+  .secret { position: relative; display: block; }
+  .secret .input { width: 100%; padding-right: 50px; }
+  .secret button { position: absolute; right: 4px; top: 50%; translate: 0 -50%; display: grid; place-items: center; width: 40px; height: 36px; border: 0; border-radius: 8px; background: none; color: var(--ink-2); cursor: pointer; transition: background .2s, color .2s; }
+  .secret button:hover { background: var(--desk); color: var(--biro); }
+  .rules { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: .9375rem; color: var(--ink-2); }
+  .rules li, .match { display: flex; gap: 6px; align-items: center; }
+  .rules [data-ok=true], .match[data-ok=true] { color: var(--green); } .rules [data-ok=false], .match[data-bad=true] { color: var(--red); }
+  .match { min-height: 1.5em; font-size: .9375rem; color: var(--ink-2); font-weight: 500; }
   .hint { color: var(--ink-2); font-size: .9375rem; }
   .field .error, .error { color: var(--red); font-size: .9375rem; }
   .input { width: 100%; min-height: 44px; padding: 9px 12px; border: 1px solid #a9adb7; border-radius: var(--r); background: var(--sheet); transition: border-color .15s; }

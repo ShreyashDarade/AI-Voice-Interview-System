@@ -40,7 +40,6 @@ jobs:
           python -m daphne -b 127.0.0.1 -p 8000 config.asgi:application & 
           for i in $(seq 60); do curl -sf http://127.0.0.1:8000/api/health/ready/ && break; sleep 2; done
           curl -sf http://127.0.0.1:8000/api/health/ready/
-          curl -sf http://127.0.0.1:8000/api/schema/ > /dev/null
   frontend:
     runs-on: ubuntu-latest
     defaults: {run: {working-directory: frontend}}

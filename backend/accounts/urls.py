@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.urls import path
 
 from . import views as v
@@ -16,3 +17,7 @@ urlpatterns = [
     path('organisation/audit-log/', v.AuditLogView.as_view()),
     path('join/<str:token>/', v.JoinView.as_view()),
 ]
+
+if settings.TEST_MAIL:
+    from .test_mail import TestMailView
+    urlpatterns.append(path('test-mail/', TestMailView.as_view()))

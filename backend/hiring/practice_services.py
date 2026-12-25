@@ -21,7 +21,7 @@ from .models import Invite, Job
 LINK_DAYS = 30
 
 
-def draft_round(tenant, user, *, name: str, role: str, description: str, level: str, language: str, minutes: int, coding: bool, resume: Resume | None) -> tuple[Invite, str]:
+def draft_round(tenant, user, *, name: str, role: str, description: str, level: str, language: str, minutes: int, coding: bool, resume: Resume) -> tuple[Invite, str]:
     """Write questions for the role, then create the round. The model calls happen before anything is stored."""
     from llm.exercise_drafting import draft_exercise
     from llm.rubric_drafting import draft_plan
@@ -34,16 +34,15 @@ def draft_round(tenant, user, *, name: str, role: str, description: str, level: 
         questions.insert(min(1, len(questions)), {**exercise, 'competency': plan['competencies'][0]['name']})
     with transaction.atomic():
         job = Job.objects.create(tenant=tenant, title=role, description=description, status=Job.Status.OPEN, experience_level=level, language=language,
-                                 duration_minutes=minutes, require_resume=False, policy_name='practice', created_by=user)
+                                 duration_minutes=minutes, policy_name='practice', created_by=user)
         services.set_plan(job, plan['competencies'], questions)
         return new_round(job, user, name=name, resume=resume)
 
 
-def new_round(job: Job, user, *, name: str, resume: Resume | None) -> tuple[Invite, str]:
+def new_round(job: Job, user, *, name: str, resume: Resume) -> tuple[Invite, str]:
     inv, _ = services.create_invite(job, name=name, email=user.email, days=LINK_DAYS, user=user, send_email=False)
-    if resume is not None:
-        inv.resume = resume
-        inv.save(update_fields=['resume'])
+    inv.resume = resume
+    inv.save(update_fields=['resume'])
     return inv, open_link(inv)
 
 

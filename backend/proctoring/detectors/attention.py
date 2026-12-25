@@ -17,37 +17,68 @@ def _sig(kind, sev, conf, ts, details=None, evidence=False):
 
 @register
 class GazeDetector(FrameDetector):
-    """Sustained gaze away from the screen, relative to the candidate's own baseline."""
+    """
+    Where the eyes and head point, against the candidate's own neutral pose. Three things count: one long look away, one long
+    look down (a phone, notes), and many short looks that together take up much of the time. Totals are kept for the report.
+    """
     name = 'gaze'
-    emits = ('gaze_off_screen', 'looking_down')
+    emits = ('gaze_off_screen', 'looking_down', 'attention_wandering')
     requires = frozenset({'attention'})
 
     def __init__(self, config=None):
         super().__init__(config)
-        self.min_duration_s = self.config.get('min_duration_s', 3.5)
-        self._away = Sustained(off_grace_s=0.8)
-        self._down = Sustained(off_grace_s=0.8)
+        self.min_duration_s = self.config.get('min_duration_s', 2.5)
+        self.window_s = self.config.get('window_s', 20.0)
+        self.wander_share = self.config.get('wander_share', 0.4)
+        self._away = Sustained(off_grace_s=0.7)
+        self._down = Sustained(off_grace_s=0.7)
+        self._recent: deque = deque()                   # (ts, where, seconds)
+        self._last: float | None = None
+        self._told = 0.0
+        self.totals = {'screen': 0.0, 'away': 0.0, 'down': 0.0, 'longest_away': 0.0, 'looks_away': 0}
+        self._was = 'screen'
 
     def reset(self):
         self._away.reset()
         self._down.reset()
+        self._recent.clear()
+        self._last = None
+
+    def export_state(self) -> dict:
+        return {k: round(v, 1) for k, v in self.totals.items()}
+
+    def import_state(self, state: dict) -> None:
+        self.totals.update({k: state[k] for k in self.totals if k in state})
 
     def process(self, ctx: FrameContext):
         a, ts, out = ctx.get('attention'), ctx.frame.ts, []
-        off = a['gaze_score'] >= 1.0
-        # "down" = vertical component dominates (notes / phone in lap / keyboard)
-        is_down = off and a['eff_pitch'] < 0 and abs(a['eff_yaw']) < 0.6 * 25.0
-        d_down = self._down.update(is_down, ts)
-        d_away = self._away.update(off and not is_down, ts)
+        where = a['where']
+        step = min(1.5, ts - self._last) if self._last is not None else 0.0
+        self._last = ts
+        self.totals[where] += step
+        if where != 'screen' and self._was == 'screen':
+            self.totals['looks_away'] += 1
+        self._was = where
+        d_down, d_away = self._down.update(where == 'down', ts), self._away.update(where == 'away', ts)
+        self.totals['longest_away'] = max(self.totals['longest_away'], d_down, d_away)
+        angles = {'eff_yaw': round(a['eff_yaw'], 1), 'eff_pitch': round(a['eff_pitch'], 1)}
         if d_away >= self.min_duration_s:
-            conf = 0.5 + 0.2 * min(2.0, a['gaze_score'] - 1.0) + 0.3 * min(1.0, (d_away - self.min_duration_s) / 8)
-            out.append(_sig('gaze_off_screen', Severity.LOW, conf, ts,
-                            {'duration_s': round(d_away, 1), 'eff_yaw': round(a['eff_yaw'], 1),
-                             'eff_pitch': round(a['eff_pitch'], 1)}))
-        if d_down >= self.min_duration_s * 1.5:
-            conf = 0.5 + 0.5 * min(1.0, (d_down - self.min_duration_s * 1.5) / 8 + 0.2)
-            out.append(_sig('looking_down', Severity.LOW, conf, ts,
-                            {'duration_s': round(d_down, 1), 'eff_pitch': round(a['eff_pitch'], 1)}))
+            conf = 0.55 + 0.2 * min(1.0, a['gaze_score'] - 1.0) + 0.25 * min(1.0, (d_away - self.min_duration_s) / 6)
+            out.append(_sig('gaze_off_screen', Severity.LOW, conf, ts, {'duration_s': round(d_away, 1), **angles}, evidence=True))
+        if d_down >= self.min_duration_s:
+            conf = 0.6 + 0.35 * min(1.0, (d_down - self.min_duration_s) / 6)
+            out.append(_sig('looking_down', Severity.MEDIUM, conf, ts, {'duration_s': round(d_down, 1), **angles}, evidence=True))
+
+        self._recent.append((ts, where, step))
+        while ts - self._recent[0][0] > self.window_s:
+            self._recent.popleft()
+        seen = sum(x[2] for x in self._recent)
+        off = sum(x[2] for x in self._recent if x[1] != 'screen')
+        looks = sum(1 for p, q in zip(self._recent, list(self._recent)[1:]) if p[1] == 'screen' and q[1] != 'screen')
+        if seen >= self.window_s * 0.7 and off / seen >= self.wander_share and looks >= 3 and ts - self._told > self.window_s:
+            self._told = ts
+            out.append(_sig('attention_wandering', Severity.LOW, 0.55 + 0.4 * min(1.0, off / seen - self.wander_share), ts,
+                            {'share': round(off / seen, 2), 'looks': looks, 'window_s': self.window_s}, evidence=True))
         return out
 
 
@@ -59,8 +90,8 @@ class HeadPoseDetector(FrameDetector):
 
     def __init__(self, config=None):
         super().__init__(config)
-        self.min_duration_s = self.config.get('min_duration_s', 3.5)
-        self.yaw_limit = self.config.get('yaw_limit_deg', 28.0)
+        self.min_duration_s = self.config.get('min_duration_s', 2.5)
+        self.yaw_limit = self.config.get('yaw_limit_deg', 26.0)
         self._turn = Sustained(off_grace_s=0.8)
 
     def reset(self):
@@ -72,7 +103,7 @@ class HeadPoseDetector(FrameDetector):
         if d >= self.min_duration_s:
             conf = 0.55 + 0.2 * min(1.0, abs(a['yaw_dev']) / (2 * self.yaw_limit)) + 0.25 * min(1.0, (d - self.min_duration_s) / 8)
             return [_sig('head_turned_away', Severity.LOW, conf, ts,
-                         {'duration_s': round(d, 1), 'yaw_dev': round(a['yaw_dev'], 1)})]
+                         {'duration_s': round(d, 1), 'yaw_dev': round(a['yaw_dev'], 1)}, evidence=True)]
         return []
 
 
@@ -175,10 +206,10 @@ class PeriodicGlanceDetector(FrameDetector):
 
     def process(self, ctx: FrameContext):
         a, ts = ctx.get('attention'), ctx.frame.ts
-        d = self._cur.update(a['gaze_score'] >= 1.0, ts)
-        if d > 0 and not self._in_glance:
+        self._cur.update(a['gaze_score'] >= 1.0, ts)
+        if self._cur.active and not self._in_glance:
             self._in_glance, self._glance_start = True, ts
-        elif d == 0 and self._in_glance:
+        elif not self._cur.active and self._in_glance:
             self._in_glance = False
             dur = ts - self._glance_start
             if self.min_glance_s <= dur <= self.max_glance_s:

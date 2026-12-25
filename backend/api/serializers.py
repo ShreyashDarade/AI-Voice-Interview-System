@@ -77,7 +77,7 @@ class JobSerializer(serializers.ModelSerializer):
     class Meta:
         model = Job
         fields = ['id', 'title', 'department', 'location', 'description', 'status', 'experience_level', 'language',
-                  'duration_minutes', 'require_resume', 'require_screen_share', 'require_id', 'require_side_camera', 'policy_name', 'competencies', 'questions',
+                  'duration_minutes', 'require_screen_share', 'require_id', 'require_side_camera', 'policy_name', 'competencies', 'questions',
                   'counts', 'created_at', 'updated_at']
 
     def get_counts(self, job) -> dict:
@@ -167,7 +167,7 @@ class InviteCreateSerializer(InviteTimeSerializer):
 class CreateInterviewSerializer(serializers.Serializer):
     """For integrators that run their own candidate flow."""
     job = serializers.UUIDField(required=False, allow_null=True, default=None)
-    resume = serializers.UUIDField(required=False, allow_null=True, default=None)
+    resume = serializers.UUIDField()
     candidate_name = serializers.CharField(max_length=255, allow_blank=True, default='')
     candidate_email = serializers.EmailField(allow_blank=True, default='')
     experience_level = serializers.ChoiceField(choices=ExperienceLevel.choices, required=False, allow_blank=True, default='')
@@ -190,7 +190,7 @@ class ScorecardSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Scorecard
-        fields = ['status', 'overall', 'summary', 'strengths', 'concerns', 'coaching', 'model', 'prompt_version', 'error', 'scores', 'updated_at']
+        fields = ['status', 'overall', 'summary', 'strengths', 'concerns', 'answers', 'coaching', 'model', 'prompt_version', 'error', 'scores', 'updated_at']
 
 
 class ReviewSerializer(serializers.ModelSerializer):
@@ -231,11 +231,12 @@ class InterviewListSerializer(serializers.ModelSerializer):
     session = serializers.SerializerMethodField()
     overall = serializers.SerializerMethodField()
     scoring = serializers.SerializerMethodField()
+    external_ref = serializers.CharField(source='proctor_session.external_ref', read_only=True, default='')
     decision = serializers.CharField(source='latest_decision', read_only=True, allow_null=True, default=None)
 
     class Meta:
         model = Interview
-        fields = ['id', 'job', 'job_title', 'candidate_name', 'candidate_email', 'experience_level', 'language', 'status',
+        fields = ['id', 'job', 'job_title', 'candidate_name', 'candidate_email', 'external_ref', 'experience_level', 'language', 'status',
                   'start_time', 'end_time', 'duration_seconds', 'end_reason', 'session', 'overall', 'scoring', 'decision', 'created_at']
 
     duration_seconds = serializers.FloatField(read_only=True, allow_null=True)

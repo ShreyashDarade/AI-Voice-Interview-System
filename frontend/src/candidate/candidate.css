@@ -10,9 +10,6 @@
   .terms dl { display: grid; grid-template-columns: 130px 1fr; gap: 12px 20px; }
   .terms dt { font-weight: 500; }
   .terms dd { color: var(--ink-2); max-width: 62ch; }
-  .drop { display: grid; justify-items: center; gap: 6px; padding: 48px 24px; border: 1.5px dashed #9ba0ab; border-radius: var(--r-l); background: none; cursor: pointer; transition: border-color .15s, background .15s; }
-  .drop:hover, .drop--over { border-color: var(--biro); background: var(--biro-wash); }
-  .drop svg { color: var(--biro); margin-bottom: 6px; }
   .check-grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 28px; align-items: start; }
   .mirror { position: relative; aspect-ratio: 4 / 3; overflow: hidden; border-radius: var(--r-l); background: var(--ink); }
   .mirror video { width: 100%; height: 100%; object-fit: cover; scale: -1 1; }
@@ -41,13 +38,24 @@
   .room-head p:first-child { display: flex; gap: 12px; flex-wrap: wrap; flex: 1; }
   .time { font-variant-numeric: tabular-nums; }
   .room-main { display: grid; grid-template-rows: minmax(150px, 1fr) auto auto auto; justify-items: center; gap: 14px; width: min(980px, 100% - 40px); margin: 0 auto; padding: 0 0 30px; min-height: 0; text-align: center; }
-  .cube-form { position: relative; width: 100%; height: 100%; min-height: 0; }
-  .cube-form canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
-  .cube-plain { --e: 0; position: absolute; inset: 0; margin: auto; width: 120px; height: 120px; border-radius: 14px; background: color-mix(in srgb, var(--biro) calc(min(1, var(--e) * 3) * 100%), #a9adb7); scale: calc(.8 + var(--e) * .5); rotate: calc(var(--e) * 45deg); }
+  .voice-form { position: relative; width: 100%; height: 100%; min-height: 0; }
+  .voice-form canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .voice-plain { --e: 0; position: absolute; inset: 0; margin: auto; width: 120px; height: 120px; border-radius: 14px; background: color-mix(in srgb, var(--biro) calc(min(1, var(--e) * 3) * 100%), #a9adb7); scale: calc(.8 + var(--e) * .5); rotate: calc(var(--e) * 45deg); }
   .room-state { color: var(--ink-2); }
   .question { font-size: clamp(1.375rem, 1rem + 1.35vw, 2.125rem); font-weight: 400; line-height: 1.26; max-width: 30em; max-height: 32vh; overflow: auto; text-wrap: balance; }
   .answer { min-height: 3.2em; max-width: 62ch; color: var(--biro-deep); }
-  .self { position: absolute; right: clamp(16px, 3vw, 36px); bottom: 32px; width: clamp(120px, 15vw, 210px); aspect-ratio: 4 / 3; object-fit: cover; scale: -1 1; border-radius: var(--r); background: var(--ink); }
+  .self { position: absolute; right: clamp(16px, 3vw, 36px); bottom: 32px; width: clamp(120px, 15vw, 210px); display: grid; gap: 8px; justify-items: center; }
+  .self video { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; scale: -1 1; border-radius: var(--r); background: var(--ink); outline: 3px solid transparent; outline-offset: 2px; transition: outline-color .25s; }
+  .self[data-warn=true] video { outline-color: #d9861a; }
+  .live-look { display: flex; gap: 7px; align-items: center; padding: 5px 11px; border-radius: 99px; background: var(--desk); color: var(--ink-2); font-size: .875rem; font-weight: 500; white-space: nowrap; }
+  .live-look[data-state=good] { background: var(--green-wash); color: var(--green); }
+  .live-look[data-state=warn] { background: var(--amber-wash); color: var(--amber); }
+  .live-look[data-state=bad] { background: var(--red-wash); color: var(--red); }
+  .warnings { display: grid; gap: 8px; }
+  .warnings li { display: grid; grid-template-columns: 26px 1fr; gap: 14px; align-items: center; padding: 14px 18px; border-radius: var(--r); background: var(--amber-wash); color: #5c3a00; animation: warn .35s var(--ease); }
+  .warnings li[data-level=flag] { background: var(--red-wash); color: #7d1a14; }
+  .warnings small { display: block; margin-top: 2px; opacity: .85; }
+  @keyframes warn { from { opacity: 0; translate: 0 -10px; } }
   .room-notes { display: grid; gap: 10px; width: min(620px, 100% - 32px); margin-inline: auto; }          /* in the flow: never over the question */
   .room-notes .btn { margin-left: 8px; }
 
@@ -58,7 +66,7 @@
     .terms dd { margin-bottom: 12px; }
     .room-head .btn span { position: absolute; clip-path: inset(50%); }
     .room-main { padding: 12px 0 130px; }
-    .self { bottom: 16px; }
+    .self { bottom: 12px; }
   }
 }
 
@@ -70,7 +78,7 @@
   .card-guide { position: absolute; inset: 18% 14%; border: 2px dashed rgb(255 255 255 / .85); border-radius: 14px; }
   .mirror[data-plain=true] video { scale: 1 1; }
   .room[data-coding=true] .room-main { width: calc(100% - 2 * clamp(16px, 3vw, 36px)); grid-template: 'form state' auto 'form question' auto 'work work' minmax(0, 1fr) / 92px 1fr; justify-items: start; text-align: left; padding: 0 0 20px; gap: 4px 18px; }
-  .room[data-coding=true] .cube-form { grid-area: form; width: 92px; height: 92px; }
+  .room[data-coding=true] .voice-form { grid-area: form; width: 92px; height: 92px; }
   .room[data-coding=true] .room-state { grid-area: state; align-self: end; }
   .room[data-coding=true] .exercise { grid-area: work; width: 100%; margin-top: 12px; }
   .room[data-coding=true] .question { grid-area: question; font-size: 1.1875rem; max-width: 78ch; max-height: 4.8em; text-wrap: wrap; }

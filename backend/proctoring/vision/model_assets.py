@@ -4,16 +4,15 @@ from the model directory and verifies the SHA-256 pins below.
 
 Licences (verify again before commercial launch -- see docs/COMPLIANCE.md):
   * face_landmarker.task      Google MediaPipe model bundle, Apache-2.0 terms
-  * efficientdet_lite0.tflite Google MediaPipe / TF model zoo, Apache-2.0
+  * rfdetr_nano_int8.onnx     Roboflow RF-DETR Nano, Apache-2.0, trained on COCO. Our own export of the official weights:
+                              ``RFDETRNano().export(format='onnx')`` with rfdetr 1.14.0, then onnxruntime
+                              ``quantize_dynamic(op_types_to_quantize=['MatMul', 'Gemm'], per_channel=True, weight_type=QInt8)``
+  * facenox_antispoof.onnx    facenox/face-antispoof-onnx (MiniFASNet V2-SE), Apache-2.0; trained on CelebA-Spoof, whose own
+                              terms are for research -> legal review
   * sface.onnx                OpenCV Zoo SFace, Apache-2.0 (training-data provenance
                               is discussed in opencv_zoo issues #313/#318 -> legal review)
-  * minifasnet_v2.onnx, minifasnet_v1se.onnx
-                              MiniFASNet weights from minivision-ai/Silent-Face-Anti-Spoofing (Apache-2.0
-                              repository), ONNX export published by github.com/yakhyo/face-anti-spoofing.
-                              Training data is not published by the authors -> legal review
-  * campplus_voxceleb.onnx    WeSpeaker CAM++ (large margin), Apache-2.0 as tagged on
-                              huggingface.co/Wespeaker/wespeaker-voxceleb-campplus-LM; trained on VoxCeleb
-                              (WeSpeaker states dataset terms, CC BY 4.0, follow the weights -> attribute)
+  * redimnet2_b3.onnx         PalabraAI/redimnet2 B3 (MIT, weights of March 2026, trained on VoxBlink2, VoxCeleb2 and CN-Celeb2). Our own
+                              export of the official b3-vb2+vox2+cnc2_v0-lm.pt with torch.onnx (opset 17), audio in, embedding out
 Deliberately NOT used: Ultralytics YOLO (AGPL-3.0) and InsightFace pretrained
 weights (non-commercial).
 """
@@ -43,10 +42,9 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         '64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff',
         'face detection, 478 landmarks, blendshapes (gaze/blink/mouth), head-pose matrix'),
     'object_detector': ModelSpec(
-        'object_detector', 'efficientdet_lite0.tflite',
-        'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/latest/efficientdet_lite0.tflite',
-        '4b59100025bea1235a84c1038879a6cccc9f6c49f5e41144e91e74d99e780993',
-        'COCO object detection: phones, books, laptops, extra persons', required=False),
+        'object_detector', 'rfdetr_nano_int8.onnx', '',
+        '9a03f95828540b2f7edaa9779446163f9a279a72c160631a57d23849ce5efe1f',
+        'phones, books, laptops, screens and people in view (RF-DETR Nano, Apache-2.0)', required=False),
     'face_embedder': ModelSpec(
         'face_embedder', 'sface.onnx',
         'https://huggingface.co/opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec.onnx',
@@ -57,22 +55,15 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         'https://github.com/snakers4/silero-vad/raw/v6.0/src/silero_vad/data/silero_vad.onnx',
         '597d30b3ec076608d059477bb14cfeffdf951bf5cae370d38f65d33bbfe82004',
         'speech detection for audio-visual consistency and answer timing (MIT)'),
-    'liveness_context_27': ModelSpec(
-        'liveness_context_27', 'minifasnet_v2.onnx',
-        'https://github.com/yakhyo/face-anti-spoofing/releases/download/weights/MiniFASNetV2.onnx',
-        'b32929adc2d9c34b9486f8c4c7bc97c1b69bc0ea9befefc380e4faae4e463907',
-        'passive liveness, close crop (Silent-Face MiniFASNetV2, Apache-2.0)', required=False),
-    'liveness_context_40': ModelSpec(
-        'liveness_context_40', 'minifasnet_v1se.onnx',
-        'https://github.com/yakhyo/face-anti-spoofing/releases/download/weights/MiniFASNetV1SE.onnx',
-        'ebab7f90c7833fbccd46d3a555410e78d969db5438e169b6524be444862b3676',
-        'passive liveness, wide crop (Silent-Face MiniFASNetV1SE, Apache-2.0)', required=False),
+    'liveness': ModelSpec(
+        'liveness', 'facenox_antispoof.onnx',
+        'https://raw.githubusercontent.com/facenox/face-antispoof-onnx/2b0a221fda633ac0aa0b0797b578580ecbbb4f81/models/best/98.20/best_model.onnx',
+        'af2381b88f38769222ed93379e12444e2a50814575de1c46170de570c55a42b6',
+        'passive liveness (MiniFASNet V2-SE by Facenox, Apache-2.0)', required=False),
     'speaker_embedder': ModelSpec(
-        'speaker_embedder', 'campplus_voxceleb.onnx',
-        'https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus-LM/resolve/'
-        'c5e01c6fcffcce160861e7e79782828320192b5c/voxceleb_CAM%2B%2B_LM.onnx',
-        '1068e4ac3a76bb9c769e6816ef30bf89363f6e966f1d938210cb8ed4038f8e93',
-        'speaker embedding to notice a second voice (WeSpeaker CAM++)', required=False),
+        'speaker_embedder', 'redimnet2_b3.onnx', '',
+        '2ed063bce2b6c5ebcfeda917f58e294d4a449fcaeec4c4cb293d64298859281c',
+        'speaker embedding to notice a second voice (ReDimNet2 B3, MIT)', required=False),
 }
 
 
@@ -114,6 +105,8 @@ def fetch(model_dir, key: str, force: bool = False, timeout: int = 180) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists() and not force and verify(model_dir, key):
         return dest
+    if not spec.url:
+        raise RuntimeError(f'{spec.filename} is our own export and comes with the repository: git checkout -- backend/models/{spec.filename}')
     tmp = dest.with_suffix(dest.suffix + '.part')
     req = urllib.request.Request(spec.url, headers={'User-Agent': 'proctoring-model-fetch/1'})
     with urllib.request.urlopen(req, timeout=timeout) as r, open(tmp, 'wb') as f:  # noqa: S310 (pinned https URLs)

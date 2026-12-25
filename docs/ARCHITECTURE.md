@@ -192,10 +192,11 @@ label in `frontend/src/lib/format.ts`.
 
 | Check | How | Limits |
 |---|---|---|
-| ID document | portrait compared with the live face (SFace), text with the invited name (Tesseract). Outcome kept, pictures not | Says nothing about whether a document is genuine. Latin script only. Anything but a full match goes to a person |
+| ID document (off, see COMPLIANCE.md) | portrait compared with the live face (SFace), text with the invited name (Tesseract). Outcome kept, pictures not | Says nothing about whether a document is genuine. Latin script only. Anything but a full match goes to a person |
 | Phone as second camera | QR code with a one-session token; stills over `/ws/side-camera/` | Judged for people and phones; a missing phone is a signal |
-| Liveness | two MiniFASNet models, every 2 s | Our sample: 8 of 11 replayed screens found, 3 of 15 printed photos. A hint, not protection |
-| Second voice | CAM++ voice embeddings; the first ~9 s of speech are the reference | 18 s of another voice found in 20 of 20 test sessions, 5 s of it in 3 of 20. Whoever speaks first is the reference |
+| Objects | RF-DETR Nano (2026, 8 bits), every 1.5 s; a phone needs 2 of 4 looks | 266 COCO photos: 76 % of phones found (87 % of the larger ones), false alarm on 0.6 %. It does not know earphones, smart watches or tablets |
+| Liveness | one MiniFASNet V2-SE (Facenox, 2026), every 2 s | Our sample: 9 of 11 replayed screens found, 3 of 15 printed photos, none of 11 real clips accused. A hint, not protection |
+| Second voice | ReDimNet2 B3 voice embeddings (2026); the first ~9 s of speech are the reference | LibriSpeech with echo and noise, 20 speakers not used for the threshold: 18 s of another voice found in 20 of 20 sessions, 5 s of it in 11 of 20, no false report in 30 minutes. Whoever speaks first is the reference |
 
 ### 4.8 Coding exercises
 
@@ -209,6 +210,10 @@ so they can be forged: reviewers see the code itself, and the interviewer asks a
 Rules read text and layout in a separate process with a time limit. Then a model looks at the text and the page pictures and sorts them into
 jobs, schools and skills. Code drops every value that does not occur in the document, so nothing can be invented. When no model
 answers, the result of the rules stays.
+
+A resume is needed for every interview. It is untrusted: lines that give orders to an AI are taken out before the model reads the text, a value that
+contains one is dropped, hidden text is never used, and the integrity check reports both to the hiring team. The model that scores the answers never
+sees the resume.
 
 ### 4.10 Applicant tracking systems (`integrations/`)
 

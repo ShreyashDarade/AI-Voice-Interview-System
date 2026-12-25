@@ -12,7 +12,7 @@ cd backend
 python -m venv .venv && . .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 python manage.py liquibase update              # schema, then content types, then a check against the models
-python manage.py fetch_models                  # verifies the 85 MB in backend/models, downloads what is missing
+python manage.py fetch_models                  # verifies the 131 MB in backend/models, downloads what is missing
 daphne -b 127.0.0.1 -p 8000 config.asgi:application
 python manage.py procrastinate worker          # second terminal: scoring, webhooks, e-mail, expiry
 

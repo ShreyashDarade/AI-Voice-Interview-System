@@ -60,8 +60,8 @@ class SideCameraConsumer(AsyncWebsocketConsumer):
             self._alive = now
             if not await db(services.side_camera_seen)(self.session_id):
                 return await self.close(code=1000)
-        phones = [o for o in objects if o.label == 'cell phone' and o.score >= 0.5]
-        people = [o for o in objects if o.label == 'person' and o.score >= 0.55 and o.area >= 0.04]
+        phones = [o for o in objects if o.label == 'cell phone' and o.score >= 0.45]
+        people = [o for o in objects if o.label == 'person' and o.score >= 0.6 and o.area >= 0.04]
         signals = []
         if self._phones.push(bool(phones)) and phones:
             signals.append(self._signal('phone_detected', Category.ENVIRONMENT, Severity.HIGH, max(o.score for o in phones), now))

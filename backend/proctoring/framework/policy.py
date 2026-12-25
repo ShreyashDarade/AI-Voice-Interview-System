@@ -16,7 +16,7 @@ from typing import Any, Mapping
 from .signal_types import Action, Category, Severity
 
 
-POLICY_VERSION = '2026.12.2'
+POLICY_VERSION = '2026.12.4'
 
 
 @dataclass(frozen=True)
@@ -58,8 +58,9 @@ BASE_RULES: dict[str, Rule] = {
     'face_out_of_frame':   _r(C.PRESENCE, S.LOW, 4, cooldown_s=30, min_confidence=0.6, hint=_H_PRESENCE),
     # ---- attention --------------------------------------------------------
     'gaze_off_screen':     _r(C.ATTENTION, S.LOW, 6, cooldown_s=20, hint=_H_ATTENTION),
+    'attention_wandering': _r(C.ATTENTION, S.LOW, 7, cooldown_s=30, hint=_H_ATTENTION),
     'head_turned_away':    _r(C.ATTENTION, S.LOW, 7, cooldown_s=20, hint=_H_ATTENTION),
-    'looking_down':        _r(C.ATTENTION, S.LOW, 6, cooldown_s=30, hint=_H_ATTENTION),
+    'looking_down':        _r(C.ATTENTION, S.MEDIUM, 8, cooldown_s=20, hint=_H_ATTENTION),
     'reading_pattern':     _r(C.ATTENTION, S.MEDIUM, 16, cooldown_s=60, min_confidence=0.6, hint=_H_ATTENTION),
     'periodic_glance':     _r(C.ATTENTION, S.MEDIUM, 14, cooldown_s=90, min_confidence=0.6, hint=_H_ATTENTION),
     # ---- environment ------------------------------------------------------
@@ -157,19 +158,19 @@ class Policy:
     # live-score thresholds
     warn_at: float = 20.0
     flag_at: float = 40.0
-    terminate_at: float = 85.0
+    terminate_at: float = 85.0            # ends the interview only when something was repeated after its warning, otherwise flags it
     # final verdict thresholds use the *undecayed* cumulative score
     review_at: float = 30.0
     fail_at: float = 85.0
     max_strikes: int = 3
     strikes_terminate: bool = True
-    grace_period_s: float = 20.0          # no soft scoring while camera/baseline settle
-    calibration_s: float = 8.0            # seconds of clean frames to learn the candidate's neutral pose
+    strike_gap_s: float = 20.0            # whatever is noticed this soon after a strike belongs to it: time to react to the warning
+    grace_period_s: float = 8.0           # no soft scoring while camera/baseline settle
+    calibration_s: float = 6.0            # seconds of clean frames to learn the candidate's neutral pose
     heartbeat_timeout_s: float = 30.0
     disconnect_grace_s: float = 90.0      # session may be resumed within this window
     max_reconnects: int = 6
-    max_evidence_per_session: int = 40
-    evidence_min_interval_s: float = 10.0
+    max_evidence_per_session: int = 60
     frame_rate_hz: float = 2.0            # target analysis rate (client is told this)
     require_identity_reference: bool = False
     require_screen_share: bool = False
@@ -236,7 +237,7 @@ class Policy:
             'name': self.name, 'version': POLICY_VERSION,
             'half_life_s': self.half_life_s, 'warn_at': self.warn_at, 'flag_at': self.flag_at,
             'terminate_at': self.terminate_at, 'review_at': self.review_at, 'fail_at': self.fail_at,
-            'max_strikes': self.max_strikes, 'strikes_terminate': self.strikes_terminate,
+            'max_strikes': self.max_strikes, 'strike_gap_s': self.strike_gap_s, 'strikes_terminate': self.strikes_terminate,
             'grace_period_s': self.grace_period_s, 'calibration_s': self.calibration_s,
             'heartbeat_timeout_s': self.heartbeat_timeout_s, 'disconnect_grace_s': self.disconnect_grace_s,
             'max_reconnects': self.max_reconnects, 'frame_rate_hz': self.frame_rate_hz,
@@ -278,8 +279,8 @@ def lenient() -> Policy:
         max_strikes=5, strikes_terminate=False, grace_period_s=30, half_life_s=240,
         detector_config={
             'face_presence': {'min_missing_s': 8.0, 'min_multi_s': 4.0},
-            'gaze': {'min_duration_s': 6.0}, 'head_pose': {'min_duration_s': 6.0},
-            'objects': {'min_hits': 4, 'window': 6},
+            'gaze': {'min_duration_s': 5.0, 'wander_share': 0.6}, 'head_pose': {'min_duration_s': 5.0},
+            'objects': {'min_hits': 3, 'window': 5},
         },
     )
 
@@ -289,9 +290,8 @@ def standard() -> Policy:
     return Policy(
         name='standard', rules=dict(BASE_RULES),
         detector_config={
-            'face_presence': {'min_missing_s': 4.0, 'min_multi_s': 2.0},
-            'gaze': {'min_duration_s': 3.5}, 'head_pose': {'min_duration_s': 3.5},
-            'objects': {'min_hits': 3, 'window': 5},
+            'face_presence': {'min_missing_s': 3.0, 'min_multi_s': 2.0},
+            'gaze': {'min_duration_s': 2.5}, 'head_pose': {'min_duration_s': 2.5},
         },
     )
 
@@ -310,24 +310,23 @@ def strict() -> Policy:
     return Policy(
         name='strict', rules=_scaled(BASE_RULES, 1.25, overrides),
         warn_at=15, flag_at=30, terminate_at=70, review_at=20, fail_at=70,
-        max_strikes=2, grace_period_s=15, half_life_s=420,
+        max_strikes=2, grace_period_s=6, half_life_s=420,
         require_identity_reference=False,
         detector_config={
             'face_presence': {'min_missing_s': 2.5, 'min_multi_s': 1.5},
-            'gaze': {'min_duration_s': 2.5}, 'head_pose': {'min_duration_s': 2.5},
-            'objects': {'min_hits': 2, 'window': 4},
+            'gaze': {'min_duration_s': 1.8, 'wander_share': 0.33}, 'head_pose': {'min_duration_s': 1.8},
         },
     )
 
 
 def practice() -> Policy:
-    """For students. Observations become advice: nobody is warned, scored or stopped, no picture is kept, and no biometrics are used."""
+    """For students: they see the same warnings as in a real interview, but nothing ends it and nobody else sees it. No biometrics."""
     base = standard()
     off = {'identity', 'liveness', 'second_voice', 'latency_signature'}
     return replace(base, name='practice', rules={k: replace(r, strike=False, action=Action.NONE) for k, r in base.rules.items()},
                    detectors=tuple(d for d in base.detectors if d not in off),
                    warn_at=101, flag_at=101, terminate_at=101, review_at=1e9, fail_at=1e9, strikes_terminate=False,
-                   max_evidence_per_session=0, min_video_coverage=0.0, allow_degraded_video=True)
+                   min_video_coverage=0.0, allow_degraded_video=True)
 
 
 #: chosen by the platform, not offered to companies

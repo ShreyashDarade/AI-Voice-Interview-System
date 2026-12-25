@@ -23,7 +23,7 @@ class FacePresenceDetector(FrameDetector):
 
     def __init__(self, config=None):
         super().__init__(config)
-        self.min_missing_s = self.config.get('min_missing_s', 4.0)
+        self.min_missing_s = self.config.get('min_missing_s', 3.0)
         self.min_multi_s = self.config.get('min_multi_s', 2.0)
         self.min_secondary_ratio = self.config.get('min_secondary_ratio', 0.12)
         self.min_framing_s = self.config.get('min_framing_s', 6.0)
@@ -77,11 +77,13 @@ class FacePresenceDetector(FrameDetector):
         bad_frame = False
         if n >= 1:
             x0, y0, x1, y1 = faces[0].bbox
-            bad_frame = x0 < 0.005 or y0 < 0.002 or x1 > 0.995 or y1 > 0.998 or faces[0].area < 0.015
+            # the mesh ends at the forehead, so a face may touch the top edge a little; more than that hides the eyes from us
+            fx, fy = faces[0].center
+            bad_frame = x0 <= 0.0 or x1 >= 1.0 or y1 >= 1.0 or fy < 0.16 or faces[0].area < 0.015
         fd = self._framing.update(bad_frame, ts)
         if fd >= self.min_framing_s:
             out.append(_sig('face_out_of_frame', Category.PRESENCE, Severity.LOW, 0.65, ts,
-                            {'duration_s': round(fd, 1)}))
+                            {'duration_s': round(fd, 1)}, evidence=True))
         return out
 
 

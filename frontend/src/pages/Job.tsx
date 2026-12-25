@@ -11,8 +11,8 @@ import { ExerciseEditor } from './ExerciseEditor'
 import type { Competency, Invite, Job, Page, Question } from '../lib/types'
 import { btn, Button, Checkbox, CopyField, Dialog, Failed, Input, Loading, Note, onSubmit, Select, Tag, TextArea, useAction, useTitle } from '../ui'
 
-type Form = Pick<Job, 'title' | 'department' | 'location' | 'description' | 'status' | 'experience_level' | 'language' | 'duration_minutes' | 'require_resume' | 'require_screen_share' | 'require_id' | 'require_side_camera' | 'policy_name' | 'competencies' | 'questions'>
-const EMPTY: Form = { title: '', department: '', location: '', description: '', status: 'open', experience_level: 'mid', language: 'en-US', duration_minutes: 30, require_resume: true, require_screen_share: false, require_id: false, require_side_camera: false, policy_name: 'standard', competencies: [], questions: [] }
+type Form = Pick<Job, 'title' | 'department' | 'location' | 'description' | 'status' | 'experience_level' | 'language' | 'duration_minutes' | 'require_screen_share' | 'require_id' | 'require_side_camera' | 'policy_name' | 'competencies' | 'questions'>
+const EMPTY: Form = { title: '', department: '', location: '', description: '', status: 'open', experience_level: 'mid', language: 'en-US', duration_minutes: 30, require_screen_share: false, require_id: false, require_side_camera: false, policy_name: 'standard', competencies: [], questions: [] }
 
 export default function JobPage() {
   const { id } = useParams()
@@ -42,8 +42,8 @@ function Editor({ job }: { job?: Job }) {
     title: f.title, description: f.description, experience_level: f.experience_level, duration_minutes: f.duration_minutes, language: f.language,
   })).then((d) => { if (d) { setF((o) => ({ ...o, ...d })); setDirty(true) } })
   const submit = () => {
-    const { title, department, location, description, status, experience_level, language, duration_minutes, require_resume, require_screen_share, require_id, require_side_camera, policy_name, competencies, questions } = f
-    const body = { title, department, location, description, status, experience_level, language, duration_minutes, require_resume, require_screen_share, require_id, require_side_camera, policy_name, competencies, questions }
+    const { title, department, location, description, status, experience_level, language, duration_minutes, require_screen_share, require_id, require_side_camera, policy_name, competencies, questions } = f
+    const body = { title, department, location, description, status, experience_level, language, duration_minutes, require_screen_share, require_id, require_side_camera, policy_name, competencies, questions }
     void save.run(() => (job ? api.patch<Job>(`/api/jobs/${job.id}/`, body) : api.post<Job>('/api/jobs/', body)), 'Job saved').then((r) => { if (r) { setDirty(false); if (!job) void navigate(`/app/jobs/${r.id}`) } })
   }
   const canDraft = f.title.trim().length > 1
@@ -65,10 +65,10 @@ function Editor({ job }: { job?: Job }) {
         <Select label="Interview rules" options={Object.entries(POLICIES).map(([k, [n]]) => [k, n])} value={f.policy_name} onChange={(e) => set('policy_name', e.target.value)} hint={POLICIES[f.policy_name]?.[1]} />
       </section>
       <div className="stack-s">
-        <Checkbox checked={f.require_resume} onChange={(e) => set('require_resume', e.target.checked)}>Ask for a resume first</Checkbox>
+        <p className="muted">Every candidate uploads a resume before the interview. The interviewer asks about it.</p>
         <Checkbox checked={f.require_screen_share} onChange={(e) => set('require_screen_share', e.target.checked)} detail="Works on computers only. Candidates on a phone cannot take part.">Ask candidates to share their whole screen</Checkbox>
         <Checkbox checked={f.require_side_camera} onChange={(e) => set('require_side_camera', e.target.checked)} detail="Candidates scan a code and stand their phone beside them, so that their desk is visible too.">Ask for a phone as second camera</Checkbox>
-        <Checkbox checked={f.require_id} onChange={(e) => set('require_id', e.target.checked)} detail="The photo is compared with their face and the text with their name. It cannot tell whether a document is genuine.">Ask for an identity document</Checkbox>
+        {me.data?.features.face_match && <Checkbox checked={f.require_id} onChange={(e) => set('require_id', e.target.checked)} detail="The photo is compared with their face and the text with their name. It cannot tell whether a document is genuine.">Ask for an identity document</Checkbox>}
       </div>
 
       <div className="rubric-head">

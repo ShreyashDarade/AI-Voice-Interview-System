@@ -1,4 +1,4 @@
-import { BarChart3, Briefcase, CreditCard, LogOut, MessagesSquare, Settings2 } from 'lucide-react'
+import { BarChart3, Briefcase, CreditCard, LogOut, MessagesSquare, Settings2, UsersRound } from 'lucide-react'
 import { NavLink, Navigate, Outlet, useLocation } from 'react-router'
 import { useMe, useSignOut } from '../lib/session'
 import { Button, Failed, Loading, Mark, Note } from '../ui'
@@ -22,6 +22,7 @@ export default function AppShell() {
         <nav aria-label="Main">
           <NavLink viewTransition to="/app/interviews"><MessagesSquare aria-hidden />Interviews</NavLink>
           <NavLink viewTransition to="/app/jobs"><Briefcase aria-hidden />Jobs</NavLink>
+          <NavLink viewTransition to="/app/candidates"><UsersRound aria-hidden />Candidates</NavLink>
           <NavLink viewTransition to="/app/analytics"><BarChart3 aria-hidden />Analytics</NavLink>
           <NavLink viewTransition to="/app/settings"><Settings2 aria-hidden />Settings</NavLink>
           <NavLink viewTransition to="/app/plans"><CreditCard aria-hidden />Plans</NavLink>

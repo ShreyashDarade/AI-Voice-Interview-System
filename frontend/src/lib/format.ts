@@ -22,7 +22,7 @@ export const SIGNALS: Record<string, string> = {
   face_missing: 'Nobody in view', multiple_faces: 'Second face in view', additional_person: 'Another person in the room',
   face_out_of_frame: 'Face partly out of view', gaze_off_screen: 'Looked away from the screen', head_turned_away: 'Turned away',
   looking_down: 'Looked down', reading_pattern: 'Eyes moved as if reading', periodic_glance: 'Repeated glances to one side',
-  phone_detected: 'Phone in view', reference_material: 'Book or second screen in view', camera_blocked: 'Camera covered',
+  attention_wandering: 'Looked away again and again', phone_detected: 'Phone in view', reference_material: 'Book or second screen in view', camera_blocked: 'Camera covered',
   poor_video_quality: 'Poor video quality', identity_changed: 'Face no longer matches the start', identity_mismatch: 'Face does not match the reference photo',
   frozen_feed: 'Video froze', static_image_suspected: 'Video looks like a still photo', feed_loop_suspected: 'Video looks like a loop',
   frame_timing_anomaly: 'Irregular video timing', virtual_camera: 'Virtual camera in use', camera_changed: 'Camera changed or stopped',

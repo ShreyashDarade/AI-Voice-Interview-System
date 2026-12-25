@@ -70,6 +70,7 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
         self._coding = False                         # an exercise is open: silence is expected
         self._exercise_seen = False                  # opened, or the interviewer was reminded of it
         self._last_speech, self._check_ins = time.time(), 0
+        self._voiced, self._words = 0.0, 0           # seconds of candidate speech, and words made of it, since the last question
         self._speech_ended: float | None = None
         self._play_until = 0.0
         # When the current turn became audible. Transcripts arrive later, often only when the speaker has finished.
@@ -176,6 +177,8 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
             self._recorder.candidate(pcm16)
         await self._bridge.send_audio(pcm16)
         change = self._vad.feed(pcm16)
+        if self._vad.speaking and time.time() >= self._play_until:
+            self._voiced += len(pcm16) / 32_000
         if not self._voice_chunks.full():
             # not while the interviewer is audible: a loudspeaker would sound like a second person
             self._voice_chunks.put_nowait((pcm16, self._vad.speaking and time.time() >= self._play_until))
@@ -231,10 +234,20 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
             await self._flush_turn()
             if not text.strip():
                 return
+            if speaker == 'interviewer':
+                await self._judge_sound()
             began = self._began[speaker]
             self._turn = {'speaker': speaker, 'text': '', 'offset_ms': self._offset_ms() if began is None else began}
         self._turn['text'] += text
         await self.send_json({'type': 'transcript', 'speaker': speaker, 'text': self._turn['text'].strip(), 'final': False})
+
+    async def _judge_sound(self):
+        """Called when the interviewer starts to reply: was there an answer, or only sound?"""
+        voiced, words, self._voiced, self._words = self._voiced, self._words, 0.0, 0
+        if voiced >= 2.0 and words < voiced * 0.6:
+            logger.info('unclear reply: %.1f s of sound, %d words', voiced, words)
+            await self.send_json({'type': 'unclear'})
+            await self._bridge.say(interviewer_prompts.UNCLEAR.format(seconds=round(voiced)))
 
     async def _on_turn_complete(self):
         await self._flush_turn()
@@ -329,6 +342,9 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
         turn, self._turn = self._turn, None
         if turn:
             self._began[turn['speaker']] = None
+        if turn and turn['speaker'] == 'candidate':
+            text = turn['text']           # Japanese, Chinese and Thai are written without spaces
+            self._words += len(text) // 2 if self.interview.language.split('-')[0] in ('ja', 'cmn', 'th') else len(text.split())
         if turn and turn['text'].strip():
             await db(self._store_turn)(turn)
             await self.send_final(turn)

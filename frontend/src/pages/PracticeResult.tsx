@@ -3,9 +3,11 @@ import { ArrowLeft, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { api } from '../lib/api'
-import { dateTime, minutes, plural, signal } from '../lib/format'
+import { dateTime, minutes, signal } from '../lib/format'
 import type { InterviewDetail, Recording, Report } from '../lib/types'
 import { btn, Button, Dialog, Failed, Loading, Note, Score, Tag, useAction, useTitle } from '../ui'
+import { AttentionBar, offset, Still } from '../ui/Observed'
+import { Answers } from './Answers'
 import { PlayerBar, ScoreRows, Transcript, usePlayer } from './ReviewSheet'
 
 const url = (r: Recording) => `/api/recordings/${r.id}/?space=practice`
@@ -52,6 +54,7 @@ export default function PracticeResult() {
           )}
         </section>
       )}
+      {card && card.answers.length > 0 && <section className="stack-s"><h2>Did you answer the questions?</h2><Answers list={card.answers} /></section>}
       {card?.status === 'ready' && <section className="stack"><div className="row between"><h2>What was scored</h2><Tag tone="pencil">Drafted by AI</Tag></div><ScoreRows scores={card.scores} turns={i.turns} onQuote={hear} onLight={setLit} /></section>}
       {i.session && <Camera id={i.session.id} />}
       <section className="stack"><h2>Hear yourself</h2><PlayerBar player={player} turns={i.turns} lit={lit} onLight={setLit} /><Transcript turns={i.turns} player={player} focus={focus} lit={lit} onLight={setLit} /></section>
@@ -65,15 +68,18 @@ function Retry({ id, error }: { id: string; error: string }) {
   return <Note tone="bad">The feedback could not be written: {error} <Button size="s" busy={busy} onClick={() => void run(() => api.post(`/api/interviews/${id}/rescore/`), 'Trying again')}>Try again</Button></Note>
 }
 
-/** What a company's integrity check would have noted. For a student it is a tip, not a judgement. */
+/** What a company's camera check would have noted. For a student it is a tip, not a judgement. */
 function Camera({ id }: { id: string }) {
   const q = useQuery({ queryKey: ['interview', id, 'report'], queryFn: () => api.get<Report>(`/api/proctor/sessions/${id}/report/`) })
   if (!q.data) return null
-  const groups = [...Map.groupBy(q.data.timeline.filter((t) => t.counted), (t) => t.kind).values()]
+  const r = q.data, noted = r.timeline.filter((t) => t.counted)
+  const groups = [...Map.groupBy(noted, (t) => t.kind).values()].sort((a, b) => b.length - a.length)
   return (
-    <section className="stack-s"><h2>On camera</h2>
-      {groups.length === 0 ? <p>Nothing stood out. In a real interview, no one would have had a question about your camera or your screen.</p>
-        : <><p>In a real interview, a company might have noticed this. Nobody else sees it here.</p><ul className="bullets">{groups.map((g) => <li key={g[0]!.kind}>{signal(g[0]!.kind)}{g.length > 1 && `, ${plural(g.length, 'time')}`}</li>)}</ul></>}
+    <section className="stack"><h2>How you came across on camera</h2>
+      {r.attention && <AttentionBar a={r.attention} you />}
+      {groups.length === 0 ? <p>Nothing stood out. A company would have had no question about your camera or your screen.</p>
+        : <><p>In a real interview, a company would have noticed this. Nobody else sees it here.</p><ul className="noted">{groups.map((g) => <li key={g[0]!.kind}><strong className="num">{g.length}</strong>{signal(g[0]!.kind)}</li>)}</ul></>}
+      {r.evidence.length > 0 && <div className="still-grid">{r.evidence.map((e) => { const t = noted.find((x) => x.seq === e.event_seq); return t && <Still key={e.id} practice session={id} id={e.id} kind={t.kind} source={e.source} box={t.details.bbox as number[] | undefined} when={offset(t.at, r.session.started_at)} /> })}</div>}
     </section>
   )
 }

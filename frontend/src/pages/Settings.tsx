@@ -6,6 +6,7 @@ import { useMe } from '../lib/session'
 import { AiKeys } from './AiKeys'
 import { AtsConnections } from './AtsConnections'
 import type { Role } from '../lib/types'
+import { Link } from 'react-router'
 import { Button, CopyField, Dialog, Failed, Input, Loading, Note, onSubmit, Select, Tag, useAction, useTitle } from '../ui'
 
 interface Org { name: string; default_policy: string; evidence_retention_days: number | null; webhook_url: string; api_key_prefix: string }
@@ -89,7 +90,7 @@ function Integration() {
   return (
     <section><h2>Connect your own systems</h2>
       <div className="stack">
-        <p className="muted">Create interviews and read results from your applicant tracking system. <a href="/api/docs/" target="_blank" rel="noreferrer">Open the API documentation</a></p>
+        <p className="muted">Let your own software invite candidates and collect results. <Link to="/app/developers">Read the guide for developers</Link></p>
         <div className="row between"><p>API key starting with <code>px_{org.data.api_key_prefix}</code></p><Button size="s" onClick={() => setAsking(true)}>Replace it</Button></div>
         {key && <Note tone="good">Your new key. It is shown only now.<div style={{ marginTop: 10 }}><CopyField label="API key" value={key} /></div></Note>}
         <form className="inline" onSubmit={onSubmit((d) => void run(() => api.patch('/api/organisation/', { webhook_url: d.url }), 'Address saved'))}>

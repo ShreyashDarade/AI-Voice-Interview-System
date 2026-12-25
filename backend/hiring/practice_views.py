@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from django.shortcuts import get_object_or_404
-from drf_spectacular.utils import extend_schema
 from rest_framework import serializers
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -15,6 +14,7 @@ from proctoring.models import Tenant
 
 from . import practice_services
 from .models import Invite
+from .services import HiringError
 
 
 class PracticeSerializer(serializers.Serializer):
@@ -24,11 +24,17 @@ class PracticeSerializer(serializers.Serializer):
     language = serializers.ChoiceField(choices=LANGUAGE_CHOICES, default='en-US')
     duration_minutes = serializers.IntegerField(min_value=5, max_value=45, default=10)
     coding = serializers.BooleanField(default=False)
-    use_resume = serializers.BooleanField(default=True)
 
 
-def _resume(request):
+def _resume(request) -> Resume | None:
     return Resume.objects.filter(tenant=request.tenant).order_by('-created_at').first()
+
+
+def _needed_resume(request) -> Resume:
+    r = _resume(request)
+    if r is None:
+        raise HiringError('resume_required', 'Upload your resume first.', 412)
+    return r
 
 
 def _row(inv: Invite) -> dict:
@@ -52,16 +58,15 @@ class PracticeView(APIView):
         r = _resume(request)
         return Response({'rounds': [_row(i) for i in rows], 'resume': r and {'id': str(r.id), 'filename': r.original_filename, 'skills': r.skills[:12]}})
 
-    @extend_schema(request=PracticeSerializer)
     def post(self, request):
         """Write questions for a role and return the link to the interview room."""
         ser = PracticeSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
-        d = ser.validated_data
+        d, resume = ser.validated_data, _needed_resume(request)
         try:
             inv, url = practice_services.draft_round(
                 request.tenant, request.user, name=request.tenant.name, role=d['role'], description=d['description'], level=d['experience_level'],
-                language=d['language'], minutes=d['duration_minutes'], coding=d['coding'], resume=_resume(request) if d['use_resume'] else None)
+                language=d['language'], minutes=d['duration_minutes'], coding=d['coding'], resume=resume)
         except LLMUnavailable as exc:
             return Response({'error': 'ai_unavailable', 'detail': f'The questions could not be written right now: {exc}.'}, status=503)
         return Response({**_row(inv), 'url': url}, status=201)
@@ -77,7 +82,7 @@ class PracticeRoundView(APIView):
         """``{"again": true}`` starts the same questions once more; otherwise returns a link to continue this round."""
         inv = self._get(request, pk)
         if request.data.get('again') is True:
-            inv, url = practice_services.new_round(inv.job, request.user, name=request.tenant.name, resume=_resume(request) if inv.resume_id else None)
+            inv, url = practice_services.new_round(inv.job, request.user, name=request.tenant.name, resume=_needed_resume(request))
         else:
             url = practice_services.open_link(inv)
         return Response({**_row(inv), 'url': url}, status=201)

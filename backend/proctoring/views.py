@@ -140,6 +140,8 @@ class SessionTerminateView(APIView):
 
 
 class EvidenceDownloadView(APIView):
+    tenant_kinds = ANY_KIND
+
     def get(self, request, session_id, evidence_id):
         s = owned_session(request, session_id)
         e = Evidence.objects.filter(pk=evidence_id, session=s).first()

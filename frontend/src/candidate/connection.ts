@@ -12,12 +12,15 @@ export interface Ready {
   type: 'ready'; started_at?: string; server_time?: string; duration_minutes?: number; next_telemetry_seq: number
   strikes: number; max_strikes: number; require_screen_share: boolean; turns?: { speaker: string; text: string }[]
 }
+/** One observation, told to the candidate the moment it is made. */
+export interface Warning { type: 'notice'; kind: string; level: string; message: string; times: number; pictured: boolean; strikes: number; max_strikes: number }
 export type Message =
   | Ready
   | ({ type: 'exercise'; question: number } & Exercise)
   | { type: 'side_camera'; on: boolean }
-  | { type: 'status'; faces: number; calibrated: boolean; brightness: number; sharpness: number }
-  | { type: 'notice'; level: string; message: string; strikes: number; max_strikes: number }
+  | { type: 'status'; faces: number; calibrated: boolean; attention?: 'screen' | 'away' | 'down' | null; objects?: string[] | null }
+  | Warning
+  | { type: 'unclear' }
   | { type: 'terminated'; message: string }
   | { type: 'completed' }
   | { type: 'interrupted' }

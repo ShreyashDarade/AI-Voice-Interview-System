@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { clock } from '../lib/format'
-import { CubeForm } from '../ui/CubeForm'
+import { VoiceForm } from '../ui/VoiceForm'
 import type { Turn } from '../lib/types'
 
 /**
@@ -53,7 +53,7 @@ export function Conversation({ turns, peaks, total, at, playing, onSeek }: { tur
     <div className="convo">
       <p className="convo-who">{turn?.speaker === 'candidate' ? 'The candidate' : 'The AI interviewer'}<span className="num">{clock(ms)}</span></p>
       <p className="convo-words" data-who={turn?.speaker}>{words.map((w, i) => <span key={`${index}-${i}`} data-said={i < said}>{w} </span>)}</p>
-      <CubeForm listen={listen} />
+      <VoiceForm listen={listen} />
       <div ref={box} className="convo-track" role="slider" tabIndex={0} aria-label="Move through the recorded interview" aria-valuemin={0} aria-valuemax={Math.round(total / 1000)} aria-valuenow={Math.round(ms / 1000)} aria-valuetext={`${clock(ms)}: ${turn?.text ?? ''}`}
         onPointerMove={point} onPointerLeave={() => setHover(null)} onClick={() => onSeek(ms)} onKeyDown={keys} onBlur={() => setHover(null)}>
         {turns.map((t, k) => t.speaker === 'candidate' && <b key={t.seq} style={{ left: `${(t.offset_ms / total) * 100}%`, width: `${(((turns[k + 1]?.offset_ms ?? total) - t.offset_ms) / total) * 100}%` }} aria-hidden />)}

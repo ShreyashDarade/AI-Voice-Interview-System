@@ -33,7 +33,7 @@ class FrameResult:
 
 class Pipeline:
     def __init__(self, policy: Policy, extractor: FeatureExtractor | None = None,
-                 state: Mapping[str, Any] | None = None, objects_every: int = 2):
+                 state: Mapping[str, Any] | None = None, objects_every: int = 3):
         self.policy = policy
         self.extractor = extractor
         self.objects_every = max(1, objects_every)
@@ -119,9 +119,10 @@ class Pipeline:
         self.last_summary = {
             'faces': features.get('n_faces', 0),
             'calibrated': self.baseline.ready,
+            'attention': (features.get('attention') or {}).get('where'),
             'brightness': round(meta.get('brightness', 0), 1),
             'sharpness': round(meta.get('sharpness', 0), 1),
-            'objects': [o.label for o in features.get('objects', [])] if features.get('objects_ran') else None,
+            'objects': [o.label for o in features['objects']] if features.get('objects_ran') else self.last_summary.get('objects', []),
         }
         return FrameResult(signals=signals, summary=dict(self.last_summary))
 

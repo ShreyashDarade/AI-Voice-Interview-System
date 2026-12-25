@@ -10,7 +10,6 @@ import hmac
 
 from django.conf import settings
 from django.http import Http404
-from drf_spectacular.extensions import OpenApiAuthenticationExtension
 from rest_framework import authentication, exceptions, permissions
 
 from proctoring.framework import session_tokens
@@ -123,19 +122,3 @@ def owned_session(request, session_id) -> ProctorSession:
     if s is None:
         raise Http404
     return s
-
-
-class _ApiKeyScheme(OpenApiAuthenticationExtension):
-    target_class = ApiKeyAuthentication
-    name = 'apiKey'
-
-    def get_security_definition(self, auto_schema):
-        return {'type': 'http', 'scheme': 'bearer', 'description': 'Organisation API key (px_...)'}
-
-
-class _CandidateScheme(OpenApiAuthenticationExtension):
-    target_class = CandidateTokenAuthentication
-    name = 'candidateToken'
-
-    def get_security_definition(self, auto_schema):
-        return {'type': 'http', 'scheme': 'bearer', 'description': 'Candidate session token (v1...)'}

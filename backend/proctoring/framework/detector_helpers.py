@@ -13,7 +13,8 @@ class Sustained:
     * robust to dropped frames: a gap larger than ``max_gap_s`` between updates
       resets the state (we do not know what happened in the gap);
     * ``off_grace_s`` lets a condition flicker off briefly (e.g. a blink while
-      looking away) without restarting the clock.
+      looking away) without restarting the clock. During the flicker the duration is 0, so that nothing is reported,
+      and no picture is taken, at a moment that does not show it.
     """
 
     def __init__(self, max_gap_s: float = 3.0, off_grace_s: float = 0.0):
@@ -33,7 +34,7 @@ class Sustained:
             self._last_true = ts
             return ts - self._start
         if self._start is not None and self._last_true is not None and ts - self._last_true <= self.off_grace_s:
-            return ts - self._start
+            return 0.0
         self._start = self._last_true = None
         return 0.0
 

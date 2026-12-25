@@ -22,11 +22,10 @@ from ..framework.detector_base import FeatureExtractor
 from ..framework.signal_types import Frame
 from . import model_assets
 from .image_decoding import frame_stats, thumbnail
-from .liveness import MODELS as LIVENESS_MODELS, LivenessModel
+from .liveness import LivenessModel
+from .objects import ObjectModel
 
 logger = logging.getLogger(__name__)
-
-OBJECT_LABELS = {'person', 'cell phone', 'book', 'laptop', 'tv'}
 
 # MediaPipe face-mesh landmark ids
 _IRIS_A, _IRIS_B = 468, 473
@@ -84,7 +83,7 @@ def _blend(bs: dict, *names) -> float:
 class _Worker:
     """One set of model instances (borrowed by one thread at a time)."""
 
-    def __init__(self, model_dir, use_objects: bool, use_embedding: bool, use_liveness: bool):
+    def __init__(self, model_dir, use_embedding: bool, use_liveness: bool):
         import mediapipe as mp
         self.mp = mp
         vision = mp.tasks.vision
@@ -97,12 +96,6 @@ class _Worker:
             running_mode=vision.RunningMode.IMAGE, num_faces=4,
             min_face_detection_confidence=0.5, min_face_presence_confidence=0.5,
             output_face_blendshapes=True, output_facial_transformation_matrixes=True))
-        self.detector = None
-        od = model_assets.model_path(model_dir, 'object_detector')
-        if use_objects and od.exists():
-            self.detector = vision.ObjectDetector.create_from_options(vision.ObjectDetectorOptions(
-                base_options=base(model_asset_path=str(od)), running_mode=vision.RunningMode.IMAGE,
-                score_threshold=0.35, max_results=12))
         self.recognizer = None
         em = model_assets.model_path(model_dir, 'face_embedder')
         if use_embedding and em.exists():
@@ -110,18 +103,17 @@ class _Worker:
             self.recognizer = cv2.FaceRecognizerSF.create(str(em), '')
 
         self.liveness = None
-        paths = [model_assets.model_path(model_dir, key) for key, _ in LIVENESS_MODELS]
-        if use_liveness and all(p.exists() for p in paths):
-            self.liveness = LivenessModel(paths)
+        lv = model_assets.model_path(model_dir, 'liveness')
+        if use_liveness and lv.exists():
+            self.liveness = LivenessModel(lv)
 
     def close(self):
-        for obj in (self.landmarker, self.detector):
-            try:
-                if obj is not None:
-                    obj.close()
-            except Exception:  # pragma: no cover
-                pass
-        self.landmarker = self.detector = self.recognizer = self.liveness = None
+        try:
+            if self.landmarker is not None:
+                self.landmarker.close()
+        except Exception:  # pragma: no cover
+            pass
+        self.landmarker = self.recognizer = self.liveness = None
 
 
 class VisionExtractor(FeatureExtractor):
@@ -135,6 +127,7 @@ class VisionExtractor(FeatureExtractor):
         self.use_objects = use_objects
         self.use_embedding = use_embedding
         self.use_liveness = use_liveness
+        self._objects: ObjectModel | None = None         # one for all: it may be called in parallel
         self._pool: queue.Queue[_Worker] = queue.Queue()
         self._created = 0
         self._lock = threading.Lock()
@@ -151,11 +144,19 @@ class VisionExtractor(FeatureExtractor):
             if self._created < self.pool_size:
                 self._created += 1
                 try:
-                    return _Worker(self.model_dir, self.use_objects, self.use_embedding, self.use_liveness)
+                    return _Worker(self.model_dir, self.use_embedding, self.use_liveness)
                 except Exception:
                     self._created -= 1
                     raise
         return self._pool.get(timeout=5)
+
+    def _object_model(self) -> ObjectModel | None:
+        if self._objects is None and self.use_objects:
+            with self._lock:
+                path = model_assets.model_path(self.model_dir, 'object_detector')
+                if self._objects is None and path.exists():
+                    self._objects = ObjectModel(path)
+        return self._objects
 
     def _release(self, w: _Worker):
         if self._closed:
@@ -169,18 +170,18 @@ class VisionExtractor(FeatureExtractor):
         for w in workers:
             image = w.mp.Image(image_format=w.mp.ImageFormat.SRGB, data=blank)
             w.landmarker.detect(image)
-            if w.detector is not None:
-                w.detector.detect(image)
             if w.liveness is not None:
                 w.liveness.score(blank, (0.3, 0.2, 0.7, 0.8))
             self._release(w)
+        if (objects := self._object_model()) is not None:
+            objects.detect(blank)
         self.warm = True
 
     def capabilities(self) -> dict[str, bool]:
         av = model_assets.available(self.model_dir)
         return {'faces': av['face_landmarker'], 'objects': self.use_objects and av['object_detector'],
                 'identity': self.use_embedding and av['face_embedder'],
-                'liveness': self.use_liveness and all(av[key] for key, _ in LIVENESS_MODELS)}
+                'liveness': self.use_liveness and av['liveness']}
 
     def close(self):
         self._closed = True
@@ -206,21 +207,6 @@ class VisionExtractor(FeatureExtractor):
             feats['n_faces'] = len(faces)
             feats['primary'] = faces[0] if faces else None
 
-            feats['objects'] = []
-            feats['objects_ran'] = False
-            if w.detector is not None and frame.hints.get('want_objects', True):
-                od = w.detector.detect(mp_img)
-                feats['objects_ran'] = True
-                for d in od.detections:
-                    cat = d.categories[0]
-                    if cat.category_name not in OBJECT_LABELS:
-                        continue
-                    bb = d.bounding_box
-                    H, W = img.shape[:2]
-                    box = (bb.origin_x / W, bb.origin_y / H, (bb.origin_x + bb.width) / W, (bb.origin_y + bb.height) / H)
-                    feats['objects'].append(ObjectObs(cat.category_name, float(cat.score), box,
-                                                      float(bb.width * bb.height) / float(W * H)))
-
             feats['embedding'] = None
             if (w.recognizer is not None and faces and frame.hints.get('want_embedding')):
                 feats['embedding'] = self._embed(w.recognizer, img, faces[0])
@@ -230,6 +216,12 @@ class VisionExtractor(FeatureExtractor):
                 feats['liveness'] = w.liveness.score(img, faces[0].bbox)
         finally:
             self._release(w)
+
+        feats['objects'] = []
+        feats['objects_ran'] = False
+        if frame.hints.get('want_objects', True) and (model := self._object_model()) is not None:
+            feats['objects_ran'] = True
+            feats['objects'] = [ObjectObs(name, score, box, (box[2] - box[0]) * (box[3] - box[1])) for name, score, box in model.detect(img)]
         return feats
 
     @staticmethod

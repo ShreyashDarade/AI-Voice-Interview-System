@@ -1,5 +1,5 @@
 """
-Is somebody other than the candidate talking? (WeSpeaker CAM++ speaker embeddings on onnxruntime, on this machine.)
+Is somebody other than the candidate talking? (ReDimNet2 voice embeddings on onnxruntime, on this machine.)
 
 The first seconds of the candidate's speech become the reference voice. Later speech is compared with it window by
 window, and only a repeated difference is reported. Voice embeddings are biometric data: they stay in this object's
@@ -19,7 +19,6 @@ import numpy as np
 from proctoring.vision import model_assets
 
 RATE = 16_000
-FRAME, SHIFT, N_FFT, N_MELS = 400, 160, 512, 80          # 25 ms frames every 10 ms (Kaldi fbank)
 
 _sessions: dict[str, object] = {}
 _lock = threading.Lock()
@@ -35,29 +34,6 @@ def _model(path: str):
         return _sessions[path]
 
 
-def _mel_bank() -> np.ndarray:
-    def mel(f):
-        return 1127.0 * np.log1p(np.asarray(f, np.float64) / 700.0)
-    edges = np.linspace(mel(20.0), mel(RATE / 2), N_MELS + 2)
-    bins = mel(np.arange(N_FFT // 2 + 1) * RATE / N_FFT)
-    left, mid, right = edges[:-2, None], edges[1:-1, None], edges[2:, None]
-    return np.maximum(0.0, np.minimum((bins - left) / (mid - left), (right - bins) / (right - mid))).astype(np.float32)
-
-
-_BANK = _mel_bank()
-
-
-def fbank(x: np.ndarray) -> np.ndarray:
-    """(frames, 80) log-mel features with per-utterance mean removed, as the model was trained on. ``x`` is -1..1."""
-    frames = np.lib.stride_tricks.sliding_window_view(x * 32768.0, FRAME)[::SHIFT].astype(np.float32)
-    frames = frames - frames.mean(axis=1, keepdims=True)
-    previous = np.concatenate([frames[:, :1], frames[:, :-1]], axis=1)
-    frames = (frames - 0.97 * previous) * np.hamming(FRAME).astype(np.float32)
-    power = np.abs(np.fft.rfft(frames, N_FFT)) ** 2
-    feats = np.log(np.maximum(power.astype(np.float32) @ _BANK.T, np.finfo(np.float32).eps))
-    return feats - feats.mean(axis=0, keepdims=True)
-
-
 def _voiced(x: np.ndarray) -> np.ndarray:
     """Drop the quiet 20 ms blocks (pauses the speech detector's hangover lets through)."""
     blocks = x[:len(x) // 320 * 320].reshape(-1, 320)
@@ -70,7 +46,7 @@ def _voiced(x: np.ndarray) -> np.ndarray:
 class SpeakerCheck:
     """One per interview. ``feed`` runs a model every few seconds of speech: call it off the event loop."""
 
-    def __init__(self, model_dir=None, *, window_s: float = 3.0, enrol_windows: int = 3, threshold: float = 0.3,
+    def __init__(self, model_dir=None, *, window_s: float = 3.0, enrol_windows: int = 3, threshold: float = 0.45,
                  confirm: int = 2, recent: int = 3):
         if model_dir is None:
             from django.conf import settings
@@ -96,7 +72,7 @@ class SpeakerCheck:
         return self._template is not None
 
     def embed(self, x: np.ndarray) -> np.ndarray:
-        e = self._net.run(None, {self._net.get_inputs()[0].name: fbank(x)[None]})[0][0]
+        e = self._net.run(None, {'audio': x[None]})[0][0]
         return e / (np.linalg.norm(e) + 1e-9)
 
     def feed(self, pcm16: bytes, speaking: bool) -> dict | None:

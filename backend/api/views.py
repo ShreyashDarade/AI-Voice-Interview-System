@@ -9,7 +9,6 @@ from django.db.models import Avg, Count, Exists, F, OuterRef, Q, Subquery
 from django.db.models.functions import TruncDate
 from django.http import FileResponse, Http404, HttpResponse
 from django.utils import timezone
-from drf_spectacular.utils import extend_schema
 from rest_framework import mixins, serializers, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import AllowAny
@@ -19,12 +18,16 @@ from rest_framework.views import APIView
 from accounts.auth import ANY_KIND, API, HasTenant
 from accounts.models import Role
 from accounts.services import actor, audit
-from core import fairness_report, resume_ingestion
+from core import candidate_profile, fairness_report, resume_ingestion
 from core.models import CompetencyScore, HumanReview, Interview, Recording, Resume, Scorecard
 from hiring import services as hiring
 from hiring.models import Invite, Job
+from llm import LLMUnavailable
+from llm.candidate_feedback import write_letter
+from llm.model_factory import ModelFactory
 from proctoring import session_runtime
 from proctoring import services as proctor
+from proctoring.framework.live_warnings import WARNINGS
 from resume import ResumeParseError
 
 from .serializers import (CreateInterviewSerializer, InterviewDetailSerializer, InterviewListSerializer, ResumeSerializer,
@@ -74,7 +77,6 @@ class ResumeViewSet(mixins.RetrieveModelMixin, viewsets.GenericViewSet):
     def get_queryset(self):
         return Resume.objects.filter(tenant=self.request.tenant)
 
-    @extend_schema(request=ResumeUploadSerializer)
     def create(self, request):
         ser = ResumeUploadSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
@@ -124,15 +126,14 @@ class InterviewViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewset
     def get_serializer_class(self):
         return InterviewDetailSerializer if self.action == 'retrieve' else InterviewListSerializer
 
-    @extend_schema(request=CreateInterviewSerializer)
     def create(self, request):
         """Create an interview without an invite and return the candidate's credentials."""
         ser = CreateInterviewSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         d, t = ser.validated_data, request.tenant
         job = Job.objects.filter(pk=d['job'], tenant=t).first() if d['job'] else None
-        resume = Resume.objects.filter(pk=d['resume'], tenant=t).first() if d['resume'] else None
-        if (d['job'] and job is None) or (d['resume'] and resume is None):
+        resume = Resume.objects.filter(pk=d['resume'], tenant=t).first()
+        if (d['job'] and job is None) or resume is None:
             return Response({'error': 'not_found', 'detail': 'Unknown job or resume.'}, status=404)
         interview, session = hiring.create_interview(
             tenant=t, job=job, resume=resume, name=d['candidate_name'], email=d['candidate_email'],
@@ -151,7 +152,6 @@ class InterviewViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewset
         audit(request, 'interview.ended', i)
         return Response({'state': s.state, 'verdict': s.verdict})
 
-    @extend_schema(request=ReviewSerializer)
     @action(detail=True, methods=['post'], write_roles=(Role.OWNER, Role.RECRUITER, Role.REVIEWER))
     def review(self, request, pk=None):
         """Record a person's decision. API keys cannot decide."""
@@ -194,6 +194,47 @@ class InterviewViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewset
         if job is not None and (i.plan or {}).get('practice') and not job.invites.exists() and not job.interviews.exists():
             job.delete()                     # a practice round's job exists only for the round
         return Response(status=204)
+
+
+class CandidatesView(APIView):
+    """Everyone this organisation has interviewed."""
+
+    def get(self, request):
+        return Response(candidate_profile.people(request.tenant, request.query_params.get('q', '').strip()[:100]))
+
+
+class CandidateProfileView(APIView):
+    """``?email=``: one person's interviews, scores, observations with pictures, and resume."""
+
+    def get(self, request):
+        found = candidate_profile.profile(request.tenant, request.query_params.get('email', '').strip())
+        if found is None:
+            raise Http404
+        return Response(found)
+
+
+class FeedbackLetterView(APIView):
+    """Draft a letter with feedback for the candidate of one interview. Nothing is sent."""
+    throttle_classes = [WriteScopedThrottle]
+    throttle_scope = 'ai'
+
+    def post(self, request, pk):
+        i = Interview.objects.filter(tenant=request.tenant, pk=pk).select_related('job', 'scorecard', 'proctor_session').first()
+        card = getattr(i, 'scorecard', None) if i else None
+        if i is None:
+            raise Http404
+        if card is None or card.status != Scorecard.Status.READY:
+            return Response({'error': 'not_scored', 'detail': 'Feedback can be written once the interview is scored.'}, status=409)
+        noted = i.proctor_session.events.filter(counted=True, kind__in=WARNINGS).values('kind').annotate(n=Count('id'))
+        notes = '\n'.join([f'Summary: {card.summary}', *(f'Strength: {s}' for s in card.strengths), *(f'Weaker: {c}' for c in card.concerns),
+                           *(f'Question "{a["question"]}": {a["status"]}. {a["why"]}' for a in card.answers),
+                           *(f'Observed {n["n"]} times: {WARNINGS[n["kind"]]}' for n in noted)])
+        try:
+            letter = write_letter(ModelFactory(request.tenant), name=i.candidate_name or 'there', job=i.job.title if i.job else '', notes=notes, language=i.language)
+        except LLMUnavailable as exc:
+            return Response({'error': 'ai_unavailable', 'detail': f'The letter could not be written right now: {exc}.'}, status=503)
+        audit(request, 'interview.feedback_drafted', i)
+        return Response(letter)
 
 
 class RecordingView(APIView):

@@ -9,7 +9,7 @@ export interface Me {
   organisation: { id: string; name: string; role: Role; kind: Space } | null
   /** The same account can have a hiring team and a practice space. */
   spaces: Record<Space, { name: string; role: Role } | null>
-  features: { email: boolean }
+  features: { email: boolean; test_mail: boolean; face_match: boolean }
   /** Purposes (voice, scoring, drafting) that no saved key can serve. Empty means interviews can run. */
   ai_missing: string[]
   languages: Record<string, string>
@@ -36,7 +36,7 @@ export interface Fairness { days: number; min_group: number; answers: number; di
 export interface Job {
   id: string; title: string; department: string; location: string; description: string
   status: 'draft' | 'open' | 'closed'; experience_level: string; language: string; duration_minutes: number
-  require_resume: boolean; require_screen_share: boolean; require_id: boolean; require_side_camera: boolean; policy_name: string
+  require_screen_share: boolean; require_id: boolean; require_side_camera: boolean; policy_name: string
   competencies: Competency[]; questions: Question[]
   counts: { invited: number | null; finished: number | null; to_review: number | null }
   created_at: string; updated_at: string
@@ -68,7 +68,7 @@ export interface PracticeRound {
 export interface PracticeState { rounds: PracticeRound[]; resume: { id: string; filename: string; skills: string[] } | null }
 export interface Scorecard {
   status: 'pending' | 'ready' | 'insufficient' | 'failed'; overall: number | null; summary: string; strengths: string[]
-  concerns: string[]; coaching: Coaching | null; model: string; prompt_version: string; error: string; scores: CompetencyScore[]; updated_at: string
+  concerns: string[]; answers: { question: string; status: 'answered' | 'partly' | 'not_answered'; why: string }[]; coaching: Coaching | null; model: string; prompt_version: string; error: string; scores: CompetencyScore[]; updated_at: string
 }
 export interface Review {
   id: number; reviewer_label: string; decision: Decision; score_overrides: Record<string, number>; notes: string; created_at: string
@@ -95,6 +95,16 @@ export interface TimelineEvent {
   seq: number; at: string; source: string; kind: string; category: string; severity: number; confidence: number; points: number
   counted: boolean; strike: boolean; details: Record<string, unknown>; evidence_ids: string[]
 }
+/** Where the candidate looked, as shares of the time their eyes were visible. */
+export interface Attention { screen: number; away: number; down: number; longest_away_s: number; looks_away: number; seconds: number }
+export interface Person { email: string; name: string; interviews: number; last: string; job: string; overall: number | null }
+export interface Profile {
+  email: string; name: string
+  interviews: { id: string; job: string; at: string; status: InterviewStatus; minutes: number; overall: number | null; summary: string; strengths: string[]; concerns: string[]; answered: Record<'answered' | 'partly' | 'not_answered', number> | null; verdict: Verdict; attention: Attention | null; noted: Record<string, number>; decision: Decision | null; session: string }[]
+  skills: { name: string; average: number; times: number }[]; noted: { kind: string; times: number; interviews: number }[]
+  pictures: { id: string; session: string; kind: string; at: string; source: 'camera' | 'screen' | 'side'; box: [number, number, number, number] | null }[]
+  resume: { id: string; filename: string; skills: string[]; experience_years: number } | null
+}
 export interface Report {
   session: { id: string; state: string; verdict: Verdict; cumulative_score: number; strikes: number; max_strikes: number; reconnects: number; termination_reason: string; started_at: string | null }
   policy: { name: string; accommodations: string[]; thresholds: { warn: number; flag: number; terminate: number } }
@@ -102,6 +112,7 @@ export interface Report {
   timeline: TimelineEvent[]
   evidence: { id: string; event_seq: number | null; source: 'camera' | 'screen' | 'side'; expires_at: string }[]
   integrity: { chain_ok: boolean; events: number }
+  attention: Attention | null
   id_check: { face_match: boolean | null; name_match: boolean | null; readable: boolean; problems: string[] } | null
   limitations: string[]
 }

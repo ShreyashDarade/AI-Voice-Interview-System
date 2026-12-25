@@ -5,6 +5,7 @@ import { Link } from 'react-router'
 import { api, space } from '../lib/api'
 import { dateTime, plural } from '../lib/format'
 import type { AiState } from '../lib/types'
+import { Password } from '../ui/Password'
 import { Button, Failed, Input, Loading, Note, onSubmit, Select, Tag, useAction } from '../ui'
 
 const STATE = { ready: '', busy: 'busy', used_up: 'limit reached' }
@@ -43,7 +44,7 @@ function AddKey({ state }: { state: AiState }) {
         </div>
       </fieldset>
       <div className="inline">
-        <Input label={`${p.label} API key`} name="key" type="password" autoComplete="off" required error={field('api_key')} />
+        <Password label={`${p.label} API key`} name="key" autoComplete="off" required error={field('api_key')} />
         <Button type="submit" kind="ink" busy={busy}><KeyRound size={17} aria-hidden />Check key</Button>
       </div>
       {busy ? <p className="hint" role="status">Trying the key on each {p.label} model, so only the ones that work are listed. {seconds} s</p>

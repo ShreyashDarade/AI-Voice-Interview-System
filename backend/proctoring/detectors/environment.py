@@ -12,15 +12,16 @@ class ObjectsDetector(FrameDetector):
     emits = ('phone_detected', 'reference_material', 'additional_person')
     requires = frozenset({'objects'})
 
-    PHONE_MIN_SCORE = 0.45
+    PHONE_MIN_SCORE = 0.45          # on 266 COCO photos: 76 % of phones found (87 % of the larger ones), false alarm on 0.6 %
     PHONE_MIN_AREA = 0.002
 
     def __init__(self, config=None):
         super().__init__(config)
-        win, hits = self.config.get('window', 5), self.config.get('min_hits', 3)
+        # one look every 1.5 s at the usual frame rate; phones: 2 looks of 4, what is less certain needs more
+        win, hits = self.config.get('window', 4), self.config.get('min_hits', 2)
         self._phone = SlidingHits(win, hits)
-        self._ref = SlidingHits(win, hits)
-        self._person = SlidingHits(win + 2, hits + 1)
+        self._ref = SlidingHits(win + 1, hits + 1)
+        self._person = SlidingHits(win + 1, hits + 1)
 
     def reset(self):
         for h in (self._phone, self._ref, self._person):
@@ -34,10 +35,10 @@ class ObjectsDetector(FrameDetector):
 
         phones = [o for o in objs if o.label == 'cell phone' and o.score >= self.PHONE_MIN_SCORE
                   and o.area >= self.PHONE_MIN_AREA]
-        # the model scores books low, so a less certain one counts only when it is big in the frame, not on a far shelf
+        # a less certain book counts only when it is big in the picture, not on a far shelf
         refs = [o for o in objs if (o.label == 'book' and (o.score >= 0.5 or (o.score >= 0.35 and o.area >= 0.02)))
-                or (o.label in ('laptop', 'tv') and o.score >= 0.55)]
-        persons = [o for o in objs if o.label == 'person' and o.score >= 0.5 and o.area >= 0.03]
+                or (o.label in ('laptop', 'tv') and o.score >= 0.5)]
+        persons = [o for o in objs if o.label == 'person' and o.score >= 0.6 and o.area >= 0.03]
 
         if self._phone.push(bool(phones)) and phones:
             best = max(phones, key=lambda o: o.score)

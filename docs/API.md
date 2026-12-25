@@ -1,6 +1,7 @@
 # API guide
 
-The full reference is generated from the code: `/api/docs/` (browsable) and `/api/schema/` (OpenAPI). This page explains the flow.
+For people who work on this code. Customers read the shorter guide inside the app (`/app/developers`, hiring teams only); candidates, students and
+hiring teams read `/how-it-works`. Neither the server nor the website publishes a list of all endpoints.
 
 **Authentication.** `Authorization: Bearer px_...` with the key from Settings, or from `manage.py create_tenant "Name"` for API-only use.
 **Errors** always look like `{"error": "<code>", "detail": "<text>", "fields": {...}}`. **Lists** are paged with `page` and `page_size`.
@@ -16,7 +17,7 @@ as `provider:model`, or with `{provider}` to move everything to one provider. Un
 1. `POST /api/jobs/draft/` `{title, description, experience_level, duration_minutes, language}` returns a drafted rubric. Nothing is saved.
    `POST /api/jobs/draft-exercise/` `{title, description, language}` drafts a coding exercise.
 2. `POST /api/jobs/` with the job, `competencies[]` and `questions[]` (a question may carry `exercise {prompt, function, starter, tests}`),
-   `require_resume`, `require_screen_share`, `require_id`, `require_side_camera`, `status: "open"`.
+   `require_screen_share`, `require_id`, `require_side_camera`, `status: "open"`.
 3. `POST /api/invites/` `{job, candidate_name, candidate_email, external_ref?, accommodations?, expires_in_days?}` returns `url`, once. For a
    fixed time add `{starts_at, late_minutes, timezone}`; `POST /api/invites/<id>/reschedule/` changes it and keeps the link.
 4. Webhook `interview.scored` arrives; `GET /api/interviews/<id>/` has transcript, scorecard, recordings and decisions.
@@ -26,7 +27,7 @@ Decisions can only be recorded by a signed-in person.
 
 ## Use your own candidate page
 
-`POST /api/interviews/` `{job?, resume?, candidate_name, language?, policy?, policy_overrides?, accommodations?}` returns `session_id`,
+`POST /api/resumes/` (multipart `file`) returns the resume `id`. `POST /api/interviews/` `{resume, job?, candidate_name, language?, policy?, policy_overrides?, accommodations?}` returns `session_id`,
 `candidate_token` (4 hours), `telemetry_key`, `frame_rate_hz`, `max_frame_bytes`, `ws_path` and `voice_ws_path`.
 With the candidate token: `POST /api/proctor/sessions/<id>/consent/` `{accepted: true}`, optional `/preflight/` (multipart `frame`),
 with `require_id` also `/id-check/` (multipart JPEGs `document` and `face`),
@@ -51,7 +52,7 @@ Event kinds: `visibility{hidden}` `focus{focused}` `fullscreen{active}` `clipboa
 `displays{count,extended}` `camera{event,label}` `shortcut{combo}` `env{webdriver,display_count}` `screen{state,surface}`.
 
 From the server: binary is 24 kHz PCM16 to play. JSON: `ready`, `status`, `voice`, `speech`, `transcript{speaker,text,final}`,
-`exercise{question,prompt,function,starter,tests}` (open the editor), `side_camera{on}`, `interrupted` (drop audio not played yet), `notice`, `completed`, `terminated`, `error`.
+`exercise{question,prompt,function,starter,tests}` (open the editor), `side_camera{on}`, `interrupted` (drop audio not played yet), `notice{kind,message,level,times,pictured}` (show it to the candidate), `completed`, `terminated`, `error`.
 
 | Close code | Meaning | Client should |
 |---|---|---|
@@ -75,8 +76,13 @@ Policies `lenient`, `standard` and `strict` can be adjusted per session with `po
 ## Practice accounts
 
 Created with `POST /api/organisations/` `{name, kind: "practice"}`. `POST /api/practice/` `{role, description?, experience_level, language,
-duration_minutes, coding, use_resume}` writes the questions and returns `url`; `GET` lists earlier rounds. `POST /api/practice/<id>/` returns a link
+duration_minutes, coding}` writes the questions and returns `url`. It uses the newest file from `POST /api/resumes/` and answers `412 resume_required` without one; `GET` lists earlier rounds. `POST /api/practice/<id>/` returns a link
 to continue, or with `{again: true}` a new round with the same questions. Results come from `/api/interviews/<id>/`, advice in `scorecard.coaching`.
+
+## Candidates over all their interviews
+
+`GET /api/candidates/?q=` lists people by e-mail address, `GET /api/candidates/profile/?email=` gives one person's interviews, answers, warnings and
+resume. `POST /api/interviews/<id>/feedback-letter/` drafts a letter for the candidate; nothing is sent.
 
 ## Fairness and applicant tracking systems
 
@@ -87,7 +93,7 @@ and `candidates/<id>/push/` the result.
 ## Webhooks
 
 Events: `session.created`, `session.started`, `session.flagged`, `session.completed`, `session.terminated`, `session.expired`,
-`interview.scored`, `ping`. Signed in the [Standard Webhooks](https://www.standardwebhooks.com) format; deduplicate by `webhook-id`.
+`interview.scored` (with your `external_ref`), `ping`. Signed in the [Standard Webhooks](https://www.standardwebhooks.com) format; deduplicate by `webhook-id`.
 
 ```python
 from standardwebhooks.webhooks import Webhook

@@ -33,8 +33,7 @@ function Start({ resume }: { resume: PracticeState['resume'] }) {
   const [language, setLanguage] = useState('en-US')
   const [minutes, setMinutes] = useState('10')
   const [coding, setCoding] = useState(false)
-  const [useResume, setUseResume] = useState(true)
-  const go = () => void start.run(() => api.post<PracticeRound>('/api/practice/', { role, description, experience_level: level, language, duration_minutes: Number(minutes), coding, use_resume: useResume }))
+  const go = () => void start.run(() => api.post<PracticeRound>('/api/practice/', { role, description, experience_level: level, language, duration_minutes: Number(minutes), coding }))
     .then((r) => { if (r?.url) location.assign(new URL(r.url).pathname) })
   return (
     <form className="stack start" onSubmit={(e) => { e.preventDefault(); go() }}>
@@ -48,22 +47,27 @@ function Start({ resume }: { resume: PracticeState['resume'] }) {
         <Select label="Length" options={[['5', '5 minutes'], ['10', '10 minutes'], ['15', '15 minutes'], ['20', '20 minutes'], ['30', '30 minutes'], ['45', '45 minutes']]} value={minutes} onChange={(e) => setMinutes(e.target.value)} />
       </div>
       <details><summary>Paste the job advert (optional)</summary><TextArea label="Job advert" rows={5} maxLength={12000} value={description} onChange={(e) => setDescription(e.target.value)} hint="The questions then fit this exact job." /></details>
-      <ResumePick resume={resume} on={useResume} setOn={setUseResume} />
+      <ResumePick resume={resume} />
       <Checkbox checked={coding} onChange={(e) => setCoding(e.target.checked)} detail="In Python or JavaScript, in your browser. Best with 15 minutes or more.">Include a coding exercise</Checkbox>
       {start.error && !start.field('role') && <Note tone="bad">{start.error.message}</Note>}
-      <div className="actions"><Button type="submit" kind="ink" size="l" busy={start.busy}><Mic size={20} aria-hidden />Start practising</Button><p className="muted" role="status">{start.busy ? 'Writing your questions. This takes about ten seconds.' : 'You need a microphone, a camera and a quiet room.'}</p></div>
+      <div className="actions"><Button type="submit" kind="ink" size="l" busy={start.busy} disabled={!resume}><Mic size={20} aria-hidden />Start practising</Button><p className="muted" role="status">{start.busy ? 'Writing your questions. This takes about ten seconds.' : resume ? 'You need a microphone, a camera and a quiet room.' : 'Add your resume first.'}</p></div>
     </form>
   )
 }
 
-function ResumePick({ resume, on, setOn }: { resume: PracticeState['resume']; on: boolean; setOn: (v: boolean) => void }) {
+/** A resume is needed: the interviewer asks about it, as in a real interview. */
+function ResumePick({ resume }: { resume: PracticeState['resume'] }) {
   const up = useAction(['practice'])
   const input = useRef<HTMLInputElement>(null)
-  const send = (f?: File) => { if (!f) return; const d = new FormData(); d.append('file', f); void up.run(() => api.post('/api/resumes/', d), 'Resume read').then((r) => r && setOn(true)) }
+  const [over, setOver] = useState(false)
+  const send = (f?: File) => { if (!f) return; const d = new FormData(); d.append('file', f); void up.run(() => api.post('/api/resumes/', d), 'Resume read') }
   return (
     <div className="stack-s">
-      {resume && <Checkbox checked={on} onChange={(e) => setOn(e.target.checked)} detail={resume.skills.length ? `Found in it: ${resume.skills.slice(0, 8).join(', ')}` : undefined}>Ask me about my resume, {resume.filename}</Checkbox>}
-      <div><Button size="s" busy={up.busy} onClick={() => input.current?.click()}>{resume ? <FileText size={16} aria-hidden /> : <Upload size={16} aria-hidden />}{resume ? 'Use another resume' : 'Add your resume (optional)'}</Button></div>
+      <p className="label">Your resume</p>
+      <button type="button" className={`drop${over ? ' drop--over' : ''}`} data-done={Boolean(resume)} disabled={up.busy} onClick={() => input.current?.click()} onDragOver={(e) => { e.preventDefault(); setOver(true) }} onDragLeave={() => setOver(false)} onDrop={(e) => { e.preventDefault(); setOver(false); send(e.dataTransfer.files[0]) }}>
+        {resume ? <FileText size={24} aria-hidden /> : <Upload size={24} aria-hidden />}<strong>{up.busy ? 'Reading your resume' : resume ? resume.filename : 'Choose your resume or drop it here'}</strong>
+        <span className="muted">{resume ? (resume.skills.length ? `Found in it: ${resume.skills.slice(0, 8).join(', ')}. Click to use another one.` : 'Click to use another one.') : 'PDF, Word, LaTeX, OpenDocument, RTF, text or a photo, up to 10 MB'}</span>
+      </button>
       <input ref={input} type="file" hidden aria-label="Resume file" accept=".pdf,.docx,.odt,.rtf,.txt,.md,.markdown,.html,.htm,.tex,.latex,.png,.jpg,.jpeg" onChange={(e) => { send(e.target.files?.[0]); e.target.value = '' }} />
       {up.error && <Note tone="bad">{up.error.message}</Note>}
     </div>

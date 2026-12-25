@@ -35,7 +35,7 @@ def _models(model_dir):
         if not (model_assets.verify(model_dir, 'face_landmarker') and model_assets.verify(model_dir, 'face_embedder')):
             return None
         from .feature_extractor import _Worker
-        _worker = _Worker(model_dir, use_objects=False, use_embedding=True, use_liveness=False)
+        _worker = _Worker(model_dir, use_embedding=True, use_liveness=False)
     return _worker
 
 

@@ -13,6 +13,7 @@ or ``poll`` even if the push through the channel layer never arrives.
 from __future__ import annotations
 
 import hashlib
+from functools import cache
 import logging
 import time
 from dataclasses import dataclass, field
@@ -31,7 +32,7 @@ from . import session_push, webhooks
 from .framework import audit_chain, session_tokens
 from .framework.policy import POLICY_VERSION, Policy, get_policy
 from .framework.risk_engine import CountedEvent, RiskEngine
-from .framework.signal_types import Action, Decision, Signal, Verdict
+from .framework.signal_types import Category, Action, Decision, Signal, Verdict
 from .models import Evidence, ProctorEvent, ProctorSession, Tenant
 
 logger = logging.getLogger(__name__)
@@ -435,26 +436,25 @@ def expire_stale(now: datetime | None = None) -> dict:
 
 
 # --------------------------------------------------------------------------- signals
-def _evidence_allowed(s: ProctorSession, policy: Policy, ts: float) -> bool:
-    last = s.evidence.order_by('-created_at').values_list('created_at', flat=True).first()
-    return (last is None or ts - last.timestamp() >= policy.evidence_min_interval_s) \
-        and s.evidence.count() < policy.max_evidence_per_session
+def _evidence_allowed(s: ProctorSession, policy: Policy) -> bool:
+    """Each kind has a pause of its own between two counted events, so only the total needs a limit."""
+    return s.evidence.count() < policy.max_evidence_per_session
 
 
 def apply_signals(session_id, signals: Iterable[Signal], *, jpeg: bytes | None = None, screen: bytes | None = None,
                   side: bytes | None = None, now: float | None = None) -> ApplyResult:
     """Persist what counts and return the resulting decision."""
     signals = list(signals)
-    stills: list[tuple[str, bytes]] = []
-    if any(sig.capture_evidence for sig in signals):
-        # Re-encoding happens before the row lock is taken.
-        stills = [(src, data) for src, raw in (('camera', jpeg), ('screen', screen), ('side', side)) if raw
-                  and (data := prepare_evidence_jpeg(raw, 640 if src == 'camera' else 1280))]
-    return _apply(session_id, signals, stills, now if now is not None else time.time())
+    return _apply(session_id, signals, [('camera', jpeg), ('screen', screen), ('side', side)], now if now is not None else time.time())
 
 
 @transaction.atomic
-def _apply(session_id, signals: list[Signal], stills: list[tuple[str, bytes]], now: float) -> ApplyResult:
+def _apply(session_id, signals: list[Signal], pictures: list[tuple[str, bytes | None]], now: float) -> ApplyResult:
+    @cache
+    def stills() -> list[tuple[str, bytes]]:
+        """Made only when something counts; a condition that lasts reports itself with every frame."""
+        return [(src, data) for src, raw in pictures if raw and (data := prepare_evidence_jpeg(raw, 640 if src == 'camera' else 1280))]
+
     s = _lock(session_id)
     # Nothing counts before the candidate has consented and started (pre-flight frames only calibrate).
     if s.is_terminal or s.state in (ProctorSession.State.CREATED, ProctorSession.State.PREFLIGHT):
@@ -470,7 +470,8 @@ def _apply(session_id, signals: list[Signal], stills: list[tuple[str, bytes]], n
         if ev is None:
             continue
         decision = eng.evaluate(sig.ts)
-        keep = stills if sig.capture_evidence and stills and _evidence_allowed(s, policy, now) else []
+        # everything that is held against somebody comes with a picture, whether the camera or the browser noticed it
+        keep = stills() if (sig.capture_evidence or ev.category != Category.CONNECTIVITY) and _evidence_allowed(s, policy) else []
         digests = [hashlib.sha256(data).hexdigest() for _, data in keep]
         row = append_event(s, kind=sig.kind, source=sig.source.value, category=ev.category.value,
                            severity=int(ev.severity), confidence=ev.confidence, points=ev.points,
@@ -528,6 +529,16 @@ def accept_telemetry_seq(session_id, seq: int) -> tuple[bool, int]:
 
 
 # --------------------------------------------------------------------------- reporting
+def _attention(s: ProctorSession) -> dict | None:
+    """Where the candidate looked, as shares of the time we could see their eyes."""
+    t = (s.detector_state or {}).get('gaze') or {}
+    total = sum(t.get(k, 0) for k in ('screen', 'away', 'down'))
+    if total < 5:
+        return None
+    return {'screen': round(t['screen'] / total, 3), 'away': round(t['away'] / total, 3), 'down': round(t['down'] / total, 3),
+            'longest_away_s': t.get('longest_away', 0), 'looks_away': int(t.get('looks_away', 0)), 'seconds': round(total)}
+
+
 def candidate_view(s: ProctorSession) -> dict:
     p = policy_for(s)
     return {'session_id': str(s.id), 'state': s.state, 'strikes': s.strikes, 'max_strikes': p.max_strikes,
@@ -579,6 +590,7 @@ def build_report(s: ProctorSession) -> dict:
                    'drifted': policy.fingerprint() != s.policy_fingerprint, 'accommodations': s.accommodations,
                    'thresholds': {'warn': policy.warn_at, 'flag': policy.flag_at, 'terminate': policy.terminate_at}},
         'id_check': s.id_check,
+        'attention': _attention(s),
         'consent': {'recorded_at': s.consent_at, 'version': s.consent_version},
         'summary': {'category_scores': decision.category_scores, 'signals_by_kind': kinds,
                     'top_reasons': eng.explain(), 'calibrated': bool((s.baseline or {}).get('ready'))},

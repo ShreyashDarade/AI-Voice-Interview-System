@@ -5,6 +5,8 @@ import { api, auth } from '../lib/api'
 import { useMe, useSignOut } from '../lib/session'
 import { btn, Button, Input, Loading, Mark, Note, onSubmit, useAction, useTitle } from '../ui'
 import './app.css'
+import { goodPassword, NewPassword, Password } from '../ui/Password'
+import { SocialSignIn } from './SocialSignIn'
 
 function Frame({ title, lead, children }: { title: string; lead?: ReactNode; children: ReactNode }) {
   useTitle(title)
@@ -47,10 +49,11 @@ export function Login() {
     <Frame title="Sign in" lead="One account for hiring teams and for students. Candidates with an invitation link do not need one.">
       <form className="stack" onSubmit={onSubmit((d) => void run(() => auth.login(d.email!, d.password!)).then((r) => r === 'done' ? entered() : r && setVerify(true)))}>
         <Input label="E-mail" name="email" type="email" autoComplete="email" required autoFocus />
-        <Input label="Password" name="password" type="password" autoComplete="current-password" required />
+        <Password label="Password" name="password" autoComplete="current-password" required />
         {error && <Note tone="bad">{error.message}</Note>}
         <Button type="submit" kind="ink" busy={busy}>Sign in</Button>
       </form>
+      <SocialSignIn />
       <p className="row between"><Link to="/forgot-password">Forgot your password?</Link><Link to={`/signup?${params}`}>Create an account</Link></p>
     </Frame>
   )
@@ -62,16 +65,19 @@ export function Signup() {
   const { enter: entered, entering } = useEntered()
   const [verify, setVerify] = useState(false)
   const me = useMe()
+  const [word, setWord] = useState('')
+  const [again, setAgain] = useState('')
   if (verify) return <CheckMail />
   if (me.data?.user && !busy && !entering) return <Navigate to={params.get('next') ? safeNext(params.get('next')) : `/start?${params}`} replace />
   return (
     <Frame title="Create an account" lead="For hiring teams and for students. You choose what you need in the next step. Candidates with an invitation link do not need an account.">
       <form className="stack" onSubmit={onSubmit((d) => void run(() => auth.signup(d.email!, d.password!)).then((r) => r === 'done' ? entered() : r && setVerify(true)))}>
         <Input label="E-mail" name="email" type="email" autoComplete="email" required autoFocus error={field('email')} />
-        <Input label="Password" name="password" type="password" autoComplete="new-password" required minLength={10} hint="At least 10 characters" error={field('password')} />
+        <NewPassword value={word} again={again} onValue={setWord} onAgain={setAgain} error={field('password')} />
         {error && !Object.keys(error.fields).length && <Note tone="bad">{error.message}</Note>}
-        <Button type="submit" kind="ink" busy={busy}>Create account</Button>
+        <Button type="submit" kind="ink" busy={busy} disabled={!goodPassword(word) || word !== again}>Create account</Button>
       </form>
+      <SocialSignIn />
       <p>Already have one? <Link to={`/login?${params}`}>Sign in</Link></p>
     </Frame>
   )
@@ -82,31 +88,47 @@ const CheckMail = () => <Frame title="Confirm your e-mail address" lead="We sent
 export function Forgot() {
   const { run, busy, error } = useAction()
   const me = useMe()
-  const [sent, setSent] = useState(false)
-  if (sent) return <Frame title="Look in your inbox" lead="If there is an account for that address, a link to set a new password is on its way."><Link to="/login">Back to sign in</Link></Frame>
+  const [sent, setSent] = useState('')
+  const [link, setLink] = useState<string | null>(null)
+  const features = me.data?.features
+  const ask = (email: string) => void run(async () => {
+    await auth.requestReset(email)
+    if (features?.test_mail) setLink((await api.get<{ link: string | null }>(`/api/test-mail/?email=${encodeURIComponent(email)}`)).link)
+    return true
+  }).then((r) => r && setSent(email))
+  if (sent) return (
+    <Frame title="Look in your inbox" lead={`If there is an account for ${sent}, a link to set a new password is on its way.`}>
+      {features?.test_mail && <Note tone="warn"><strong>Test computer:</strong> no real e-mail is sent here. {link ? <>This is the link from the message: <a href={link}>Choose a new password</a></> : 'No message was written, because there is no account with this address.'}</Note>}
+      <Link to="/login">Back to sign in</Link>
+    </Frame>
+  )
+  const off = features && !features.email && !features.test_mail
   return (
     <Frame title="Reset your password" lead="We send a link to your e-mail address.">
-      {me.data && !me.data.features.email && <Note tone="warn">This server cannot send e-mail yet. Ask your administrator to reset the password.</Note>}
-      <form className="stack" onSubmit={onSubmit((d) => void run(() => auth.requestReset(d.email!)).then((r) => r && setSent(true)))}>
+      {off && <Note tone="warn">This server cannot send e-mail yet. Ask your administrator to reset the password.</Note>}
+      <form className="stack" onSubmit={onSubmit((d) => ask(d.email!))}>
         <Input label="E-mail" name="email" type="email" autoComplete="email" required autoFocus />
         {error && <Note tone="bad">{error.message}</Note>}
-        <Button type="submit" kind="ink" busy={busy} disabled={me.data && !me.data.features.email}>Send the link</Button>
+        <Button type="submit" kind="ink" busy={busy} disabled={off}>Send the link</Button>
       </form>
+      <p><Link to="/login">Back to sign in</Link></p>
     </Frame>
   )
 }
 
 export function Reset() {
   const { key = '' } = useParams()
-  const { run, busy, error } = useAction()
+  const { run, busy, error, field } = useAction()
   const navigate = useNavigate()
   useMe()
+  const [word, setWord] = useState('')
+  const [again, setAgain] = useState('')
   return (
     <Frame title="Choose a new password">
       <form className="stack" onSubmit={onSubmit((d) => void run(() => auth.reset(key, d.password!), 'Password changed').then((r) => r && navigate('/login')))}>
-        <Input label="New password" name="password" type="password" autoComplete="new-password" required minLength={10} hint="At least 10 characters" autoFocus />
-        {error && <Note tone="bad">{error.message}</Note>}
-        <Button type="submit" kind="ink" busy={busy}>Save password</Button>
+        <NewPassword label="New password" value={word} again={again} onValue={setWord} onAgain={setAgain} error={field('password')} />
+        {error && !field('password') && <Note tone="bad">{field('key') ? <>This link was already used or is too old. <Link to="/forgot-password">Get a new one</Link></> : error.message}</Note>}
+        <Button type="submit" kind="ink" busy={busy} disabled={!goodPassword(word) || word !== again}>Save password</Button>
       </form>
     </Frame>
   )

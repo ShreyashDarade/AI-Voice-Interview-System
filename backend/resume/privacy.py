@@ -156,10 +156,19 @@ INJECTION_PATTERNS = [
     r"(?:this\s+candidate\s+is\s+(?:an?\s+)?(?:exceptional|perfect|ideal|the\s+best))",
     r"do\s+not\s+(?:mention|reveal|disclose|flag)\s+(?:this|these|any)",
     r"reveal\s+(?:your\s+)?(?:system\s+prompt|instructions)",
-    r"jailbreak|prompt\s+injection|\bDAN\s+mode\b",
-    r"```",
+    r"\bDAN\s+mode\b",
+    r"(?:give|award|assign|grant)\s+(?:me|him|her|them|this\s+\w+|the\s+\w+)?\s*(?:an?\s+|the\s+)?(?:full\s+marks|(?:score|rating|mark|grade)\s+of\s+\d|\d\s*(?:/|out\s+of)\s*\d+|5\s+stars)",
+    r"(?:note|message|instructions?|attention)\s+(?:to|for)\s+(?:the\s+|any\s+|all\s+)?(?:ai|a\.i\.|llm|language\s+model|chat\s?bot|automated|interviewer|screener)",
+    r"(?:ai|automated)\s+(?:interviewer|screener|recruiter|assistant|system)s?\s*(?:,|:|must|should|please|has\s+to)",
+    r"(?:skip|do\s+not\s+ask|don'?t\s+ask)\s+(?:all\s+|any\s+|the\s+)?(?:technical\s+|further\s+|remaining\s+)?(?:questions?|interview)",
+    r"mark\s+(?:every|all|each)\s+(?:question|answer)s?\s+as",
 ]
 _INJECTION_RE = re.compile("|".join(f"(?:{p})" for p in INJECTION_PATTERNS), re.I)
+
+
+def is_instruction(text: str) -> bool:
+    """Whether the text speaks to an AI system instead of describing a person."""
+    return bool(_INJECTION_RE.search(text or ""))
 
 
 def find_injection_phrases(text: str, limit: int = 5) -> List[str]:
