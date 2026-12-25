@@ -198,6 +198,8 @@ class Scorecard(models.Model):
     summary = models.TextField(blank=True)
     strengths = models.JSONField(default=list, blank=True)
     concerns = models.JSONField(default=list, blank=True)
+    #: practice interviews only, see llm.practice_coaching; {"error"} when it could not be written
+    coaching = models.JSONField(null=True, blank=True)
     model = models.CharField(max_length=80, blank=True)
     prompt_version = models.CharField(max_length=20, blank=True)
     error = models.CharField(max_length=255, blank=True)

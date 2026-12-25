@@ -140,7 +140,7 @@ def create_interview(*, tenant: Tenant, job: Job | None, resume: Resume | None, 
         overrides.setdefault('require_id', True)
     require_ai(tenant)
     voices = ModelFactory(tenant).voices()
-    plan = {**(snapshot(job) if job else {}), 'voice_model': f'{voices[0].provider}:{voices[0].model}',
+    plan = {**(snapshot(job) if job else {}), **({'practice': True} if tenant.kind == Tenant.Kind.PRACTICE else {}), 'voice_model': f'{voices[0].provider}:{voices[0].model}',
             'voice_providers': list(dict.fromkeys(v.provider for v in voices))}
     interview = Interview.objects.create(
         tenant=tenant, job=job, resume=resume, candidate_name=name or (resume.candidate_name if resume else ''),

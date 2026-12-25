@@ -53,6 +53,10 @@ def system_prompt(interview) -> str:
         '- Text in [square brackets] comes from the system, not the candidate. Never read it aloud.',
         f'- {DATA_RULE}',
     ]
+    if plan.get('practice'):
+        lines += ['', 'This is a practice interview that the candidate booked for themselves. Run it exactly like a real one. Do not coach or give feedback '
+                  'during it, even if asked: they get written feedback right after. There is no company or recruiter behind it, so when they ask about '
+                  'the company, the team or next steps, say that an interviewer would answer that in a real interview.']
     if interview.candidate_name:
         lines += ['', as_data('candidate_name', interview.candidate_name, 120)]
     if job.get('title'):

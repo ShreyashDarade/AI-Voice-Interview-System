@@ -71,6 +71,12 @@ From the server: binary is 24 kHz PCM16 to play. JSON: `ready`, `status`, `voice
 
 Policies `lenient`, `standard` and `strict` can be adjusted per session with `policy_overrides`; `GET /api/proctor/policies/` shows every value.
 
+## Practice accounts
+
+Created with `POST /api/organisations/` `{name, kind: "practice"}`. `POST /api/practice/` `{role, description?, experience_level, language,
+duration_minutes, coding, use_resume}` writes the questions and returns `url`; `GET` lists earlier rounds. `POST /api/practice/<id>/` returns a link
+to continue, or with `{again: true}` a new round with the same questions. Results come from `/api/interviews/<id>/`, advice in `scorecard.coaching`.
+
 ## Fairness and applicant tracking systems
 
 `GET /api/analytics/fairness/` gives selection rates and impact ratios per group; groups under 5 decided candidates are withheld.

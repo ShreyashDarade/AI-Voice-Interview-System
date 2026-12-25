@@ -320,12 +320,24 @@ def strict() -> Policy:
     )
 
 
+def practice() -> Policy:
+    """For students. Observations become advice: nobody is warned, scored or stopped, no picture is kept, and no biometrics are used."""
+    base = standard()
+    off = {'identity', 'liveness', 'second_voice', 'latency_signature'}
+    return replace(base, name='practice', rules={k: replace(r, strike=False, action=Action.NONE) for k, r in base.rules.items()},
+                   detectors=tuple(d for d in base.detectors if d not in off),
+                   warn_at=101, flag_at=101, terminate_at=101, review_at=1e9, fail_at=1e9, strikes_terminate=False,
+                   max_evidence_per_session=0, min_video_coverage=0.0, allow_degraded_video=True)
+
+
+#: chosen by the platform, not offered to companies
+INTERNAL = {'practice': practice}
 PRESETS = {'lenient': lenient, 'standard': standard, 'strict': strict}
 
 
 def get_policy(name: str = 'standard', overrides: Mapping[str, Any] | None = None) -> Policy:
     try:
-        base = PRESETS[name]()
+        base = {**PRESETS, **INTERNAL}[name]()
     except KeyError:
         raise ValueError(f'Unknown policy preset {name!r}; choose from {sorted(PRESETS)}')
     return base.with_overrides(overrides)

@@ -21,22 +21,25 @@ class DraftQuestion(BaseModel):
 
 
 class Draft(BaseModel):
-    competencies: list[DraftCompetency] = Field(min_length=3, max_length=6)
-    questions: list[DraftQuestion] = Field(min_length=4, max_length=12)
+    competencies: list[DraftCompetency] = Field(min_length=1, max_length=6)
+    questions: list[DraftQuestion] = Field(min_length=1, max_length=14)
 
 
 INSTRUCTIONS = f"""You design structured voice interviews. From the job description, write the competencies to score and the
 questions to ask. {DATA_RULE}
-Write three to six different competencies. Never use a name twice: each covers something the others do not.
+Never use a competency name twice: each covers something the others do not.
 Competencies must be job-related and observable in conversation. Do not use culture fit, personality, confidence, accent or
 communication style unless the job clearly requires it. Anchors describe concrete behaviour, not adjectives.
 Questions are open, answerable aloud in two to four minutes, one idea each, and ask about real past work before
 hypotheticals. Never ask about protected characteristics, family plans, health or salary history.
-Every competency needs at least one question. Fit the number of questions to the interview length: about one per four minutes."""
+Every competency needs at least one question. Write exactly as many competencies and questions as asked for."""
 
 
 def draft_plan(factory, *, title: str, description: str, level: str, minutes: int, language: str) -> dict:
+    n_questions = min(12, max(2, round(minutes / 4)))             # with follow-ups a question takes about four minutes
+    n_competencies = min(5, max(2, n_questions - 1)) if n_questions > 2 else 2
     result = factory.generate('drafting', Draft, INSTRUCTIONS, (
+        f'Write {n_competencies} competencies and {n_questions} questions.\n'
         f'Interview length: {minutes} minutes. Candidate level: {level}. Write in the language of locale {language}.\n'
         + as_data('job', f'{title}\n\n{description}', 12000)))
     draft: Draft = result.output

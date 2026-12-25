@@ -214,10 +214,23 @@ decision (or that there is none yet) and a link back. Integrity data is never se
 After the interview a candidate may answer three voluntary questions. `core/fairness_report.py` turns them into selection rates and impact
 ratios per group. Reviewers never see single answers, and small groups are withheld.
 
-### 4.12 Access
+### 4.12 Practice for students (`hiring/practice_services.py`, `llm/practice_coaching.py`)
+
+A workspace (`proctoring_tenant.kind`) is a `company` or one person's `practice` space. Behind the scenes a practice round is a job with one
+invite in the student's own space, so the interview room, resumes, coding and scoring are the same code as for hiring.
+
+* **Separation:** `HasTenant` lets a practice space reach only views that name it in `tenant_kinds`; companies cannot call `/api/practice/`.
+* **No judgement:** the `practice` policy never warns or ends an interview, keeps no pictures and runs no biometric check. What a company might
+  have noticed is shown to the student as a tip.
+* **Coaching:** after the scorecard a second job writes, per answer, what worked, what to change and a stronger version built only from what the
+  student said, with [gaps] where a fact is missing. It is stored in `core_scorecard.coaching`.
+* **Keys:** students bring their own AI key as well.
+
+### 4.13 Access
 
 | Caller | Credential | Reaches |
 |---|---|---|
+| Student | session cookie + CSRF | their own practice space; no jobs, invites, analytics or API key |
 | Owner, recruiter, reviewer | session cookie + CSRF | their organisation; writes by role |
 | Integrator | `Bearer px_...` | their organisation; cannot record decisions, manage members or change keys |
 | Candidate | invitation link, then a 4-hour token for one session | that interview only |
@@ -225,7 +238,7 @@ ratios per group. Reviewers never see single answers, and small groups are withh
 Endpoints are closed by default (`HasTenant`), and another organisation's object is a 404. Rate limits are shared between processes and
 take a lock per caller, so a parallel burst cannot pass them.
 
-### 4.13 Data
+### 4.14 Data
 
 `proctoring_tenant` is the root. `hiring_job` has `hiring_competency` and `hiring_jobquestion`; `hiring_invite` links a job to a
 `core_interview`, which copies rubric and questions into `plan` so later edits do not change past interviews. An interview owns

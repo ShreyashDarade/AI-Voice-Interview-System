@@ -4,6 +4,9 @@ Voice interviews for hiring teams. A recruiter pastes a job description, edits t
 candidate talks with an AI interviewer in the browser and can solve coding exercises there. The recruiter gets the recording, the transcript and a drafted scorecard in which
 every score quotes the candidate, plus integrity observations to judge. **A person decides.**
 
+It serves two kinds of people, each with their own app after signing in: **hiring teams** create jobs, share links and review results;
+**students** pick a job and practise with the same interviewer, then get feedback on every answer. Invited candidates need no account.
+
 | | |
 |---|---|
 | **Interviewer** | Gemini Live or OpenAI Realtime, 24 languages, interruptible, reconnects without losing the conversation |

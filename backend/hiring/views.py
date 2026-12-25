@@ -89,7 +89,7 @@ class JobViewSet(viewsets.ModelViewSet):
 
 class DraftExerciseSerializer(serializers.Serializer):
     title = serializers.CharField(max_length=160)
-    description = serializers.CharField(min_length=80, max_length=12000)
+    description = serializers.CharField(max_length=12000, allow_blank=True, default='')
     experience_level = serializers.CharField(max_length=20, default='mid')
     language = serializers.CharField(max_length=12, default='en-US')
 
@@ -178,7 +178,8 @@ class CandidateInviteView(CandidateView):
         from interview.interviewer_prompts import LANGUAGES
         lang = inv.language or job.language
         return Response({
-            'organisation': inv.tenant.name, 'job': {'title': job.title, 'department': job.department, 'location': job.location},
+            'organisation': inv.tenant.name, 'practice': inv.tenant.kind == inv.tenant.Kind.PRACTICE,
+            'interview': str(interview.id) if interview else None, 'job': {'title': job.title, 'department': job.department, 'location': job.location},
             'candidate_name': inv.candidate_name, 'duration_minutes': job.duration_minutes, 'language': LANGUAGES.get(lang, lang),
             'require_resume': job.require_resume, 'resume': inv.resume and {'filename': inv.resume.original_filename},
             'require_screen_share': policy.require_screen_share if policy else job.require_screen_share,

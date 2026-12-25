@@ -48,7 +48,7 @@ export default function Landing() {
     <div className="land">
       <header className="land-head wrap">
         <Link to="/" className="brand"><Mark />AI Voice Interview</Link>
-        <nav aria-label="Main"><a href="#listen">Recorded interview</a><a href="#checks">Checks</a><a href="#setup">Your setup</a><Link to="/login">Sign in</Link><Link className={btn('ink')} to="/signup">Create an account</Link></nav>
+        <nav aria-label="Main"><a href="#listen">Recorded interview</a><a href="#checks">Checks</a><a href="#setup">Your setup</a><Link to="/signup?for=practice">For students</Link><Link to="/login">Sign in</Link><Link className={btn('ink')} to="/signup">Create an account</Link></nav>
       </header>
       <main id="main">
         <section className="hero">
@@ -101,7 +101,10 @@ export default function Landing() {
             <div><h3>Connect your hiring system</h3><p>Import candidates from Greenhouse, Lever or Ashby and send the result back. Anything else connects through the API and signed webhooks.</p></div>
             <div><h3>Delete on schedule</h3><p>Pictures go after 30 days and interviews after 90, or on the days you set. One button erases a candidate at once.</p></div>
           </div>
-          <div className="close"><p>Write one job description and invite your first candidate today.</p><Link className={btn('ink', 'l')} to="/signup">Create an account</Link></div>
+          <div className="doors">
+            <div><h3>You interview people</h3><p>Write one job description, share a link, and read the results.</p><Link className={btn('ink', 'l')} to="/signup">Create an account</Link></div>
+            <div><h3>You are preparing for an interview</h3><p>Pick a job and practise out loud. You get feedback on every answer, and only you see it.</p><Link className={btn('tonal', 'l')} to="/signup?for=practice">Practise as a student</Link></div>
+          </div>
         </section>
       </main>
       <footer className="wrap foot"><span className="brand"><Mark />AI Voice Interview</span><nav aria-label="Footer"><Link to="/login">Sign in</Link><a href="/api/docs/">API documentation</a></nav></footer>

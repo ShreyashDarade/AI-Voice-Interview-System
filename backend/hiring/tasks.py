@@ -66,7 +66,27 @@ def score_interview(context, interview_id: str):
         CompetencyScore.objects.bulk_create([CompetencyScore(scorecard=card, position=i, **s)
                                              for i, s in enumerate(result['scores'] if result else [])])
         services.notify_scored(interview, status, card.overall)
+        if result and (interview.plan or {}).get('practice'):
+            Scorecard.objects.filter(pk=card.pk).update(coaching=None)
+            coach_practice.defer(interview_id=str(interview.id))
     metrics.SCORING.labels(status).inc()
+
+
+@app.task(name='interviews.coach', queue='ai', pass_context=True,
+          retry=RetryStrategy(max_attempts=SCORING_ATTEMPTS, exponential_wait=5, retry_exceptions={LLMUnavailable}))
+def coach_practice(context, interview_id: str):
+    from llm.model_factory import ModelFactory
+    from llm.practice_coaching import coach
+    interview = Interview.objects.select_related('tenant').filter(pk=interview_id).first()
+    if interview is None:
+        return
+    try:
+        advice = coach(ModelFactory(interview.tenant), list(interview.turns.all()), list(interview.submissions.filter(final=True)), interview.plan, interview.language)
+    except LLMUnavailable as exc:
+        if context.job.attempts < SCORING_ATTEMPTS:
+            raise
+        advice = {'error': str(exc)[:255]}
+    Scorecard.objects.filter(interview=interview).update(coaching=advice, updated_at=timezone.now())
 
 
 @app.task(name='invites.email', queue='default', retry=RetryStrategy(max_attempts=5, exponential_wait=6))

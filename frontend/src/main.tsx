@@ -22,6 +22,9 @@ const InterviewPage = lazy(() => import('./pages/Interview'))
 const Jobs = lazy(() => import('./pages/Jobs'))
 const JobPage = lazy(() => import('./pages/Job'))
 const Analytics = lazy(() => import('./pages/Analytics'))
+const PracticeShell = lazy(() => import('./pages/PracticeShell'))
+const Practice = lazy(() => import('./pages/Practice'))
+const PracticeResult = lazy(() => import('./pages/PracticeResult'))
 const Setup = lazy(() => import('./pages/Setup'))
 const Settings = lazy(() => import('./pages/Settings'))
 const authPages = () => import('./pages/Auth')
@@ -74,6 +77,13 @@ const router = createBrowserRouter([{
         { path: 'analytics', element: <Analytics /> },
         { path: 'setup', element: <Setup /> },
         { path: 'settings', element: <Settings /> },
+      ],
+    },
+    {
+      path: '/practice', element: <PracticeShell />, children: [
+        { index: true, element: <Practice /> },
+        { path: 'key', element: <Setup practice /> },
+        { path: ':id', element: <PracticeResult /> },
       ],
     },
     { path: '*', element: <Missing /> },

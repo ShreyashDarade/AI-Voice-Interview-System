@@ -14,6 +14,7 @@
 | Pictures for the ID check | **No** | – | Compared in memory; only the outcome (face, name, readable) is kept with the session. |
 | Phone camera stills (if the job asks for it) | Only at flagged moments | `Evidence`, 30 days | Same limits as the main camera. |
 | Code written in exercises | Yes | with the interview | Runs in the candidate's browser; the submission goes to the voice and scoring model. |
+| Practice interviews of students | Yes | their own space, 90 days or until deleted | Seen by nobody else. No stills, no identity, liveness or voice comparison. |
 | Voluntary fairness answers | Yes | `core_fairnessanswer`, with the interview | Only totals leave the database; groups under 5 are withheld. |
 | Embedding of an integrator-supplied reference photo | Session only | `reference_embedding` | The photo itself is discarded immediately; embedding wiped at session end. |
 | Event log (signals, lifecycle) | Yes | `ProctorEvent`, `PROCTOR_SESSION_RETENTION_DAYS` (90) | Hash-chained. Contains numbers (confidence, durations), no images. |

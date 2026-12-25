@@ -18,6 +18,7 @@ from proctoring.models import ProctorSession, Tenant
 
 from .models import Membership, Role
 
+ANY_KIND = (Tenant.Kind.COMPANY, Tenant.Kind.PRACTICE)
 #: Role of a request made with an API key.
 API = 'api'
 
@@ -72,6 +73,8 @@ class HasTenant(permissions.BasePermission):
     message = 'Sign in to an organisation or use an API key.'
     default_write = (Role.OWNER, Role.RECRUITER, API)
     default_read = (Role.OWNER, Role.RECRUITER, Role.REVIEWER, API)
+    #: a student's workspace reaches only the views that say so with ``tenant_kinds``
+    default_kinds = (Tenant.Kind.COMPANY,)
 
     def has_permission(self, request, view):
         if isinstance(request.auth, Tenant):
@@ -86,6 +89,9 @@ class HasTenant(permissions.BasePermission):
                 return False
             tenant, role = m.tenant, m.role
         request.tenant, request.role = tenant, role
+        if tenant.kind not in getattr(view, 'tenant_kinds', self.default_kinds):
+            self.message = 'This is not part of your kind of account.'
+            return False
         allowed = (getattr(view, 'read_roles', self.default_read) if request.method in permissions.SAFE_METHODS
                    else getattr(view, 'write_roles', self.default_write))
         if role not in allowed:

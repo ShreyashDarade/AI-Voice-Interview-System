@@ -18,9 +18,14 @@ from .framework import audit_chain
 
 
 class Tenant(models.Model):
-    """An integrating customer (an ATS, a hiring platform, ...)."""
+    """A workspace: a company that hires (or integrates), or one person who practises."""
+    class Kind(models.TextChoices):
+        COMPANY = 'company', 'Company'
+        PRACTICE = 'practice', 'Practice'
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=120)
+    kind = models.CharField(max_length=8, choices=Kind.choices, default=Kind.COMPANY)
     api_key_prefix = models.CharField(max_length=16, unique=True, editable=False)
     api_key_hash = models.CharField(max_length=64, editable=False)
     is_active = models.BooleanField(default=True)

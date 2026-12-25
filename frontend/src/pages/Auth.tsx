@@ -5,6 +5,7 @@ import { api, auth } from '../lib/api'
 import { useMe, useSignOut } from '../lib/session'
 import { btn, Button, Input, Loading, Mark, Note, onSubmit, useAction, useTitle } from '../ui'
 import './app.css'
+import './practice.css'
 
 function Frame({ title, lead, children }: { title: string; lead?: ReactNode; children: ReactNode }) {
   useTitle(title)
@@ -22,13 +23,24 @@ function Frame({ title, lead, children }: { title: string; lead?: ReactNode; chi
 /** Only paths inside this site, so a crafted link cannot send someone elsewhere after signing in. */
 const safeNext = (n: string | null) => (n && /^\/(?!\/)/.test(n) ? n : '/app')
 
-function useEntered() {
+type Audience = 'company' | 'practice'
+const audienceOf = (p: URLSearchParams): Audience => (p.get('for') === 'practice' ? 'practice' : 'company')
+
+/** Who is this for? Both sides use the same sign-in; the choice decides the words here and which app opens after signing up. */
+function Audiences() {
+  const [params, setParams] = useSearchParams()
+  const now = audienceOf(params)
+  const pick = (a: Audience) => setParams((p) => { if (a === 'practice') p.set('for', a); else p.delete('for'); return p }, { replace: true })
+  return <div className="views" role="group" aria-label="I am"><button type="button" aria-pressed={now === 'company'} onClick={() => pick('company')}>Hiring team</button><button type="button" aria-pressed={now === 'practice'} onClick={() => pick('practice')}>Student</button></div>
+}
+
+function useEntered(fallback = '/app') {
   const client = useQueryClient()
   const navigate = useNavigate()
   const [params] = useSearchParams()
   return async () => {
     await client.invalidateQueries({ queryKey: ['me'] })
-    void navigate(safeNext(params.get('next')))
+    void navigate(params.get('next') ? safeNext(params.get('next')) : fallback)
   }
 }
 
@@ -40,7 +52,8 @@ export function Login() {
   useMe()                                        // sets the CSRF cookie
   if (verify) return <CheckMail />
   return (
-    <Frame title="Sign in">
+    <Frame title="Sign in" lead={audienceOf(params) === 'practice' ? 'Practise interviews and see your feedback.' : 'Run interviews and review candidates. Candidates with an invitation link do not need to sign in.'}>
+      <Audiences />
       <form className="stack" onSubmit={onSubmit((d) => void run(() => auth.login(d.email!, d.password!)).then((r) => r === 'done' ? entered() : r && setVerify(true)))}>
         <Input label="E-mail" name="email" type="email" autoComplete="email" required autoFocus />
         <Input label="Password" name="password" type="password" autoComplete="current-password" required />
@@ -54,15 +67,17 @@ export function Login() {
 
 export function Signup() {
   const { run, busy, error, field } = useAction()
-  const entered = useEntered()
   const [params] = useSearchParams()
+  const student = audienceOf(params) === 'practice'
+  const entered = useEntered(student ? '/welcome?for=practice' : '/welcome')
   const [verify, setVerify] = useState(false)
   useMe()
   if (verify) return <CheckMail />
   return (
-    <Frame title="Create an account" lead="For the people who run interviews. Candidates do not need one.">
+    <Frame title="Create an account" lead={student ? 'Practise with an AI interviewer and get feedback on every answer.' : 'For the people who run interviews. Candidates with an invitation link do not need one.'}>
+      <Audiences />
       <form className="stack" onSubmit={onSubmit((d) => void run(() => auth.signup(d.email!, d.password!)).then((r) => r === 'done' ? entered() : r && setVerify(true)))}>
-        <Input label="Work e-mail" name="email" type="email" autoComplete="email" required autoFocus error={field('email')} />
+        <Input label={student ? 'E-mail' : 'Work e-mail'} name="email" type="email" autoComplete="email" required autoFocus error={field('email')} />
         <Input label="Password" name="password" type="password" autoComplete="new-password" required minLength={10} hint="At least 10 characters" error={field('password')} />
         {error && !Object.keys(error.fields).length && <Note tone="bad">{error.message}</Note>}
         <Button type="submit" kind="ink" busy={busy}>Create account</Button>
@@ -126,13 +141,21 @@ export function Welcome() {
   const { run, busy, error, field } = useAction(['me'])
   const [sent, setSent] = useState(false)
   const signOut = useSignOut()
+  const [params] = useSearchParams()
+  const [kind, setKind] = useState<Audience>(audienceOf(params))
+  const student = kind === 'practice'
   if (me.isPending) return <Loading />
   if (!me.data?.user) return <Navigate to="/login" replace />
-  if (me.data.organisation) return <Navigate to={sent ? '/app/setup' : '/app'} replace />
+  if (me.data.organisation) return <Navigate to={me.data.organisation.kind === 'practice' ? '/practice' : sent ? '/app/setup' : '/app'} replace />
   return (
-    <Frame title="Name your organisation" lead="Candidates see this name on their invitation. If a colleague already set it up, ask them for a join link instead.">
-      <form className="stack" onSubmit={onSubmit((d) => { setSent(true); void run(() => api.post('/api/organisations/', d)) })}>
-        <Input label="Organisation" name="name" required minLength={2} maxLength={120} autoComplete="organization" autoFocus error={field('name')} />
+    <Frame title="What do you want to do?">
+      <form className="stack" onSubmit={onSubmit((d) => { setSent(true); void run(() => api.post('/api/organisations/', { ...d, kind })) })}>
+        <fieldset className="kinds"><legend className="sr">Kind of account</legend>
+          <label><input type="radio" checked={!student} onChange={() => setKind('company')} /><span>Interview candidates<small>Create jobs, share links, review results</small></span></label>
+          <label><input type="radio" checked={student} onChange={() => setKind('practice')} /><span>Practise for interviews<small>Talk to the interviewer and get feedback</small></span></label>
+        </fieldset>
+        {student ? <Input key="you" label="Your name" name="name" required minLength={2} maxLength={120} autoComplete="name" hint="The interviewer greets you with it." error={field('name')} />
+          : <Input key="org" label="Organisation" name="name" required minLength={2} maxLength={120} autoComplete="organization" hint="Candidates see this name on their invitation. If a colleague already set it up, ask them for a join link instead." error={field('name')} />}
         {error && !field('name') && <Note tone="bad">{error.message}</Note>}
         <div className="actions"><Button type="submit" kind="ink" busy={busy}>Continue</Button><Button kind="plain" onClick={() => void signOut()}>Sign out</Button></div>
       </form>

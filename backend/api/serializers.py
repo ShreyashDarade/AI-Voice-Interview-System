@@ -113,7 +113,7 @@ class JobSerializer(serializers.ModelSerializer):
 
 class DraftPlanSerializer(serializers.Serializer):
     title = serializers.CharField(max_length=160)
-    description = serializers.CharField(min_length=80, max_length=12000)
+    description = serializers.CharField(max_length=12000, allow_blank=True, default='')
     experience_level = serializers.ChoiceField(choices=ExperienceLevel.choices, default=ExperienceLevel.MID)
     duration_minutes = serializers.IntegerField(min_value=5, max_value=90, default=30)
     language = serializers.ChoiceField(choices=LANGUAGE_CHOICES, default='en-US')
@@ -172,7 +172,7 @@ class ScorecardSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Scorecard
-        fields = ['status', 'overall', 'summary', 'strengths', 'concerns', 'model', 'prompt_version', 'error', 'scores', 'updated_at']
+        fields = ['status', 'overall', 'summary', 'strengths', 'concerns', 'coaching', 'model', 'prompt_version', 'error', 'scores', 'updated_at']
 
 
 class ReviewSerializer(serializers.ModelSerializer):

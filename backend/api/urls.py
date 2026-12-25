@@ -1,6 +1,7 @@
 from django.urls import path
 from rest_framework.routers import DefaultRouter
 
+from hiring import practice_views as p
 from hiring import views as h
 
 from . import views as v
@@ -18,6 +19,8 @@ urlpatterns = [
     path('analytics/', v.AnalyticsView.as_view()),
     path('analytics/fairness/', v.FairnessView.as_view()),
     path('recordings/<uuid:recording_id>/', v.RecordingView.as_view()),
+    path('practice/', p.PracticeView.as_view()),
+    path('practice/<uuid:pk>/', p.PracticeRoundView.as_view()),
     path('candidate/<str:token>/', h.CandidateInviteView.as_view()),
     path('candidate/<str:token>/resume/', h.CandidateResumeView.as_view()),
     path('candidate/<str:token>/begin/', h.CandidateBeginView.as_view()),

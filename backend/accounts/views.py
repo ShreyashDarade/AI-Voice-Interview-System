@@ -26,6 +26,7 @@ from proctoring import webhooks
 from proctoring.framework.policy import ACCOMMODATIONS, PRESETS
 from proctoring.models import Tenant, WebhookDelivery
 
+from .auth import ANY_KIND
 from .encryption import decrypt, encrypt
 from .models import AiChoice, AiKey, AuditLog, MemberInvite, Membership, Role
 from .services import audit
@@ -44,7 +45,7 @@ class MeView(APIView):
         m = Membership.objects.select_related('tenant').filter(user=user).first() if user.is_authenticated else None
         return Response({
             'user': {'email': user.email} if user.is_authenticated else None,
-            'organisation': m and {'id': str(m.tenant_id), 'name': m.tenant.name, 'role': m.role},
+            'organisation': m and {'id': str(m.tenant_id), 'name': m.tenant.name, 'role': m.role, 'kind': m.tenant.kind},
             'features': {'email': settings.EMAIL_ENABLED},
             # purposes that still lack a model; interviews need none missing
             'ai_missing': ModelFactory(m.tenant).missing if m else [],
@@ -78,16 +79,18 @@ class CreateOrganisationView(APIView):
 
     def post(self, request):
         name = serializers.CharField(max_length=120, min_length=2).run_validation(request.data.get('name'))
+        kind = serializers.ChoiceField(choices=Tenant.Kind.choices).run_validation(request.data.get('kind', Tenant.Kind.COMPANY))
         try:
             with transaction.atomic():
-                tenant, _ = Tenant.create_with_key(name)
+                tenant, _ = Tenant.create_with_key(name, kind=kind, default_policy='practice' if kind == Tenant.Kind.PRACTICE else 'standard')
                 Membership.objects.create(user=request.user, tenant=tenant, role=Role.OWNER)
         except IntegrityError:
             return Response({'error': 'already_member', 'detail': 'You already belong to an organisation.'}, status=409)
-        return Response({'id': str(tenant.id), 'name': tenant.name, 'role': Role.OWNER}, status=status.HTTP_201_CREATED)
+        return Response({'id': str(tenant.id), 'name': tenant.name, 'role': Role.OWNER, 'kind': tenant.kind}, status=status.HTTP_201_CREATED)
 
 
 class OrganisationView(APIView):
+    tenant_kinds = ANY_KIND
     write_roles = OWNER_ONLY
 
     def get(self, request):
@@ -138,6 +141,7 @@ def _ai_state(tenant) -> dict:
 
 class AiView(APIView):
     """The organisation's AI keys, what they can use, and which model does what."""
+    tenant_kinds = ANY_KIND
     read_roles = write_roles = OWNER_ONLY
 
     def get(self, request):
@@ -163,6 +167,7 @@ class AiView(APIView):
 
 class AiKeysView(APIView):
     """Add or replace a key. It is checked first, model by model; this takes up to half a minute."""
+    tenant_kinds = ANY_KIND
     write_roles = OWNER_ONLY
     throttle_classes = [WriteScopedThrottle]
     throttle_scope = 'ai'
@@ -178,6 +183,7 @@ class AiKeysView(APIView):
 
 
 class AiKeyView(APIView):
+    tenant_kinds = ANY_KIND
     write_roles = OWNER_ONLY
     throttle_classes = [WriteScopedThrottle]
     throttle_scope = 'ai'

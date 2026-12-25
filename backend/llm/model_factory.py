@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass
 
 from django.conf import settings
+from pydantic import ValidationError
 
 from accounts.encryption import UnreadableSecret, decrypt
 
@@ -34,6 +35,16 @@ class VoiceChoice:
     provider: str
     model: str
     api_key: str
+
+
+
+def _shape_errors(exc: BaseException | None) -> list:
+    """Where an answer did not fit the schema: field and rule only, never its text."""
+    while exc is not None:
+        if isinstance(exc, ValidationError):
+            return [('.'.join(map(str, e['loc'])), e['type']) for e in exc.errors()[:4]]
+        exc = exc.__cause__ or exc.__context__
+    return []
 
 
 class ModelFactory:
@@ -140,4 +151,5 @@ class ModelFactory:
         except (AgentRunError, UserError, ExceptionGroup) as exc:      # a group when every model in the chain failed
             # provider errors can quote candidate text, so only their type leaves this function
             kinds = {type(e).__name__ for e in exc.exceptions} if isinstance(exc, ExceptionGroup) else {type(exc).__name__}
+            logger.warning('%s failed: %s %s', purpose, ', '.join(sorted(kinds)), _shape_errors(exc))
             raise LLMUnavailable(f"model call failed ({', '.join(sorted(kinds))})") from None

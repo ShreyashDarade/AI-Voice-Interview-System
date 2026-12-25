@@ -1,10 +1,10 @@
 import { useQuery } from '@tanstack/react-query'
 import { Camera, FileText, IdCard, Mic, MonitorUp, ShieldCheck, Smartphone, Upload } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { useParams } from 'react-router'
+import { Link, useParams } from 'react-router'
 import { api, ApiError } from '../lib/api'
 import { ACCOMMODATIONS, date } from '../lib/format'
-import { Button, Checkbox, Loading, Mark, Note, TextArea, useAction, useTitle } from '../ui'
+import { btn, Button, Checkbox, Loading, Mark, Note, TextArea, useAction, useTitle } from '../ui'
 import './candidate.css'
 import { candidateApi, type Credentials, type Ending } from './connection'
 import { DeviceCheck, type Devices } from './DeviceCheck'
@@ -13,6 +13,7 @@ import { IdStep } from './IdStep'
 import { Room } from './Room'
 
 interface InviteInfo {
+  practice: boolean; interview: string | null
   organisation: string; job: { title: string; department: string; location: string }; candidate_name: string; duration_minutes: number
   language: string; require_resume: boolean; resume: { filename: string } | null; require_screen_share: boolean; require_id: boolean; require_side_camera: boolean; expires_at: string
   status: string; accommodations: string[]; recording: boolean; retention: { evidence_days: number; interview_days: number }; consent_version: string; voice_provider: string
@@ -42,8 +43,8 @@ export default function CandidateFlow() {
     return <Room token={token} cred={cred} devices={devices} info={info} onEnd={(how, message) => { setEnding({ how, message }); setStep('end'); if (document.fullscreenElement) void document.exitFullscreen() }} />
 
   return (
-    <Shell org={info.organisation}>
-      {over ? <TheEnd token={token} info={info} how={over.how} message={over.message} />
+    <Shell org={info.practice ? 'Practice interview' : info.organisation}>
+      {over ? <TheEnd token={token} info={info} id={cred?.interview_id ?? info.interview} how={over.how} message={over.message} />
         : step === 'welcome' ? <Welcome token={token} info={info} onAgree={(c) => { setCred(c); setStep(info.require_id && info.status !== 'in_progress' ? 'id' : 'check') }} onResume={() => setStep('resume')} />
           : step === 'resume' ? <ResumeStep token={token} info={info} onDone={(c) => { setCred(c); setStep(info.require_id ? 'id' : 'check') }} />
             : step === 'id' && cred ? <IdStep cred={cred} onDone={() => setStep('check')} />
@@ -79,7 +80,8 @@ function Welcome({ token, info, onAgree, onResume }: { token: string; info: Invi
       <h1>{resuming ? `Welcome back, ${first}` : `Hello ${first}, this is your interview for ${info.job.title}`}</h1>
       <p className="lead">
         {resuming ? 'Your interview is still open. Check your camera again and carry on where you stopped.'
-          : `An AI interviewer will talk with you for about ${info.duration_minutes} minutes in ${info.language}. A person at ${info.organisation} reviews the conversation and makes the decision.`}
+          : info.practice ? `The AI interviewer will talk with you for about ${info.duration_minutes} minutes in ${info.language}, as in a real interview. Your feedback is ready shortly after. Only you can see it.`
+            : `An AI interviewer will talk with you for about ${info.duration_minutes} minutes in ${info.language}. A person at ${info.organisation} reviews the conversation and makes the decision.`}
       </p>
       <ul className="needs">
         <li><Camera aria-hidden />A camera and good light on your face</li>
@@ -92,20 +94,31 @@ function Welcome({ token, info, onAgree, onResume }: { token: string; info: Invi
 
       <section className="terms" aria-labelledby="terms">
         <h2 id="terms">What happens to your data</h2>
-        <dl>
-          <dt>Conversation</dt>
-          <dd>Your voice is sent to the service that runs the interviewer: {info.voice_provider}. It is written down{info.recording && ' and recorded'}. An AI drafts scores from the text, and a person checks them. Your resume is read by an AI model as well.</dd>
-          <dt>Camera{info.require_screen_share && ' and screen'}</dt>
-          <dd>Software on our own servers checks that you are present and alone, where you are looking, and whether phones or other screens are in view{info.require_side_camera && ', also through your phone'}. It also notes whether another voice answers. The video is not recorded. If something is flagged, a still picture is kept for a person to look at. Nobody measures your emotions or personality.</dd>
-          {info.require_id && <><dt>Identity document</dt><dd>Its photo is compared with your face and its text with your name, on our own servers. The picture is thrown away; only the result is kept.</dd></>}
-          <dt>Browser</dt>
-          <dd>Leaving the tab, copying and pasting, and connecting another display are noted.</dd>
-          <dt>How long</dt>
-          <dd>Pictures are deleted after {info.retention.evidence_days} days, everything else after {info.retention.interview_days} days, or earlier if you ask {info.organisation}.</dd>
-          <dt>Your choice</dt>
-          <dd>If you need an adjustment, or would rather talk to a person, tell {info.organisation} before you start.{info.accommodations.length > 0 && ` Already arranged for you: ${info.accommodations.map((a) => (ACCOMMODATIONS[a] ?? a).toLowerCase()).join(', ')}.`}</dd>
-        </dl>
-        <Checkbox checked={ok} onChange={(e) => setOk(e.target.checked)}>I have read this and agree to be interviewed this way.</Checkbox>
+        {info.practice ? (
+          <dl>
+            <dt>Conversation</dt>
+            <dd>Your voice is sent to the service that runs the interviewer: {info.voice_provider}. It is written down{info.recording && ' and recorded'} so that you can hear yourself, and an AI writes your feedback. Your resume, if you added one, is read by an AI model as well.</dd>
+            <dt>Camera</dt>
+            <dd>Software on this server notes what a company might notice, such as looking away or a phone in view, and shows it to you as a tip. No video or pictures are kept, and your face is not used to identify you.</dd>
+            <dt>Who sees it</dt>
+            <dd>Only you. It is deleted after {info.retention.interview_days} days, or at once when you delete the round.</dd>
+          </dl>
+        ) : (
+          <dl>
+            <dt>Conversation</dt>
+            <dd>Your voice is sent to the service that runs the interviewer: {info.voice_provider}. It is written down{info.recording && ' and recorded'}. An AI drafts scores from the text, and a person checks them. Your resume is read by an AI model as well.</dd>
+            <dt>Camera{info.require_screen_share && ' and screen'}</dt>
+            <dd>Software on our own servers checks that you are present and alone, where you are looking, and whether phones or other screens are in view{info.require_side_camera && ', also through your phone'}. It also notes whether another voice answers. The video is not recorded. If something is flagged, a still picture is kept for a person to look at. Nobody measures your emotions or personality.</dd>
+            {info.require_id && <><dt>Identity document</dt><dd>Its photo is compared with your face and its text with your name, on our own servers. The picture is thrown away; only the result is kept.</dd></>}
+            <dt>Browser</dt>
+            <dd>Leaving the tab, copying and pasting, and connecting another display are noted.</dd>
+            <dt>How long</dt>
+            <dd>Pictures are deleted after {info.retention.evidence_days} days, everything else after {info.retention.interview_days} days, or earlier if you ask {info.organisation}.</dd>
+            <dt>Your choice</dt>
+            <dd>If you need an adjustment, or would rather talk to a person, tell {info.organisation} before you start.{info.accommodations.length > 0 && ` Already arranged for you: ${info.accommodations.map((a) => (ACCOMMODATIONS[a] ?? a).toLowerCase()).join(', ')}.`}</dd>
+          </dl>
+        )}
+        <Checkbox checked={ok} onChange={(e) => setOk(e.target.checked)}>{info.practice ? 'I have read this and want to start.' : 'I have read this and agree to be interviewed this way.'}</Checkbox>
       </section>
       {error && <Note tone="bad">{error.message}</Note>}
       <div className="actions">
@@ -158,7 +171,12 @@ const ENDINGS: Record<Ending, (org: string) => [string, string]> = {
   full: () => ['All interview places are taken right now', 'Nothing is lost. Reload this page in a few minutes.'],
 }
 
-function TheEnd({ token, info, how, message }: { token: string; info: InviteInfo; how: Ending; message?: string }) {
+const PracticeEnd = ({ id }: { id?: string | null }) => (
+  <div className="stack"><p className="lead">Now see how it went: feedback on every answer, a stronger way to say it, and your recording.</p>
+    <div className="actions"><Link className={btn('ink', 'l')} to={id ? `/practice/${id}` : '/practice'}>See your feedback</Link></div></div>
+)
+
+function TheEnd({ token, info, id, how, message }: { token: string; info: InviteInfo; id?: string | null; how: Ending; message?: string }) {
   const [title, text] = ENDINGS[how](info.organisation)
   const { run, busy, error } = useAction()
   const [rating, setRating] = useState(0)
@@ -167,8 +185,9 @@ function TheEnd({ token, info, how, message }: { token: string; info: InviteInfo
   return (
     <>
       <h1>{title}</h1>
-      <p className="lead">{how === 'terminated' && message ? `${message} ` : ''}{text}</p>
-      {how === 'completed' && (sent ? <Note tone="good">Your feedback was sent. You can close this page.</Note> : (
+      {info.practice && (how === 'completed' || how === 'terminated') && <PracticeEnd id={id} />}
+      <p className="lead" hidden={info.practice && how === 'completed'}>{how === 'terminated' && message ? `${message} ` : ''}{text}</p>
+      {how === 'completed' && !info.practice && (sent ? <Note tone="good">Your feedback was sent. You can close this page.</Note> : (
         <form className="stack feedback" onSubmit={(e) => { e.preventDefault(); void run(() => api.post(`/api/candidate/${token}/feedback/`, { rating, feedback: words })).then(() => setSent(true)) }}>
           <fieldset>
             <legend className="label">How was talking to an AI interviewer?</legend>

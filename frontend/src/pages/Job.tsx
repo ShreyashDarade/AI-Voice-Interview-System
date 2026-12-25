@@ -8,7 +8,7 @@ import { useMe } from '../lib/session'
 import { ImportCandidates } from './AtsConnections'
 import { ExerciseEditor } from './ExerciseEditor'
 import type { Competency, Invite, Job, Page, Question } from '../lib/types'
-import { Button, Checkbox, CopyField, Dialog, Failed, Input, Loading, Note, onSubmit, Select, Tag, TextArea, useAction, useTitle } from '../ui'
+import { btn, Button, Checkbox, CopyField, Dialog, Failed, Input, Loading, Note, onSubmit, Select, Tag, TextArea, useAction, useTitle } from '../ui'
 
 type Form = Pick<Job, 'title' | 'department' | 'location' | 'description' | 'status' | 'experience_level' | 'language' | 'duration_minutes' | 'require_resume' | 'require_screen_share' | 'require_id' | 'require_side_camera' | 'policy_name' | 'competencies' | 'questions'>
 const EMPTY: Form = { title: '', department: '', location: '', description: '', status: 'open', experience_level: 'mid', language: 'en-US', duration_minutes: 30, require_resume: true, require_screen_share: false, require_id: false, require_side_camera: false, policy_name: 'standard', competencies: [], questions: [] }
@@ -22,8 +22,9 @@ export default function JobPage() {
   return (
     <>
       <Link to="/app/jobs" className="back"><ArrowLeft size={18} aria-hidden />Jobs</Link>
-      <Editor key={q.data?.updated_at ?? 'new'} job={q.data} />
+      <div className="page-head"><h1>{q.data?.title ?? 'New job'}</h1></div>
       {q.data && <Invites job={q.data} />}
+      <Editor key={q.data?.updated_at ?? 'new'} job={q.data} />
     </>
   )
 }
@@ -44,11 +45,11 @@ function Editor({ job }: { job?: Job }) {
     const body = { title, department, location, description, status, experience_level, language, duration_minutes, require_resume, require_screen_share, require_id, require_side_camera, policy_name, competencies, questions }
     void save.run(() => (job ? api.patch<Job>(`/api/jobs/${job.id}/`, body) : api.post<Job>('/api/jobs/', body)), 'Job saved').then((r) => { if (r) { setDirty(false); if (!job) void navigate(`/app/jobs/${r.id}`) } })
   }
-  const canDraft = f.title.trim().length > 1 && f.description.trim().length >= 80
+  const canDraft = f.title.trim().length > 1
 
   return (
     <form className="stack job" onSubmit={(e) => { e.preventDefault(); submit() }}>
-      <div className="page-head"><h1>{job ? job.title : 'New job'}</h1></div>
+      {job && <h2>Job details</h2>}
       <section className="two">
         <Input label="Job title" required maxLength={160} value={f.title} onChange={(e) => set('title', e.target.value)} error={save.field('title')} />
         <Select label="Status" options={[['open', 'Open: candidates can be invited'], ['draft', 'Draft'], ['closed', 'Closed']]} value={f.status} onChange={(e) => set('status', e.target.value as Form['status'])} />
@@ -73,7 +74,7 @@ function Editor({ job }: { job?: Job }) {
         <div className="stack-s"><h2>What to score, and what to ask</h2><p className="muted">Every candidate gets the same questions and is scored on the same points.</p></div>
         <Button onClick={writeRubric} busy={draft.busy} disabled={!canDraft}><PenLine size={18} aria-hidden />{f.competencies.length ? 'Draft again' : 'Draft from the description'}</Button>
       </div>
-      {!canDraft && !f.competencies.length && <p className="hint">Add a title and at least a few sentences of description to get a draft.</p>}
+      {!canDraft && !f.competencies.length && <p className="hint">Add a job title to get a draft. The more the description says, the better the questions fit.</p>}
       {draft.error && <Note tone="bad">{draft.error.message}</Note>}
       <Competencies list={f.competencies} onChange={(v) => set('competencies', v)} error={save.field('competencies')} />
       <Questions list={f.questions} names={f.competencies.map((c) => c.name)} onChange={(v) => set('questions', v)} minutes={f.duration_minutes} job={f} />
@@ -139,7 +140,7 @@ function Questions({ list, names, onChange, minutes, job }: { list: Question[]; 
       {draft.error && <Note tone="bad">{draft.error.message}</Note>}
       <div className="actions">
         <Button size="s" onClick={() => onChange([...list, { text: '', competency: '' }])} disabled={list.length >= 30}><Plus size={16} aria-hidden />Add a question</Button>
-        <Button size="s" busy={draft.busy} disabled={list.length >= 30 || job.description.trim().length < 80} onClick={() => void draft.run(() => api.post<Question>('/api/jobs/draft-exercise/', { title: job.title, description: job.description, experience_level: job.experience_level, language: job.language })).then((r) => r && onChange([...list, { ...r, competency: '' }]))}><Code2 size={16} aria-hidden />Draft a coding exercise</Button>
+        <Button size="s" busy={draft.busy} disabled={list.length >= 30 || job.title.trim().length < 2} onClick={() => void draft.run(() => api.post<Question>('/api/jobs/draft-exercise/', { title: job.title, description: job.description, experience_level: job.experience_level, language: job.language })).then((r) => r && onChange([...list, { ...r, competency: '' }]))}><Code2 size={16} aria-hidden />Draft a coding exercise</Button>
       </div>
     </section>
   )
@@ -151,16 +152,22 @@ function Invites({ job }: { job: Job }) {
   const me = useMe()
   const q = useQuery({ queryKey: ['invites', job.id], queryFn: () => api.get<Page<Invite>>(`/api/invites/?job=${job.id}&page_size=100`), refetchInterval: 20_000 })
   const act = useAction(['invites', 'jobs'])
+  const prepare = useAction(['job', 'jobs'])
   const [open, setOpen] = useState(false)
   const [link, setLink] = useState<Invite | null>(null)
   const [adjust, setAdjust] = useState<string[]>([])
   const ready = job.status === 'open' && job.competencies.length > 0
+  /** Whatever still stands between this job and its first candidate. */
+  const getReady = () => void prepare.run(async () => {
+    const plan = job.competencies.length ? {} : await api.post<Pick<Form, 'competencies' | 'questions'>>('/api/jobs/draft/', { title: job.title, description: job.description, experience_level: job.experience_level, duration_minutes: job.duration_minutes, language: job.language })
+    return api.patch<Job>(`/api/jobs/${job.id}/`, { status: 'open', ...plan, ...(job.questions.length ? { questions: job.questions } : {}) })
+  })
   const mail = me.data?.features.email
   const close = () => { setOpen(false); setLink(null); setAdjust([]) }
   return (
     <section className="stack invites" aria-labelledby="inv">
-      <div className="page-head"><h2 id="inv">Candidates</h2><Button kind="ink" disabled={!ready} onClick={() => setOpen(true)}><UserPlus size={18} aria-hidden />Invite a candidate</Button></div>
-      {!ready && <p className="hint">{job.status !== 'open' ? 'Set the job to open to invite candidates.' : 'Add at least one scored point to invite candidates.'}</p>}
+      <div className="page-head"><h2 id="inv">Candidates</h2><Button kind="ink" onClick={() => setOpen(true)}><UserPlus size={18} aria-hidden />Invite a candidate</Button></div>
+      {q.data?.results.length === 0 && <p className="muted">Create a link and send it to the candidate. They open it, agree, check their camera and talk with the AI interviewer. No account is needed. When they finish, you find the result under Interviews.</p>}
       <ImportCandidates job={job.id} />
       {act.error && !open && <Note tone="bad">{act.error.message}</Note>}
       {q.isPending ? <Loading /> : q.error ? <Failed error={q.error} /> : q.data.results.length > 0 && (
@@ -179,8 +186,15 @@ function Invites({ job }: { job: Job }) {
           ))}</tbody>
         </table></div>
       )}
-      <Dialog open={open} onClose={close} title={link ? `Link for ${link.candidate_name}` : 'Invite a candidate'} description={link ? (mail ? 'We e-mailed it to them. You can also send it yourself.' : 'Send it to the candidate yourself; this server is not set up for e-mail.') : undefined}>
-        {link ? <div className="stack"><CopyField label="Interview link" value={link.url ?? ''} /><p className="hint">For security the link is shown only now. If it gets lost, create a new one.</p></div> : (
+      <Dialog open={open} onClose={close} title={link ? `Link for ${link.candidate_name}` : ready ? 'Invite a candidate' : 'One step before you invite'} description={link ? (mail ? 'We e-mailed it to them. You can also send it yourself.' : 'Send it to the candidate yourself; this server is not set up for e-mail.') : undefined}>
+        {!ready && !link ? (
+          <div className="stack">
+            <p>{job.competencies.length ? 'This job is not open yet.' : `“${job.title}” has no questions yet, so the interviewer would not know what to ask. The AI can write them from the job title and description now. You can change them at any time.`}</p>
+            {prepare.error && <Note tone="bad">{prepare.error.message}</Note>}
+            <div className="actions"><Button kind="ink" busy={prepare.busy} onClick={getReady}><PenLine size={18} aria-hidden />{job.competencies.length ? 'Open the job' : 'Write the questions'}</Button><Button kind="plain" onClick={close}>Not now</Button></div>
+            {prepare.busy && !job.competencies.length && <p className="hint" role="status">Writing questions. This takes about ten seconds.</p>}
+          </div>
+        ) : link ? <div className="stack"><CopyField label="Interview link" value={link.url ?? ''} /><div><a className={btn('tonal')} href={link.url} target="_blank" rel="noreferrer">See what the candidate sees</a></div><p className="hint">For security the link is shown only now. If it gets lost, create a new one.</p></div> : (
           <form className="stack" onSubmit={onSubmit((d) => void act.run(() => api.post<Invite>('/api/invites/', { job: job.id, candidate_name: d.name, candidate_email: d.email, expires_in_days: Number(d.days), language: d.language, accommodations: adjust })).then((r) => r && setLink(r)))}>
             <Input label="Name" name="name" required maxLength={255} autoFocus error={act.field('candidate_name')} />
             <Input label="E-mail" name="email" type="email" required error={act.field('candidate_email')} />

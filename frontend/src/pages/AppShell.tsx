@@ -12,6 +12,7 @@ export default function AppShell() {
   if (me.error) return <div style={{ padding: 40 }}><Failed error={me.error} /></div>
   if (!me.data.user) return <Navigate to={`/login?next=${encodeURIComponent(pathname)}`} replace />
   if (!me.data.organisation) return <Navigate to="/welcome" replace />
+  if (me.data.organisation.kind === 'practice') return <Navigate to="/practice" replace />
   const owner = me.data.organisation.role === 'owner'
   if (me.data.ai_missing.length && owner && !['/app/setup', '/app/settings'].includes(pathname)) return <Navigate to="/app/setup" replace />
   return (

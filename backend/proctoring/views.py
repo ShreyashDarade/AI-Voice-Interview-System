@@ -11,7 +11,7 @@ from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.auth import CandidateTokenAuthentication, IsCandidate, owned_session
+from accounts.auth import ANY_KIND, CandidateTokenAuthentication, IsCandidate, owned_session
 from accounts.services import actor, audit
 from api.client_ip import request_ip as _ip
 from api.throttling import WriteScopedThrottle
@@ -112,6 +112,8 @@ class SessionDetailView(APIView):
 
 
 class SessionReportView(APIView):
+    tenant_kinds = ANY_KIND
+
     def get(self, request, session_id):
         return Response(services.build_report(owned_session(request, session_id)))
 

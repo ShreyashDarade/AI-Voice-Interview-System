@@ -16,7 +16,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.auth import API, HasTenant
+from accounts.auth import ANY_KIND, API, HasTenant
 from accounts.models import Role
 from accounts.services import actor, audit
 from core import fairness_report, resume_ingestion
@@ -65,6 +65,7 @@ class ReadyView(HealthView):
 
 
 class ResumeViewSet(mixins.RetrieveModelMixin, viewsets.GenericViewSet):
+    tenant_kinds = ANY_KIND
     serializer_class = ResumeSerializer
     queryset = Resume.objects.none()
     throttle_classes = [WriteScopedThrottle]
@@ -91,6 +92,7 @@ class ResumeViewSet(mixins.RetrieveModelMixin, viewsets.GenericViewSet):
 
 
 class InterviewViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):
+    tenant_kinds = ANY_KIND
     write_roles = HasTenant.default_write        # actions below narrow or widen this
     throttle_scope = None
     queryset = Interview.objects.none()
@@ -182,18 +184,21 @@ class InterviewViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewset
         i = self.get_object()
         if not i.proctor_session.is_terminal and i.status != Interview.Status.PENDING:
             return Response({'error': 'interview_active', 'detail': 'End the interview first.'}, status=409)
-        resume = i.resume
+        resume, job = i.resume, i.job
         audit(request, 'interview.erased', i)
         Invite.objects.filter(interview=i).delete()
         proctor.delete_session_data(i.proctor_session)
         if resume is not None and not resume.interviews.exists():
             resume.file.delete(save=False)
             resume.delete()
+        if job is not None and (i.plan or {}).get('practice') and not job.invites.exists() and not job.interviews.exists():
+            job.delete()                     # a practice round's job exists only for the round
         return Response(status=204)
 
 
 class RecordingView(APIView):
     """Audio with byte ranges, so players can seek."""
+    tenant_kinds = ANY_KIND
 
     def get(self, request, recording_id):
         r = Recording.objects.filter(pk=recording_id, interview__tenant=request.tenant).first()

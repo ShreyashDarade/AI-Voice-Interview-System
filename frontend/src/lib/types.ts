@@ -5,7 +5,7 @@ export type Decision = 'advance' | 'hold' | 'decline'
 
 export interface Me {
   user: { email: string } | null
-  organisation: { id: string; name: string; role: Role } | null
+  organisation: { id: string; name: string; role: Role; kind: 'company' | 'practice' } | null
   features: { email: boolean }
   /** Purposes (voice, scoring, drafting) that no saved key can serve. Empty means interviews can run. */
   ai_missing: string[]
@@ -55,9 +55,16 @@ export interface InterviewRow {
 export interface CompetencyScore {
   competency: string; weight: number; score: number | null; rationale: string; evidence: { turn: number; quote: string }[]
 }
+/** Advice after a practice round. `error` when it could not be written. */
+export interface Coaching { answers?: { question: string; worked: string; improve: string; stronger: string }[]; next_steps?: string[]; error?: string }
+export interface PracticeRound {
+  id: string; round: string; role: string; language: string; duration_minutes: number; experience_level: string; coding: boolean
+  state: 'ready' | 'running' | 'finished'; interview: string | null; overall: number | null; scoring: Scorecard['status'] | null; at: string; url?: string
+}
+export interface PracticeState { rounds: PracticeRound[]; resume: { id: string; filename: string; skills: string[] } | null }
 export interface Scorecard {
   status: 'pending' | 'ready' | 'insufficient' | 'failed'; overall: number | null; summary: string; strengths: string[]
-  concerns: string[]; model: string; prompt_version: string; error: string; scores: CompetencyScore[]; updated_at: string
+  concerns: string[]; coaching: Coaching | null; model: string; prompt_version: string; error: string; scores: CompetencyScore[]; updated_at: string
 }
 export interface Review {
   id: number; reviewer_label: string; decision: Decision; score_overrides: Record<string, number>; notes: string; created_at: string
