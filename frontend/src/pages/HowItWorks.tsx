@@ -1,6 +1,7 @@
 import { Link } from 'react-router'
 import { btn, Mark, useTitle } from '../ui'
 import { Facts, Guide, type Part } from '../ui/Guide'
+import './app.css'
 import '../landing/landing.css'
 
 const PARTS: Part[] = [

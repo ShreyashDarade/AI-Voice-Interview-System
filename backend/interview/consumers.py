@@ -96,6 +96,7 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
             return await self.complete('time_limit' if opens <= MAX_RETURNS else 'too_many_reconnects')
         self._turn: dict | None = None
         self._wrapped_up = self._ending = False
+        self._farewell = False                     # the goodbye is said; a model that goes on talking is not heard any more
         self._code_runs, self._code_finals = await db(self._code_so_far)()              # a reconnect does not start the count again
         self._coding = False                         # an exercise is open: silence is expected
         self._exercise_seen = False                  # opened, or the interviewer was reminded of it
@@ -294,6 +295,8 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
 
     # -- from the model -------------------------------------------------------------
     async def _on_audio(self, pcm16: bytes):
+        if self._farewell:
+            return
         self._model_quiet.clear()
         if self._speech_ended is not None:
             metrics.VOICE_FIRST_AUDIO.observe(time.monotonic() - self._speech_ended)
@@ -314,6 +317,8 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
         await self._flush_turn()
 
     async def _on_transcript(self, speaker: str, text: str):
+        if self._farewell and speaker == 'interviewer':
+            return
         if self._turn is None or self._turn['speaker'] != speaker:
             await self._flush_turn()
             if not text.strip():
@@ -334,6 +339,9 @@ class InterviewConsumer(ProctorMixin, AsyncWebsocketConsumer):
             await self._bridge.say(interviewer_prompts.UNCLEAR.format(seconds=round(voiced)))
 
     async def _on_turn_complete(self):
+        # some models answer the tool call that ends the interview with a second goodbye
+        if self._ending and self._turn is not None and self._turn['speaker'] == 'interviewer':
+            self._farewell = True
         await self._flush_turn()
         self._model_quiet.set()
         if self._opening and self._play_until:
